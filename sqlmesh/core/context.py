@@ -3375,8 +3375,12 @@ class GenericContext(BaseContext, t.Generic[C]):
             return
         self._multi_repo_connections_validated = True
 
+        # Settings shared by every connection type (concurrency, pre-ping, ...) control
+        # adapter behavior, not where the state lives, so they don't identify a store.
+        adapter_settings = set(ConnectionConfig.model_fields) - {"type_"}
+
         state_store_source: t.Optional[
-            t.Tuple[Path, t.Tuple[ConnectionConfig, t.Optional[str]]]
+            t.Tuple[Path, t.Tuple[t.Dict[str, t.Any], t.Optional[str]]]
         ] = None
         gateway_sources: t.Dict[str, t.Tuple[Path, ConnectionConfig]] = {}
 
@@ -3391,7 +3395,10 @@ class GenericContext(BaseContext, t.Generic[C]):
 
             if state_connection is not None:
                 # `None` and `""` both mean the connection's default schema.
-                state_store = (state_connection, config.get_state_schema(gateway_name) or None)
+                state_store = (
+                    state_connection.model_dump(exclude=adapter_settings),
+                    config.get_state_schema(gateway_name) or None,
+                )
                 if state_store_source is None:
                     state_store_source = (path, state_store)
                 elif state_store != state_store_source[1]:
