@@ -25,14 +25,6 @@ reviews:
         changes to shared code that the PR description doesn't mention, and suggest moving
         them to a separate PR.
 
-  # Only for "@coderabbitai" in a PR title. CI checks this format (see CONTRIBUTING.md).
-  auto_title_instructions: >-
-    Use the format type(scope): description. type is one of feat, fix, perf, docs, refactor,
-    chore, build, ci or test. scope is optional and names the area changed, such as snowflake,
-    plan, dbt or vscode. Add ! after the type or scope only for breaking changes. Write the
-    description for users: what changed for them, not how the code changed. Use lowercase and
-    no trailing period.
-
   # Area labels only. .github/workflows/pr-labels.yaml sets the release-note labels
   # (Feature, Bug, performance, Documentation, maintenance, ci, test, breaking-change,
   # migration) from the title and files, and maintainers add skip-changelog by hand.
