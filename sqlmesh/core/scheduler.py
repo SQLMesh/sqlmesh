@@ -852,16 +852,10 @@ class Scheduler:
         else:
             environment_naming_info = environment
 
-        deployability_index = deployability_index or (
-            DeployabilityIndex.create(self.snapshots.values(), start=start)
-            if environment_naming_info.name != c.PROD
-            else DeployabilityIndex.all_deployable()
-        )
-        execution_time = execution_time or now_timestamp()
-
         self.state_sync.refresh_snapshot_intervals(self.snapshots.values())
         for s_id, interval in (remove_intervals or {}).items():
             self.snapshots[s_id].remove_interval(interval)
+        execution_time = execution_time or now_timestamp()
 
         all_auto_restatement_triggers: t.Dict[SnapshotId, t.List[SnapshotId]] = {}
         if auto_restatement_enabled:
@@ -872,6 +866,12 @@ class Scheduler:
             self.state_sync.update_auto_restatements(
                 {s.name_version: s.next_auto_restatement_ts for s in self.snapshots.values()}
             )
+
+        deployability_index = deployability_index or (
+            DeployabilityIndex.create(self.snapshots.values(), start=start)
+            if environment_naming_info.name != c.PROD
+            else DeployabilityIndex.all_deployable()
+        )
 
         merged_intervals = self.merged_missing_intervals(
             start,
