@@ -437,9 +437,11 @@ jobs:
       - name: Run tests
         env:
           # Temporary BigQuery diagnostics: since 2026-10-31 the BigQuery runner either shuts
-          # down or stops responding mid-pytest, and its log is never uploaded. Keep the
-          # evidence in files, stop pytest before the job limit so the runner can recover,
-          # and upload the files in the steps below. Remove once fixed.
+          # down or stops responding mid-pytest. When it shuts down, the later steps and the
+          # artifact upload never run, but the step log up to that point is kept. So print the
+          # resource samples to the step log as well as to files, stop pytest before the job
+          # limit so the runner can recover, and upload the files in the steps below. Remove
+          # once fixed.
           PYTHONUNBUFFERED: ${{ matrix.engine == 'bigquery' && '1' || '' }}
           PYTEST_ADDOPTS: ${{ matrix.engine == 'bigquery' && '-v' || '' }}
         run: |
@@ -449,13 +451,16 @@ jobs:
             exit
           fi
           mkdir -p test-results
+          # Sample every 2 seconds: the runner has shut down within a minute of pytest starting.
           (
             while true; do
-              echo "[resources $(date -u +%T)] $(free -m | awk '/Mem:/{print "mem_used="$3"MB mem_avail="$7"MB"}') $(free -m | awk '/Swap:/{print "swap_used="$3"MB"}') $(df -h / | awk 'NR==2{print "disk_used="$5}')"
-              ps -eo rss=,args= --sort=-rss | head -4 | awk '{rss=$1; $1=""; printf "  rss=%dMB %.120s\n", rss/1024, $0}'
-              sleep 5
+              {
+                echo "[resources $(date -u +%T)] $(free -m | awk '/Mem:/{print "mem_used="$3"MB mem_avail="$7"MB"}') $(free -m | awk '/Swap:/{print "swap_used="$3"MB"}') $(df -h / | awk 'NR==2{print "disk_used="$5}')"
+                ps -eo rss=,args= --sort=-rss | head -4 | awk '{rss=$1; $1=""; printf "  rss=%dMB %.120s\n", rss/1024, $0}'
+              } 2>&1 | tee -a test-results/bigquery-resources.log
+              sleep 2
             done
-          ) >> test-results/bigquery-resources.log 2>&1 &
+          ) &
           trap "kill $! 2>/dev/null || true" EXIT
           make engine-bigquery-install
           uv pip install -e ".[bigframes]"
