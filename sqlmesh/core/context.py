@@ -3390,7 +3390,8 @@ class GenericContext(BaseContext, t.Generic[C]):
                 state_connection = None
 
             if state_connection is not None:
-                state_store = (state_connection, config.get_state_schema(gateway_name))
+                # `None` and `""` both mean the connection's default schema.
+                state_store = (state_connection, config.get_state_schema(gateway_name) or None)
                 if state_store_source is None:
                     state_store_source = (path, state_store)
                 elif state_store != state_store_source[1]:
