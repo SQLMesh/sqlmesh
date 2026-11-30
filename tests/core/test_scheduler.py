@@ -6,7 +6,6 @@ from sqlglot import parse_one, parse
 from sqlglot.helper import first
 
 from sqlmesh.core.context import Context, ExecutionContext
-from sqlmesh.core.console import NoopConsole
 from sqlmesh.core.environment import EnvironmentNamingInfo
 from sqlmesh.core.macros import RuntimeStage
 from sqlmesh.core.model import load_sql_based_model
@@ -1217,7 +1216,7 @@ def test_dag_upstream_dependency_caching_with_complex_diamond(mocker: MockerFixt
 
 
 def test_snapshot_evaluation_progress_start_hooks(mocker: MockerFixture, make_snapshot) -> None:
-    """The stable model hook and the batch hook run before evaluate()."""
+    """The model and batch progress hooks run before evaluate()."""
     model = SqlModel(
         name="test.hourly_model",
         kind=IncrementalByTimeRangeKind(time_column=TimeColumn(column="ds")),
@@ -1272,8 +1271,9 @@ def test_snapshot_evaluation_progress_start_hooks(mocker: MockerFixture, make_sn
     assert not errors
     assert not skipped_intervals
 
-    # Keep the existing start hook contract stable for custom Console implementations.
-    mock_console.start_snapshot_evaluation_progress.assert_called_once_with(snapshot)
+    mock_console.start_snapshot_evaluation_progress.assert_called_once_with(
+        snapshot, audit_only=False
+    )
 
     # The new optional hook receives the exact interval and zero-based batch index.
     mock_console.start_snapshot_evaluation_batch.assert_called_once_with(
@@ -1289,68 +1289,7 @@ def test_snapshot_evaluation_progress_start_hooks(mocker: MockerFixture, make_sn
 
     # completion update runs after evaluation
     mock_console.update_snapshot_evaluation_progress.assert_called_once()
-
-
-def test_snapshot_evaluation_progress_supports_legacy_console(
-    mocker: MockerFixture, make_snapshot
-) -> None:
-    """A custom Console with the historical start-hook signature remains usable."""
-
-    class LegacyConsole(NoopConsole):
-        def __init__(self) -> None:
-            self.started_snapshots: t.List[Snapshot] = []
-            self.updated_snapshots: t.List[Snapshot] = []
-
-        def start_snapshot_evaluation_progress(  # type: ignore[override]
-            self, snapshot: Snapshot
-        ) -> None:
-            self.started_snapshots.append(snapshot)
-
-        def update_snapshot_evaluation_progress(  # type: ignore[override]
-            self,
-            snapshot: Snapshot,
-            interval: t.Tuple[int, int],
-            batch_idx: int,
-            duration_ms: t.Optional[int],
-            num_audits_passed: int,
-            num_audits_failed: int,
-            execution_stats: t.Any = None,
-            auto_restatement_triggers: t.Any = None,
-        ) -> None:
-            self.updated_snapshots.append(snapshot)
-
-    model = SqlModel(
-        name="test.legacy_console_model",
-        kind=IncrementalByTimeRangeKind(time_column=TimeColumn(column="ds")),
-        cron="@hourly",
-        query=parse_one("SELECT ds FROM tbl"),
-    )
-    snapshot = make_snapshot(model)
-    snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
-    interval = (to_timestamp("2026-07-17 13:00:00"), to_timestamp("2026-07-17 14:00:00"))
-    console = LegacyConsole()
-    mock_evaluator = mocker.MagicMock()
-    mock_evaluator.get_snapshots_to_create.return_value = []
-
-    scheduler = Scheduler(
-        snapshots=[snapshot],
-        snapshot_evaluator=mock_evaluator,
-        state_sync=mocker.MagicMock(),
-        default_catalog=None,
-        console=console,
-    )
-    mocker.patch.object(scheduler, "evaluate", return_value=[])
-
-    errors, skipped_intervals = scheduler.run_merged_intervals(
-        merged_intervals={snapshot: [interval]},
-        deployability_index=DeployabilityIndex.create([snapshot]),
-        environment_naming_info=EnvironmentNamingInfo(),
-    )
-
-    assert not errors
-    assert not skipped_intervals
-    assert console.started_snapshots == [snapshot]
-    assert console.updated_snapshots == [snapshot]
+    assert mock_console.update_snapshot_evaluation_progress.call_args.kwargs["audit_only"] is False
 
 
 def test_snapshot_evaluation_progress_audit_only(mocker: MockerFixture, make_snapshot) -> None:
@@ -1388,6 +1327,7 @@ def test_snapshot_evaluation_progress_audit_only(mocker: MockerFixture, make_sna
     assert not skipped_intervals
     console.start_snapshot_evaluation_progress.assert_called_once_with(snapshot, audit_only=True)
     console.start_snapshot_evaluation_batch.assert_not_called()
+    console.update_snapshot_evaluation_progress.assert_called_once()
     assert console.update_snapshot_evaluation_progress.call_args.kwargs["audit_only"] is True
 
 
