@@ -30,7 +30,7 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
 
     DIALECT = "fabric"
     SUPPORTS_INDEXES = False
-    SUPPORTS_TRANSACTIONS = False
+    SUPPORTS_TRANSACTIONS = True
     SUPPORTS_CREATE_DROP_CATALOG = True
     INSERT_OVERWRITE_STRATEGY = InsertOverwriteStrategy.DELETE_INSERT
     # There is no standard method to handle comments in Fabric for now, so we disable it.
