@@ -4753,6 +4753,41 @@ def test_multi_repo_conflicting_gateway_definitions_warn(tmp_path: Path) -> None
         assert context.state_sync is not None
 
     warnings = [call_args[0][0] for call_args in mock_warning.call_args_list]
-    assert any("Gateway 'local' is defined differently" in warning for warning in warnings), (
-        warnings
+    assert any(
+        "Gateway 'local' resolves to a different connection" in warning for warning in warnings
+    ), warnings
+
+
+def test_multi_repo_gateway_inheriting_different_default_connections_warns(tmp_path: Path) -> None:
+    """A gateway without its own connection inherits the project's default_connection,
+    so the conflict check must compare the resolved connection."""
+    repo_one = tmp_path / "repo_one"
+    repo_two = tmp_path / "repo_two"
+    (repo_one / "models").mkdir(parents=True)
+    (repo_two / "models").mkdir(parents=True)
+
+    state_connection = DuckDBConnectionConfig(database=str(tmp_path / "state.duckdb"))
+
+    def make_config(database: str) -> Config:
+        return Config(
+            gateways={"local": GatewayConfig(state_connection=state_connection)},
+            default_connection=DuckDBConnectionConfig(database=str(tmp_path / database)),
+            default_gateway="local",
+            model_defaults=ModelDefaultsConfig(dialect="duckdb"),
+        )
+
+    context = Context(
+        paths=[repo_one, repo_two],
+        config={
+            repo_one: make_config("one.duckdb"),
+            repo_two: make_config("two.duckdb"),
+        },
     )
+
+    with patch.object(get_console(), "log_warning") as mock_warning:
+        assert context.state_sync is not None
+
+    warnings = [call_args[0][0] for call_args in mock_warning.call_args_list]
+    assert any(
+        "Gateway 'local' resolves to a different connection" in warning for warning in warnings
+    ), warnings

@@ -60,7 +60,6 @@ from sqlmesh.core.audit import Audit, ModelAudit, StandaloneAudit
 from sqlmesh.core.config import (
     CategorizerConfig,
     Config,
-    GatewayConfig,
     load_configs,
 )
 from sqlmesh.core.config.connection import ConnectionConfig
@@ -3377,7 +3376,7 @@ class GenericContext(BaseContext, t.Generic[C]):
         self._multi_repo_connections_validated = True
 
         state_connection_source: t.Optional[t.Tuple[Path, ConnectionConfig]] = None
-        gateway_sources: t.Dict[str, t.Tuple[Path, GatewayConfig]] = {}
+        gateway_sources: t.Dict[str, t.Tuple[Path, ConnectionConfig]] = {}
 
         for path, config in self.configs.items():
             gateway_name = self.gateway or config.default_gateway_name
@@ -3404,15 +3403,23 @@ class GenericContext(BaseContext, t.Generic[C]):
             gateways = config.gateways
             if not isinstance(gateways, dict):
                 continue
-            for name, gateway in gateways.items():
+            for name in gateways:
+                # Compare the resolved connection so that a gateway inheriting the
+                # project's `default_connection` is covered too, while per-project
+                # differences the loaders resolve themselves (e.g. `variables`)
+                # don't trigger a false warning.
+                try:
+                    gateway_connection = config.get_connection(name)
+                except ConfigError:
+                    continue
                 gateway_source = gateway_sources.get(name)
                 if gateway_source is None:
-                    gateway_sources[name] = (path, gateway)
-                elif gateway != gateway_source[1]:
+                    gateway_sources[name] = (path, gateway_connection)
+                elif gateway_connection != gateway_source[1]:
                     self.console.log_warning(
-                        f"Gateway '{name}' is defined differently in project '{path}' than in "
-                        f"project '{gateway_source[0]}'; the definition from "
-                        f"'{gateway_source[0]}' is used for all projects."
+                        f"Gateway '{name}' resolves to a different connection in project "
+                        f"'{path}' than in project '{gateway_source[0]}'; the connection "
+                        f"from '{gateway_source[0]}' is used for all projects."
                     )
 
     def _new_state_sync(self) -> StateSync:
