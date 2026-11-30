@@ -1183,8 +1183,9 @@ class TerminalConsole(Console):
     def start_snapshot_evaluation_batch(
         self, snapshot: Snapshot, interval: Interval, batch_idx: int
     ) -> None:
-        """Print a durable running row so the active batch appears in captured output."""
-        self._print_evaluation_row(snapshot, interval, batch_idx, "Running", soft_wrap=True)
+        """Print a durable running row for non-terminal output."""
+        if not self.console.is_terminal:
+            self._print_evaluation_row(snapshot, interval, batch_idx, "Running", soft_wrap=True)
 
     def update_snapshot_evaluation_progress(
         self,

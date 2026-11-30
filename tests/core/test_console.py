@@ -380,8 +380,9 @@ def _readable_lines(buf: io.StringIO) -> list:
 
 
 @pytest.mark.parametrize("force_terminal", [True, False])
-def test_snapshot_evaluation_running_row(make_snapshot, force_terminal: bool):
-    """Running row appears before completion; both rows share the same column alignment."""
+def test_snapshot_evaluation_running_row(make_snapshot, monkeypatch, force_terminal: bool):
+    """Interactive terminals show live progress, while captured logs get a running row."""
+    monkeypatch.setenv("TERM", "xterm")
     model = SqlModel(
         name="silver.model4",
         kind=IncrementalByTimeRangeKind(time_column=TimeColumn(column="ts")),
@@ -402,6 +403,10 @@ def test_snapshot_evaluation_running_row(make_snapshot, force_terminal: bool):
     tc.start_snapshot_evaluation_progress(snapshot)
     tc.start_snapshot_evaluation_batch(snapshot, interval, 0)
 
+    assert tc.evaluation_progress_live is not None
+    tc.evaluation_progress_live.refresh()
+    active_lines = _readable_lines(buf)
+
     # Completion row with fixed 1234 ms => "1.23s"
     tc.update_snapshot_evaluation_progress(snapshot, interval, 0, 1234, 0, 0)
     tc.stop_evaluation_progress(success=False)
@@ -409,32 +414,24 @@ def test_snapshot_evaluation_running_row(make_snapshot, force_terminal: bool):
     lines = _readable_lines(buf)
 
     running_lines = [ln for ln in lines if ln.rstrip().endswith("Running")]
-    assert len(running_lines) == 1, f"Expected exactly one Running line, got: {running_lines!r}"
+    assert len(running_lines) == (0 if force_terminal else 1)
+    if force_terminal:
+        assert any("silver.model4" in line for line in active_lines)
 
     duration_lines = [ln for ln in lines if "1.23s" in ln]
     assert len(duration_lines) == 1, f"Expected exactly one duration line, got: {duration_lines!r}"
 
-    # Running must precede completion
-    running_pos = next(i for i, ln in enumerate(lines) if ln.rstrip().endswith("Running"))
-    duration_pos = next(i for i, ln in enumerate(lines) if "1.23s" in ln)
-    assert running_pos < duration_pos, "Running row must appear before the completion row"
-
-    # Both rows carry batch indicator, model name, and inclusive interval end
-    for row in (running_lines[0], duration_lines[0]):
+    # Each batch row carries the batch indicator, model name, and inclusive interval end.
+    for row in running_lines + duration_lines:
         assert "[1/1]" in row, f"Batch indicator missing: {row!r}"
         assert "silver.model4" in row, f"Model name missing: {row!r}"
         assert "13:45:00-14:59:59" in row, f"Inclusive end missing: {row!r}"
 
-    # Status/duration starts at the same column in both rows
-    running_stripped = running_lines[0].rstrip()
-    duration_stripped = duration_lines[0].rstrip()
-    running_prefix_len = len(running_stripped) - len("Running")
-    duration_prefix_len = len(duration_stripped) - len("1.23s")
-    assert running_prefix_len == duration_prefix_len, (
-        f"Status not aligned: Running col={running_prefix_len}, duration col={duration_prefix_len}\n"
-        f"  Running : {running_stripped!r}\n"
-        f"  Duration: {duration_stripped!r}"
-    )
+    if running_lines:
+        running_line = running_lines[0]
+        duration_line = duration_lines[0]
+        assert lines.index(running_line) < lines.index(duration_line)
+        assert running_line.index("Running") == duration_line.index("1.23s")
 
 
 def test_snapshot_evaluation_long_name_wrapping(make_snapshot):
@@ -500,8 +497,9 @@ def test_snapshot_evaluation_zero_duration(make_snapshot):
     assert len(zero_dur_lines) == 1, f"Expected one '0.00s' line, got: {zero_dur_lines!r}"
 
 
-def test_snapshot_evaluation_failed_row(make_snapshot):
-    """A failed batch replaces the durable running state with a terminal status."""
+@pytest.mark.parametrize("force_terminal", [True, False])
+def test_snapshot_evaluation_failed_row(make_snapshot, force_terminal: bool):
+    """A failed batch prints a durable failure row in both modes."""
     model = SqlModel(
         name="silver.failed_model",
         kind=IncrementalByTimeRangeKind(time_column=TimeColumn(column="ts")),
@@ -512,18 +510,12 @@ def test_snapshot_evaluation_failed_row(make_snapshot):
     snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
 
     interval = (to_timestamp("2026-07-17 13:00:00"), to_timestamp("2026-07-17 14:00:00"))
-    buf, tc = _make_evaluation_console(width=80, force_terminal=False)
+    buf, tc = _make_evaluation_console(width=80, force_terminal=force_terminal)
     tc.start_evaluation_progress(
         {snapshot: [interval]}, EnvironmentNamingInfo(), default_catalog=None
     )
     tc.start_snapshot_evaluation_progress(snapshot)
     tc.start_snapshot_evaluation_batch(snapshot, interval, 0)
-
-    running_lines = [line for line in _readable_lines(buf) if line.rstrip().endswith("Running")]
-    assert len(running_lines) == 1
-    assert "[1/1]" in running_lines[0]
-    assert "silver.failed_model" in running_lines[0]
-    assert "13:00:00-13:59:59" in running_lines[0]
 
     # A missing duration indicates that evaluation raised before it completed.
     tc.update_snapshot_evaluation_progress(snapshot, interval, 0, None, 0, 0)
