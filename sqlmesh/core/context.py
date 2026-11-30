@@ -3375,7 +3375,9 @@ class GenericContext(BaseContext, t.Generic[C]):
             return
         self._multi_repo_connections_validated = True
 
-        state_connection_source: t.Optional[t.Tuple[Path, ConnectionConfig]] = None
+        state_store_source: t.Optional[
+            t.Tuple[Path, t.Tuple[ConnectionConfig, t.Optional[str]]]
+        ] = None
         gateway_sources: t.Dict[str, t.Tuple[Path, ConnectionConfig]] = {}
 
         for path, config in self.configs.items():
@@ -3388,16 +3390,18 @@ class GenericContext(BaseContext, t.Generic[C]):
                 state_connection = None
 
             if state_connection is not None:
-                if state_connection_source is None:
-                    state_connection_source = (path, state_connection)
-                elif state_connection != state_connection_source[1]:
+                state_store = (state_connection, config.get_state_schema(gateway_name))
+                if state_store_source is None:
+                    state_store_source = (path, state_store)
+                elif state_store != state_store_source[1]:
                     self.console.log_warning(
-                        f"Project '{path}' resolves to a different state connection than project "
-                        f"'{state_connection_source[0]}', whose state connection is used for all "
-                        "projects. SQLMesh reads environment state from a single state connection, "
-                        "so environments planned against the other projects' own state connections "
-                        "are not visible here and their models may never be evaluated by `plan` "
-                        "or `run`. Configure the same `state_connection` in every project."
+                        f"Project '{path}' resolves to a different state connection or "
+                        f"`state_schema` than project '{state_store_source[0]}', whose state "
+                        "store is used for all projects. SQLMesh reads environment state from "
+                        "a single state store, so environments planned against the other "
+                        "projects' own state stores are not visible here and their models may "
+                        "never be evaluated by `plan` or `run`. Configure the same "
+                        "`state_connection` and `state_schema` in every project."
                     )
 
             gateways = config.gateways
