@@ -86,6 +86,7 @@ Optionally, `make install-pre-commit` installs git hooks so ruff and mypy run on
 - Ensure all CI checks pass
 - Include a DCO sign-off on all commits (`git commit -s`)
 - Be responsive to review feedback from maintainers
+- CodeRabbit reviews each pull request once when it opens. Comment `@coderabbitai review` to request another review. Its comments are suggestions: a maintainer's review decides what blocks a merge, and resolving every CodeRabbit comment doesn't mean the PR is ready.
 
 ### Pull Request Titles
 
