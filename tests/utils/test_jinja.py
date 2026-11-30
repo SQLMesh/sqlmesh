@@ -356,7 +356,7 @@ def test_builtin_b64decode_with_env_var(monkeypatch):
 
 
 def test_macro_registry_data_hash_values_with_non_json_vars():
-    from datetime import date
+    from datetime import date, datetime, timezone
 
     macros = MacroExtractor().extract("{% macro m() %}1{% endmacro %}")
 
@@ -370,6 +370,18 @@ def test_macro_registry_data_hash_values_with_non_json_vars():
     reloaded = JinjaMacroRegistry.parse_raw(registry.json())
     assert reloaded.global_objs["vars"]["cutoff"] == "2024-01-02"
     assert reloaded.data_hash_values == registry.data_hash_values
+
+    # Datetimes are written by pydantic in ISO form (`T` separator, `Z` for UTC), which differs
+    # from `str()`, so they must hash to that same text.
+    for value, stored in [
+        (datetime(2024, 1, 2, 3, 4, 5), "2024-01-02T03:04:05"),
+        (datetime(2024, 1, 2, 3, 4, 5, tzinfo=timezone.utc), "2024-01-02T03:04:05Z"),
+    ]:
+        registry = JinjaMacroRegistry(global_objs={"vars": {"cutoff": value}})
+        registry.add_macros(macros)
+        reloaded = JinjaMacroRegistry.parse_raw(registry.json())
+        assert reloaded.global_objs["vars"]["cutoff"] == stored
+        assert reloaded.data_hash_values == registry.data_hash_values
 
     # JSON-serializable globals produce the same values as before.
     plain = JinjaMacroRegistry(global_objs={"vars": {"cutoff": "2024-01-02", "limit": 10}})

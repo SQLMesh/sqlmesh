@@ -13,6 +13,7 @@ from traceback import walk_tb
 
 from jinja2 import Environment, Template, nodes, UndefinedError
 from jinja2.runtime import Macro
+from pydantic_core import to_jsonable_python
 from sqlglot import Dialect, Parser, TokenType
 from sqlglot.expressions import Expression
 
@@ -529,11 +530,16 @@ class JinjaMacroRegistry(PydanticModel):
         trimmed_global_objs = {
             k: self.global_objs[k] for k in ("refs", "sources", "vars") if k in self.global_objs
         }
-        # `default=str` covers values that JSON can't represent, such as dbt vars loaded from an
-        # unquoted YAML date. It doesn't apply to JSON-serializable values, so their hashes are
-        # unchanged. A snapshot stored in state keeps such a value as its string, so hashing the
-        # string form keeps the hash the same after the snapshot is loaded back.
-        data.append(json.dumps(trimmed_global_objs, sort_keys=True, default=str))
+        # Hash the same text pydantic writes to state (dates, datetimes, etc. in their JSON form),
+        # so the hash is unchanged after a snapshot is loaded back. `str` is the fallback for
+        # objects pydantic can't encode. JSON-native values are hashed as before.
+        data.append(
+            json.dumps(
+                trimmed_global_objs,
+                sort_keys=True,
+                default=lambda v: to_jsonable_python(v, fallback=str),
+            )
+        )
 
         return data
 
