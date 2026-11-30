@@ -4872,3 +4872,42 @@ def test_multi_repo_state_connection_tuning_differences_do_not_warn(tmp_path: Pa
 
     warnings = [call_args[0][0] for call_args in mock_warning.call_args_list]
     assert not any("different state connection" in warning for warning in warnings), warnings
+
+
+def test_multi_repo_state_catalog_order_warns(tmp_path: Path) -> None:
+    """DuckDB uses its first `catalogs` entry as the default catalog, so the same
+    catalogs in a different order are a different state store."""
+    repo_one = tmp_path / "repo_one"
+    repo_two = tmp_path / "repo_two"
+    (repo_one / "models").mkdir(parents=True)
+    (repo_two / "models").mkdir(parents=True)
+
+    warehouse = DuckDBConnectionConfig(database=str(tmp_path / "wh.duckdb"))
+    catalog_a = str(tmp_path / "a.duckdb")
+    catalog_b = str(tmp_path / "b.duckdb")
+
+    def make_config(catalogs: t.Dict[str, str]) -> Config:
+        return Config(
+            gateways={
+                "local": GatewayConfig(
+                    connection=warehouse,
+                    state_connection=DuckDBConnectionConfig(catalogs=catalogs),
+                )
+            },
+            default_gateway="local",
+            model_defaults=ModelDefaultsConfig(dialect="duckdb"),
+        )
+
+    context = Context(
+        paths=[repo_one, repo_two],
+        config={
+            repo_one: make_config({"a": catalog_a, "b": catalog_b}),
+            repo_two: make_config({"b": catalog_b, "a": catalog_a}),
+        },
+    )
+
+    with patch.object(get_console(), "log_warning") as mock_warning:
+        assert context.state_sync is not None
+
+    warnings = [call_args[0][0] for call_args in mock_warning.call_args_list]
+    assert any("different state connection" in warning for warning in warnings), warnings

@@ -3380,7 +3380,7 @@ class GenericContext(BaseContext, t.Generic[C]):
         adapter_settings = set(ConnectionConfig.model_fields) - {"type_"}
 
         state_store_source: t.Optional[
-            t.Tuple[Path, t.Tuple[t.Dict[str, t.Any], t.Optional[str]]]
+            t.Tuple[Path, t.Tuple[t.Dict[str, t.Any], t.Optional[str], t.Optional[str]]]
         ] = None
         gateway_sources: t.Dict[str, t.Tuple[Path, ConnectionConfig]] = {}
 
@@ -3394,9 +3394,12 @@ class GenericContext(BaseContext, t.Generic[C]):
                 state_connection = None
 
             if state_connection is not None:
+                # The default catalog is part of the store: e.g. DuckDB uses the first of
+                # its `catalogs`, which equal dicts in a different order don't reveal.
                 # `None` and `""` both mean the connection's default schema.
                 state_store = (
                     state_connection.model_dump(exclude=adapter_settings),
+                    state_connection.get_catalog(),
                     config.get_state_schema(gateway_name) or None,
                 )
                 if state_store_source is None:
