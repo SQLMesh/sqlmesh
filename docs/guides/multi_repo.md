@@ -4,6 +4,10 @@ Although mono repos are convenient and easy to use, sometimes your organization 
 SQLMesh provides native support for multiple repos and makes it easy to maintain data consistency and correctness even with multiple repos.
 If you are wanting to separate your systems/data and provide isolation, checkout the [isolated systems guide](https://sqlmesh.readthedocs.io/en/stable/guides/isolated_systems/?h=isolated).
 
+!!! note
+
+    All projects of a multi-repo setup should share the same [state connection](../reference/configuration.md#connections): SQLMesh reads environment state from a single state connection, so if the projects resolve to different ones, the first project's state connection is used for all of them and commands like `plan` and `run` log a warning, because environments planned against the other projects' own state connections are not visible. Gateways that share a name across projects should also be defined identically — otherwise the definition from the first project wins, with a warning.
+
 ## Bootstrapping multiple projects
 Setting up SQLMesh with multiple repos is quite simple. Copy the contents of this example [multi-repo project](https://github.com/SQLMesh/sqlmesh/tree/main/examples/multi).
 

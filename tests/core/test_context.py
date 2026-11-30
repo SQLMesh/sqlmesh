@@ -4680,3 +4680,79 @@ def test_grants_through_plan_apply(sushi_context, mocker):
     # plan for prod
     sushi_context.plan(no_prompts=True, auto_apply=True)
     assert sync_grants_mock.call_count == 2
+
+
+def test_multi_repo_mismatched_state_connections_warn(tmp_path: Path) -> None:
+    """Multi-repo state should be shared: with differing state connections, the first
+    project's state connection is used and the other projects' environments are not
+    visible, so a warning points this out instead of leaving the run silent."""
+    repo_one = tmp_path / "repo_one"
+    repo_two = tmp_path / "repo_two"
+    (repo_one / "models").mkdir(parents=True)
+    (repo_two / "models").mkdir(parents=True)
+
+    def make_config(database: str) -> Config:
+        return Config(
+            gateways={
+                "local": GatewayConfig(
+                    connection=DuckDBConnectionConfig(database=str(tmp_path / database))
+                )
+            },
+            default_gateway="local",
+            model_defaults=ModelDefaultsConfig(dialect="duckdb"),
+        )
+
+    context = Context(
+        paths=[repo_one, repo_two],
+        config={
+            repo_one: make_config("one.duckdb"),
+            repo_two: make_config("two.duckdb"),
+        },
+    )
+
+    with patch.object(get_console(), "log_warning") as mock_warning:
+        assert context.state_sync is not None
+
+    warnings = [call_args[0][0] for call_args in mock_warning.call_args_list]
+    assert any("resolves to a different state connection" in warning for warning in warnings), (
+        warnings
+    )
+
+
+def test_multi_repo_conflicting_gateway_definitions_warn(tmp_path: Path) -> None:
+    """A shared state connection is accepted, but same-named gateways that differ
+    across projects log a warning because the first definition wins."""
+    repo_one = tmp_path / "repo_one"
+    repo_two = tmp_path / "repo_two"
+    (repo_one / "models").mkdir(parents=True)
+    (repo_two / "models").mkdir(parents=True)
+
+    state_connection = DuckDBConnectionConfig(database=str(tmp_path / "state.duckdb"))
+
+    def make_config(database: str) -> Config:
+        return Config(
+            gateways={
+                "local": GatewayConfig(
+                    connection=DuckDBConnectionConfig(database=str(tmp_path / database)),
+                    state_connection=state_connection,
+                )
+            },
+            default_gateway="local",
+            model_defaults=ModelDefaultsConfig(dialect="duckdb"),
+        )
+
+    context = Context(
+        paths=[repo_one, repo_two],
+        config={
+            repo_one: make_config("one.duckdb"),
+            repo_two: make_config("two.duckdb"),
+        },
+    )
+
+    with patch.object(get_console(), "log_warning") as mock_warning:
+        assert context.state_sync is not None
+
+    warnings = [call_args[0][0] for call_args in mock_warning.call_args_list]
+    assert any("Gateway 'local' is defined differently" in warning for warning in warnings), (
+        warnings
+    )
