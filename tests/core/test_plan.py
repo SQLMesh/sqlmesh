@@ -5455,6 +5455,54 @@ def test_indirectly_modified_forward_only_model_additive_change(
         PlanBuilder(diff_struct_add).build()
 
 
+@pytest.mark.parametrize("stored_forward_only", [True, False])
+def test_schema_check_uses_stored_parent_vote(make_snapshot, stored_forward_only):
+    kind = IncrementalByTimeRangeKind(
+        time_column="ds", forward_only=True, on_destructive_change=OnDestructiveChange.ALLOW
+    )
+    old_a = SqlModel(
+        name="db.a",
+        dialect="postgres",
+        kind=kind,
+        query=parse_one("SELECT 'x'::TEXT AS val, '2022-01-01'::DATE AS ds", read="postgres"),
+    )
+    new_a = SqlModel(
+        name="db.a",
+        dialect="postgres",
+        kind=kind,
+        query=parse_one("SELECT 1::INT AS val, '2022-01-01'::DATE AS ds", read="postgres"),
+    )
+    old_b = SqlModel(name="db.b", dialect="postgres", query=parse_one("SELECT 1 AS id"))
+    new_b = SqlModel(name="db.b", dialect="postgres", query=parse_one("SELECT 2 AS id"))
+    child_query = "SELECT a.val, a.ds FROM db.a AS a CROSS JOIN db.b AS b"
+
+    def child_model():
+        return SqlModel(
+            name="db.child",
+            dialect="postgres",
+            kind=IncrementalByTimeRangeKind(time_column="ds"),
+            query=parse_one(child_query, read="postgres"),
+        )
+
+    old, new, diff = _build_snapshots_and_diff(
+        make_snapshot,
+        [old_a, old_b, child_model()],
+        [new_a, new_b, child_model()],
+        new_snapshot_names={new_a.fqn, child_model().fqn},
+    )
+    new[new_b.fqn].categorize_as(SnapshotChangeCategory.BREAKING, forward_only=stored_forward_only)
+    builder = PlanBuilder(diff).set_choice(new[new_a.fqn], SnapshotChangeCategory.BREAKING)
+    child = new[child_model().fqn]
+    if stored_forward_only:
+        with pytest.raises(PlanError, match="requires a destructive change"):
+            builder.build()
+        assert child.reuses_previous_version
+    else:
+        builder.build()
+        assert child.change_category == SnapshotChangeCategory.INDIRECT_BREAKING
+        assert child.version != old[child.name].version
+
+
 def test_indirect_downstream_inherits_forward_only_and_view_embedded_handling(
     make_snapshot, mocker: MockerFixture
 ):
@@ -6051,13 +6099,14 @@ def test_plan_builder_schema_differ_overrides(make_snapshot):
     assert PlanBuilder(_make_widening_diff()).build()
 
     # With default (None) override treat_alter_data_type_as_destructive=True -> raises PlanError
-    with pytest.raises(
-        PlanError, match=r"Plan requires a destructive change to a forward-only model\."
-    ):
-        PlanBuilder(
-            _make_widening_diff(),
-            schema_differ_overrides={None: {"treat_alter_data_type_as_destructive": True}},
-        ).build()
+    for default_gateway in (None, ""):
+        with pytest.raises(
+            PlanError, match=r"Plan requires a destructive change to a forward-only model\."
+        ):
+            PlanBuilder(
+                _make_widening_diff(default_gateway),
+                schema_differ_overrides={None: {"treat_alter_data_type_as_destructive": True}},
+            ).build()
 
     # Per-gateway override: gw_a unaffected, gw_b raises PlanError
     gateway_overrides: t.Dict[t.Optional[str], t.Dict[str, t.Any]] = {
@@ -6359,10 +6408,11 @@ def test_treat_alter_data_type_as_destructive_with_ignore_policies(
 
 
 def test_scd_type_2_by_time_updated_at_type_follows_time_data_type(make_snapshot):
-    """The physical `updated_at` column is always created with `time_data_type`, so changing the
-    projected type of that column is not a physical schema change."""
+    """Annotated SCD models create `updated_at` with `time_data_type`."""
 
-    def _scd_model(updated_at_type: str, time_data_type: str = "TIMESTAMP") -> SqlModel:
+    def _scd_model(
+        updated_at_type: str, time_data_type: str = "TIMESTAMP", value: str = "'a'::TEXT"
+    ) -> SqlModel:
         return SqlModel(
             name="db.scd",
             dialect="duckdb",
@@ -6370,7 +6420,7 @@ def test_scd_type_2_by_time_updated_at_type_follows_time_data_type(make_snapshot
                 unique_key=["id"], updated_at_name="updated_at", time_data_type=time_data_type
             ),
             query=parse_one(
-                f"SELECT 1::INT AS id, 'a'::TEXT AS val, '2022-01-01'::{updated_at_type} AS updated_at",
+                f"SELECT 1::INT AS id, {value} AS val, '2022-01-01'::{updated_at_type} AS updated_at",
                 read="duckdb",
             ),
         )
@@ -6391,19 +6441,28 @@ def test_scd_type_2_by_time_updated_at_type_follows_time_data_type(make_snapshot
     ):
         PlanBuilder(diff).build()
 
+    # An unannotated model creates the table from the query and retains the projected type.
+    old = _scd_model("DATE", value="NULL")
+    new = _scd_model("TIMESTAMP", value="NULL")
+    assert not old.annotated and not new.annotated
+    _, _, diff = _build_snapshots_and_diff(make_snapshot, [old], [new])
+    with pytest.raises(PlanError, match="requires a destructive change"):
+        PlanBuilder(diff).build()
+
 
 @pytest.mark.parametrize(
-    "old_policies, expect_error",
+    "old_policies, previous_version_reused, expect_error",
     [
         # The previous definition ignored additions, so its physical table may not contain the
         # columns that its definition lists. The drop is deferred to physical validation.
-        ({"on_additive_change": OnAdditiveChange.IGNORE}, False),
-        # The previous schema establishes the drop, keep the static error.
-        ({}, True),
+        ({"on_additive_change": OnAdditiveChange.IGNORE}, True, False),
+        # A freshly built table includes the column, even under an ignored additive policy.
+        ({"on_additive_change": OnAdditiveChange.IGNORE}, False, True),
+        ({}, False, True),
     ],
 )
 def test_forward_only_static_check_defers_when_previous_policy_ignored_changes(
-    make_snapshot, old_policies, expect_error
+    make_snapshot, old_policies, previous_version_reused, expect_error
 ):
     def _model(query: str, **policies: t.Any) -> SqlModel:
         return SqlModel(
@@ -6423,7 +6482,14 @@ def test_forward_only_static_check_defers_when_previous_policy_ignored_changes(
 
     old = _model("SELECT 1::INT AS id, 'x'::TEXT AS b, '2022-01-01'::DATE AS ds", **old_policies)
     new = _model("SELECT 1::INT AS id, '2022-01-01'::DATE AS ds")
-    _, _, diff = _build_snapshots_and_diff(make_snapshot, [old], [new])
+    old_snapshots, new_snapshots, diff = _build_snapshots_and_diff(make_snapshot, [old], [new])
+    if previous_version_reused:
+        original = make_snapshot(new)
+        original.categorize_as(SnapshotChangeCategory.BREAKING)
+        old_snapshot = old_snapshots[old.fqn]
+        old_snapshot.previous_versions = original.all_versions
+        old_snapshot.categorize_as(SnapshotChangeCategory.BREAKING, forward_only=True)
+        new_snapshots[new.fqn].previous_versions = old_snapshot.all_versions
 
     if expect_error:
         with pytest.raises(
@@ -6432,3 +6498,38 @@ def test_forward_only_static_check_defers_when_previous_policy_ignored_changes(
             PlanBuilder(diff).build()
     else:
         assert PlanBuilder(diff).build()
+
+
+@pytest.mark.parametrize("physical_size", [10, 30])
+def test_forward_only_static_check_uses_physical_type_after_ignored_addition(
+    make_snapshot, physical_size
+):
+    def model(size: int, on_additive_change: OnAdditiveChange) -> SqlModel:
+        return SqlModel(
+            name="db.m",
+            dialect="postgres",
+            kind=IncrementalByTimeRangeKind(
+                time_column="ds", forward_only=True, on_additive_change=on_additive_change
+            ),
+            query=parse_one(
+                f"SELECT 'x'::VARCHAR({size}) AS val, '2022-01-01'::DATE AS ds", read="postgres"
+            ),
+        )
+
+    old = model(50, OnAdditiveChange.IGNORE)
+    new = model(20, OnAdditiveChange.ALLOW)
+    old_snapshots, new_snapshots, diff = _build_snapshots_and_diff(make_snapshot, [old], [new])
+    original = make_snapshot(model(physical_size, OnAdditiveChange.IGNORE))
+    original.categorize_as(SnapshotChangeCategory.BREAKING)
+    old_snapshot = old_snapshots[old.fqn]
+    old_snapshot.previous_versions = original.all_versions
+    old_snapshot.categorize_as(SnapshotChangeCategory.BREAKING, forward_only=True)
+    new_snapshots[new.fqn].previous_versions = old_snapshot.all_versions
+    builder = PlanBuilder(
+        diff, get_existing_table_columns=lambda _: original.model.columns_to_types
+    )
+    if physical_size > 20:
+        with pytest.raises(PlanError, match="requires a destructive change"):
+            builder.build()
+    else:
+        assert builder.build()

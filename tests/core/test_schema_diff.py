@@ -2532,11 +2532,13 @@ def test_prepare_columns_for_static_diff_does_not_alias_input_types():
         assert {k: v.sql("databricks") for k, v in new_cols.items()} == new_sql
 
 
-def test_prepare_columns_for_static_diff_positional_struct_fields():
-    # Positional (unnamed) struct fields, e.g. produced by annotating STRUCT(1, NULL).
+@pytest.mark.parametrize("old_field_type", ["NULL", "INT"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_prepare_columns_for_static_diff_positional_struct_fields(old_field_type, nested):
+    # Positional fields can have unknown or fully known types, including inside another type.
     old_struct = exp.DataType(
         this=exp.DataType.Type.STRUCT,
-        expressions=[exp.DataType.build("INT"), exp.DataType.build("NULL")],
+        expressions=[exp.DataType.build("INT"), exp.DataType.build(old_field_type)],
         nested=True,
     )
     new_struct = exp.DataType(
@@ -2544,5 +2546,12 @@ def test_prepare_columns_for_static_diff_positional_struct_fields():
         expressions=[exp.DataType.build("INT"), exp.DataType.build("VARCHAR")],
         nested=True,
     )
+    if nested:
+        old_struct = exp.DataType(
+            this=exp.DataType.Type.ARRAY, expressions=[old_struct], nested=True
+        )
+        new_struct = exp.DataType(
+            this=exp.DataType.Type.ARRAY, expressions=[new_struct], nested=True
+        )
     # Positional shapes can't be compared by name, so the comparison is deferred (not a KeyError).
     assert prepare_columns_for_static_diff({"s": old_struct}, {"s": new_struct}) is None

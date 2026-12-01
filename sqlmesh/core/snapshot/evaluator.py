@@ -446,8 +446,14 @@ class SnapshotEvaluator:
         for snapshot in target_snapshots:
             if not snapshot.is_model or snapshot.is_symbolic:
                 continue
-            if snapshot.snapshot_id not in existing_data_objects or (
-                snapshot.is_seed and not snapshot.intervals
+            if (
+                snapshot.snapshot_id not in existing_data_objects
+                or (snapshot.is_seed and not snapshot.intervals)
+                or (
+                    snapshot.is_paused
+                    and self._should_check_dev_schema(snapshot, deployability_index)
+                    and not self._can_clone(snapshot, deployability_index)
+                )
             ):
                 snapshots_to_create.append(snapshot)
 
@@ -756,6 +762,21 @@ class SnapshotEvaluator:
         if target_table_exists is None:
             target_table_exists = adapter.table_exists(target_table_name)
         was_creating = not target_table_exists
+        if (
+            target_table_exists
+            and batch_index == 0
+            and snapshot.is_paused
+            and self._should_check_dev_schema(snapshot, deployability_index)
+            and not self._can_clone(snapshot, deployability_index)
+        ):
+            self._check_dev_schema_compatibility(
+                snapshot,
+                target_table_name,
+                deployability_index,
+                allow_destructive_snapshots,
+                allow_additive_snapshots,
+                drop_on_failure=False,
+            )
         is_first_insert = (
             not _intervals(snapshot, deployability_index) or not target_table_exists
         ) and batch_index == 0
@@ -942,12 +963,28 @@ class SnapshotEvaluator:
         if not snapshot.is_model:
             return
 
-        logger.info("Creating a physical table for snapshot %s", snapshot.snapshot_id)
-        update_execution(
-            target=snapshot.table_name(is_deployable=deployability_index.is_deployable(snapshot)),
-        )
-
         adapter = self.get_adapter(snapshot.model.gateway)
+        is_table_deployable = deployability_index.is_deployable(snapshot)
+        target_table_name = snapshot.table_name(is_deployable=is_table_deployable)
+        update_execution(target=target_table_name)
+        if (
+            self._should_check_dev_schema(snapshot, deployability_index)
+            and not self._can_clone(snapshot, deployability_index)
+            and adapter.get_data_object(target_table_name) is not None
+        ):
+            self._check_dev_schema_compatibility(
+                snapshot,
+                target_table_name,
+                deployability_index,
+                allow_destructive_snapshots,
+                allow_additive_snapshots,
+                drop_on_failure=False,
+            )
+            if on_complete is not None:
+                on_complete(snapshot)
+            return
+
+        logger.info("Creating a physical table for snapshot %s", snapshot.snapshot_id)
         create_render_kwargs: t.Dict[str, t.Any] = dict(
             engine_adapter=adapter,
             snapshots=snapshots,
@@ -980,8 +1017,6 @@ class SnapshotEvaluator:
                     run_pre_post_statements=True,
                 )
             else:
-                is_table_deployable = deployability_index.is_deployable(snapshot)
-                target_table_name = snapshot.table_name(is_deployable=is_table_deployable)
                 self._execute_create(
                     snapshot=snapshot,
                     table_name=target_table_name,
@@ -1190,6 +1225,20 @@ class SnapshotEvaluator:
             adapter.drop_table(target_table_name)
             raise
 
+    def _should_check_dev_schema(
+        self, snapshot: Snapshot, deployability_index: DeployabilityIndex
+    ) -> bool:
+        return (
+            snapshot.is_model
+            and snapshot.is_materialized
+            and not snapshot.is_seed
+            and not snapshot.is_managed
+            and not snapshot.is_dbt_custom
+            and (snapshot.is_no_rebuild or snapshot.reuses_pinned_version)
+            and bool(snapshot.previous_versions)
+            and not deployability_index.is_deployable(snapshot)
+        )
+
     def _check_dev_schema_compatibility(
         self,
         snapshot: Snapshot,
@@ -1197,17 +1246,10 @@ class SnapshotEvaluator:
         deployability_index: DeployabilityIndex,
         allow_destructive_snapshots: t.Set[str],
         allow_additive_snapshots: t.Set[str],
+        *,
+        drop_on_failure: bool = True,
     ) -> None:
-        if (
-            not snapshot.is_model
-            or not snapshot.is_materialized
-            or snapshot.is_seed
-            or snapshot.is_managed
-            or snapshot.is_dbt_custom
-            or not snapshot.is_no_rebuild
-            or not snapshot.previous_versions
-            or deployability_index.is_deployable(snapshot)
-        ):
+        if not self._should_check_dev_schema(snapshot, deployability_index):
             return
 
         needs_destructive = snapshot.needs_destructive_check(allow_destructive_snapshots)
@@ -1220,8 +1262,8 @@ class SnapshotEvaluator:
         try:
             if (
                 prod_table_name == dev_table_name
-                or not adapter.table_exists(prod_table_name)
-                or not adapter.table_exists(dev_table_name)
+                or adapter.get_data_object(prod_table_name) is None
+                or adapter.get_data_object(dev_table_name) is None
             ):
                 return
 
@@ -1236,11 +1278,13 @@ class SnapshotEvaluator:
             )
             _check_additive_schema_change(snapshot, alter_operations, allow_additive_snapshots)
         except Exception:
-            # Don't leave an unvalidated preview behind: a retry would skip creating it again.
-            try:
-                adapter.drop_table(dev_table_name)
-            except Exception:
-                logger.exception("Failed to drop the dev preview table '%s'", dev_table_name)
+            # Only drop a preview created by this attempt. A retry of the pending snapshot checks
+            # an existing preview again if cleanup failed.
+            if drop_on_failure:
+                try:
+                    adapter.drop_table(dev_table_name)
+                except Exception:
+                    logger.exception("Failed to drop the dev preview table '%s'", dev_table_name)
             raise
 
     @observe_snapshot("physical", "schema_migration")

@@ -6442,16 +6442,16 @@ def test_dev_preview_schema_introspection_failure_drops_dev_table_and_retry_vali
     assert isinstance(exc_info.value.errors[0].__cause__, RuntimeError)
     assert not adapter.table_exists(dev_table)
 
-    # A failing existence check on the prod table (after the preview was created) is handled alike.
+    # A failed DESCRIBE of an existing production table must not be interpreted as absence.
     prod_table = prod_snapshot.table_name(is_deployable=True)
-    original_table_exists = type(adapter).table_exists
+    original_execute = type(adapter).execute
 
-    def flaky_table_exists(self, table_name, *args, **kwargs):
-        if str(table_name) == prod_table and original_table_exists(self, dev_table):
-            raise RuntimeError("transient exists")
-        return original_table_exists(self, table_name, *args, **kwargs)
+    def flaky_execute(self, query, *args, **kwargs):
+        if isinstance(query, exp.Describe) and query.this == exp.to_table(prod_table):
+            raise RuntimeError("transient describe")
+        return original_execute(self, query, *args, **kwargs)
 
-    flaky = mocker.patch.object(type(adapter), "table_exists", flaky_table_exists)
+    flaky = mocker.patch.object(type(adapter), "execute", flaky_execute)
     with pytest.raises(SnapshotCreationFailedError) as exists_info:
         evaluator.create(
             [dev_snapshot],
@@ -6459,7 +6459,7 @@ def test_dev_preview_schema_introspection_failure_drops_dev_table_and_retry_vali
             deployability_index=DeployabilityIndex.none_deployable(),
         )
     mocker.stop(flaky)
-    assert "transient exists" in str(exists_info.value.errors[0].__cause__)
+    assert str(exists_info.value.errors[0].__cause__) == "transient describe"
     assert not adapter.table_exists(dev_table)
 
     # A failing cleanup must not mask the original error.
@@ -6478,9 +6478,10 @@ def test_dev_preview_schema_introspection_failure_drops_dev_table_and_retry_vali
     mocker.stop(failing)
     mocker.stop(failing_drop)
     assert str(drop_info.value.errors[0].__cause__) == "transient"
-    adapter.drop_table(dev_table)
+    assert adapter.table_exists(dev_table)
 
-    # The retry creates the preview again and now validates it.
+    # A new evaluator also revalidates the preview left behind by the earlier attempt.
+    evaluator = SnapshotEvaluator(adapter)
     with pytest.raises(SnapshotCreationFailedError) as retry_info:
         evaluator.create(
             [dev_snapshot],
@@ -6488,4 +6489,4 @@ def test_dev_preview_schema_introspection_failure_drops_dev_table_and_retry_vali
             deployability_index=DeployabilityIndex.none_deployable(),
         )
     assert isinstance(retry_info.value.errors[0].__cause__, DestructiveChangeError)
-    assert not adapter.table_exists(dev_table)
+    assert adapter.table_exists(dev_table)

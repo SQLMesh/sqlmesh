@@ -1786,12 +1786,65 @@ def test_forward_only_dev_plan_destructive_change_blocks_prod_plan_until_allowed
     assert context.engine_adapter.columns("db.m")["val"] == exp.DataType.build("INT")
 
 
-def test_drop_after_ignored_additive_change_still_caught_by_physical_validation(
-    tmp_path: Path, mocker: MockerFixture
+@pytest.mark.parametrize("known_schema", [True, False])
+def test_dev_plan_checks_additions_to_existing_pinned_version(
+    tmp_path: Path, mocker: MockerFixture, known_schema: bool
 ):
-    """The static plan check defers drops when the previous definition ignored additive changes
-    (the physical table may not have those columns), but dropping a column that really exists
-    physically must still be rejected by the physical validation during dev apply."""
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+
+    def write_model(projections: str, where: str = "", *, changed: bool = False) -> None:
+        kind = "INCREMENTAL_BY_UNIQUE_KEY" if changed else "INCREMENTAL_BY_TIME_RANGE"
+        key = "unique_key id" if changed else "time_column ds"
+        (models_dir / "down.sql").write_text(
+            f"""
+            MODEL (
+                name db.down,
+                kind {kind} ({key}, forward_only true, on_additive_change error),
+                physical_version 'v1',
+                start '2023-01-01'
+            );
+            SELECT {projections} FROM raw_src WHERE ds BETWEEN @start_ds AND @end_ds {where};
+            """
+        )
+
+    write_model("id::INT AS id, ds::DATE AS ds" if known_schema else "*")
+    context = _make_duckdb_context(tmp_path)
+    context.engine_adapter.execute(
+        "CREATE TABLE raw_src AS SELECT 1 AS id, DATE '2023-01-01' AS ds"
+    )
+    context.plan("prod", execution_time="2023-01-02", auto_apply=True, no_prompts=True)
+    context.engine_adapter.execute("ALTER TABLE raw_src ADD COLUMN b INT")
+    write_model(
+        "id::INT AS id, ds::DATE AS ds, b::INT AS b" if known_schema else "*",
+        "AND id > 0",
+        changed=True,
+    )
+    context.load()
+    snapshot = context.get_snapshot("db.down", raise_if_missing=True)
+    builder = context.plan_builder("dev", execution_time="2023-01-02", no_auto_categorization=True)
+    builder.set_choice(snapshot, SnapshotChangeCategory.BREAKING)
+
+    if known_schema:
+        with pytest.raises(PlanError, match="requires an additive change"):
+            builder.build()
+    else:
+        failed_models_spy = mocker.spy(context.console, "log_failed_models")
+        plan = builder.build()
+        assert not plan.deployability_index.is_deployable(snapshot)
+        assert not plan.snapshots[snapshot.snapshot_id].is_no_rebuild
+        with pytest.raises(PlanError):
+            context.apply(plan)
+        _assert_failed_on_db_down(failed_models_spy, AdditiveChangeError)
+        assert not context.engine_adapter.table_exists(
+            plan.snapshots[snapshot.snapshot_id].table_name(is_deployable=False)
+        )
+
+    assert set(context.engine_adapter.columns("db.down")) == {"id", "ds"}
+
+
+def test_plan_checks_physical_drops_after_ignored_additive_change(tmp_path: Path):
+    """A plan can drop an ignored addition but still rejects dropping a physical column."""
     models_dir = tmp_path / "models"
     models_dir.mkdir(parents=True)
 
@@ -1814,7 +1867,6 @@ def test_drop_after_ignored_additive_change_still_caught_by_physical_validation(
 
     write_model("id::INT AS id, val::TEXT AS val, ds::DATE AS ds", on_additive="error")
     context = _make_duckdb_context(tmp_path)
-    failed_models_spy = mocker.spy(context.console, "log_failed_models")
     context.engine_adapter.execute(
         "CREATE TABLE raw_src AS SELECT 1 AS id, 'x' AS val, 2 AS c, '2023-01-01' AS ds"
     )
@@ -1829,13 +1881,14 @@ def test_drop_after_ignored_additive_change_still_caught_by_physical_validation(
     context.plan("prod", execution_time="2023-01-02", auto_apply=True, no_prompts=True)
     assert set(context.engine_adapter.columns("db.down")) == {"id", "val", "ds"}
 
-    # Drops `c` (never physical, deferred) and `val` (physical, must be rejected).
+    # Removing `c` from the saved model does not affect the physical table.
+    write_model("id::INT AS id, val::TEXT AS val, ds::DATE AS ds", on_additive="ignore")
+    context.load()
+    context.plan_builder("dev", execution_time="2023-01-02").build()
+
+    # Removing `val` is a physical drop and the builder rejects it before applying the plan.
     write_model("id::INT AS id, ds::DATE AS ds", on_additive="ignore")
     context.load()
-    failed_models_spy.reset_mock()
-    with pytest.raises(PlanError):
-        context.plan("dev", execution_time="2023-01-02", auto_apply=True, no_prompts=True)
-    _assert_failed_on_db_down(failed_models_spy, DestructiveChangeError)
+    with pytest.raises(PlanError, match="requires a destructive change"):
+        context.plan_builder("dev", execution_time="2023-01-02").build()
     assert set(context.engine_adapter.columns("db.down")) == {"id", "val", "ds"}
-    down_snapshot = context.get_snapshot("db.down", raise_if_missing=True)
-    assert not context.engine_adapter.table_exists(down_snapshot.table_name(is_deployable=False))

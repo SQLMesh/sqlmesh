@@ -1927,6 +1927,13 @@ class GenericContext(BaseContext, t.Generic[C]):
                         if gw_overrides:
                             has_schema_differ_overrides = True
 
+        def get_existing_table_columns(snapshot: Snapshot) -> t.Optional[t.Dict[str, exp.DataType]]:
+            adapter = self.snapshot_evaluator.get_adapter(snapshot.model_gateway)
+            table_name = snapshot.table_name()
+            if adapter.get_data_object(table_name) is None:
+                return None
+            return adapter.columns(table_name)
+
         return self.PLAN_BUILDER_TYPE(
             context_diff=context_diff,
             start=start,
@@ -1973,6 +1980,7 @@ class GenericContext(BaseContext, t.Generic[C]):
             schema_differ_overrides=(
                 schema_differ_overrides if has_schema_differ_overrides else None
             ),
+            get_existing_table_columns=get_existing_table_columns,
         )
 
     def apply(

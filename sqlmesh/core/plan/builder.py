@@ -31,7 +31,6 @@ from sqlmesh.core.schema_diff import (
     has_drop_alteration,
     has_additive_alteration,
     prepare_columns_for_static_diff,
-    TableAlterDropColumnOperation,
     TableAlterOperation,
 )
 from sqlmesh.core.snapshot import (
@@ -68,15 +67,14 @@ DOWNSTREAM_REBUILD_NOT_REQUIRED_CATEGORIES = {
 def _physical_columns_to_types(model: Model) -> t.Optional[t.Dict[str, exp.DataType]]:
     """Returns the model's columns as they are materialized in the physical table.
 
-    SCD Type 2 by time models always create the `updated_at` column with `time_data_type`,
-    regardless of the type that the model's query projects.
-
-    Table creation only forces this for annotated models. For unannotated ones the comparison is
-    still consistent: both sides are overridden the same way, and `valid_from` / `valid_to` already
-    use `time_data_type`.
+    For annotated SCD Type 2 by time models, table creation uses `time_data_type` for `updated_at`.
     """
     columns_to_types = model.columns_to_types
-    if columns_to_types is not None and isinstance(model.kind, SCDType2ByTimeKind):
+    if (
+        model.annotated
+        and columns_to_types is not None
+        and isinstance(model.kind, SCDType2ByTimeKind)
+    ):
         columns_to_types = dict(columns_to_types)
         updated_at = model.kind.updated_at_name.name
         if updated_at in columns_to_types:
@@ -132,6 +130,8 @@ class PlanBuilder:
         explain: Whether to explain the plan instead of applying it.
         schema_differ_overrides: Optional mapping from gateway name (or None for the default
             gateway) to SchemaDiffer keyword argument overrides for static schema diffing.
+        get_existing_table_columns: Optional lookup for a physical schema when previous ignored
+            schema changes could have made the saved model definition inaccurate.
     """
 
     def __init__(
@@ -173,6 +173,9 @@ class PlanBuilder:
         user_provided_flags: t.Optional[t.Dict[str, UserProvidedFlags]] = None,
         selected_models: t.Optional[t.Set[str]] = None,
         schema_differ_overrides: t.Optional[t.Dict[t.Optional[str], t.Dict[str, t.Any]]] = None,
+        get_existing_table_columns: t.Optional[
+            t.Callable[[Snapshot], t.Optional[t.Dict[str, exp.DataType]]]
+        ] = None,
     ):
         self._context_diff = context_diff
         self._no_gaps = no_gaps
@@ -219,6 +222,7 @@ class PlanBuilder:
         self._user_provided_flags = user_provided_flags
         self._selected_models = selected_models
         self._explain = explain
+        self._get_existing_table_columns = get_existing_table_columns
 
         self._start = start
         if not self._start and self._forward_only_preview_needed:
@@ -639,30 +643,10 @@ class PlanBuilder:
         return not self._is_breaking_kind_or_seed_modification(s_id)
 
     def _check_destructive_additive_changes(self, dag: DAG[SnapshotId]) -> None:
-        effective_forward_only: t.Dict[SnapshotId, bool] = {}
-
         for s_id in dag:
             snapshot = self._context_diff.snapshots.get(s_id)
             if not snapshot:
                 continue
-
-            if snapshot.is_seed or self._is_breaking_kind_or_seed_modification(s_id):
-                is_fo = False
-            elif (
-                snapshot.is_forward_only or self._forward_only or self._is_forward_only_change(s_id)
-            ):
-                is_fo = True
-            elif self._context_diff.indirectly_modified(s_id.name):
-                upstream_new_fo = {
-                    effective_forward_only[p_id]
-                    for p_id in dag.upstream(s_id)
-                    if p_id in effective_forward_only
-                    and self._is_new_snapshot(self._context_diff.snapshots[p_id])
-                }
-                is_fo = upstream_new_fo == {True}
-            else:
-                is_fo = False
-            effective_forward_only[s_id] = is_fo
 
             if s_id.name not in self._context_diff.modified_snapshots:
                 continue
@@ -674,6 +658,14 @@ class PlanBuilder:
             if not snapshot.is_model or not snapshot.is_materialized or snapshot.is_seed:
                 continue
 
+            new, old = self._context_diff.modified_snapshots[snapshot.name]
+            if should_force_rebuild(old, new) and not (
+                snapshot.reuses_pinned_version
+                and old.is_materialized
+                and old.is_view == new.is_view
+            ):
+                continue
+
             is_final_indirect_non_breaking = (
                 snapshot.categorized
                 and snapshot.is_indirect_non_breaking
@@ -683,30 +675,44 @@ class PlanBuilder:
                     if p_id in self._context_diff.snapshots
                 )
             )
-            if not (is_fo or is_final_indirect_non_breaking):
+            if snapshot.categorized:
+                if snapshot.model.physical_version and not snapshot.reuses_pinned_version:
+                    continue
+                if not (
+                    snapshot.is_forward_only
+                    or is_final_indirect_non_breaking
+                    or snapshot.reuses_pinned_version
+                ):
+                    continue
+            elif not self._compute_snapshot_forward_only(s_id):
                 continue
 
             needs_destructive_check = snapshot.needs_destructive_check(
                 self._allow_destructive_models
             )
             needs_additive_check = snapshot.needs_additive_check(self._allow_additive_models)
-            new, old = self._context_diff.modified_snapshots[snapshot.name]
-
             if not (needs_destructive_check or needs_additive_check):
                 continue
-            comparable = prepare_columns_for_static_diff(
-                _physical_columns_to_types(old.model), _physical_columns_to_types(new.model)
-            )
+            old_columns_to_types = _physical_columns_to_types(old.model)
+            new_columns_to_types = _physical_columns_to_types(new.model)
+            if (
+                old.model.on_additive_change.is_ignore
+                and old.reuses_previous_version
+                and new_columns_to_types
+            ):
+                # The saved definition can describe columns or types we never migrated. Compare
+                # against the physical schema or leave the decision to preview/production validation.
+                old_columns_to_types = (
+                    self._get_existing_table_columns(old)
+                    if self._get_existing_table_columns
+                    else None
+                )
+            comparable = prepare_columns_for_static_diff(old_columns_to_types, new_columns_to_types)
             if comparable is None:
                 continue
 
             old_columns_to_types, new_columns_to_types = comparable
-            if snapshot.model_gateway in self._schema_differ_overrides:
-                differ_overrides = self._schema_differ_overrides[snapshot.model_gateway] or None
-            elif snapshot.model_gateway is None:
-                differ_overrides = self._schema_differ_overrides.get(None) or None
-            else:
-                differ_overrides = None
+            differ_overrides = self._schema_differ_overrides.get(snapshot.model_gateway or None)
 
             alter_operations = t.cast(
                 t.List[TableAlterOperation],
@@ -720,16 +726,6 @@ class PlanBuilder:
                     ignore_additive=new.model.on_additive_change.is_ignore,
                 ),
             )
-
-            if old.model.on_additive_change.is_ignore:
-                # Columns that the previous definition added under an ignored additive policy may
-                # never have reached its physical table, so the saved definitions can't establish
-                # that dropping them is destructive. That is left to the physical validation.
-                alter_operations = [
-                    op
-                    for op in alter_operations
-                    if not isinstance(op, TableAlterDropColumnOperation)
-                ]
 
             snapshot_name = snapshot.name
             model_dialect = snapshot.model.dialect
