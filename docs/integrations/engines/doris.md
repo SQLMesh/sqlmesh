@@ -87,6 +87,11 @@ Apache Doris rejects subquery `DELETE` statements on `DUPLICATE KEY` tables. To 
 
 Configure Doris OLAP table clauses in `MODEL (physical_properties (...))`. Key columns are automatically ordered first in `CREATE TABLE` statements as required by Doris.
 
+!!! note "Do not use model-level `partitioned_by`"
+    Bare model-level `partitioned_by` (for example, `partitioned_by ds`) raises a `SQLMeshError` on Doris because Doris requires explicit `RANGE(...)` or `LIST(...)` partitioning with bounds or values. Use `physical_properties (partition_by = RANGE(...), partitions = (...))` (or `LIST(...)`) instead.
+
+    Because `INCREMENTAL_BY_TIME_RANGE` models automatically inject `partitioned_by` from `time_column` by default (`partition_by_time_column = true`), you must either define `partition_by` in `physical_properties` or set `partition_by_time_column false` for an unpartitioned table.
+
 | Property         | Example                                                                   | Notes                                                                    |
 | ---------------- | ------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
 | `unique_key`     | `unique_key = (user_id, event_date)`                                      | Sets `UNIQUE KEY` and defaults Merge-on-Write + `HASH` auto distribution.|
@@ -102,7 +107,8 @@ Configure Doris OLAP table clauses in `MODEL (physical_properties (...))`. Key c
 MODEL (
   name analytics.daily_events,
   kind INCREMENTAL_BY_TIME_RANGE (
-    time_column event_date
+    time_column event_date,
+    partition_by_time_column false
   ),
   physical_properties (
     unique_key = (user_id, event_date),

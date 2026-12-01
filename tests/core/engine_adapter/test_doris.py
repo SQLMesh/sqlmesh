@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 # type: ignore
 import typing as t
 from unittest.mock import call
@@ -175,6 +177,12 @@ def test_create_table_validation_errors(make_mocked_engine_adapter: t.Callable):
 
     with pytest.raises(SQLMeshError, match="not found in table columns"):
         adapter.create_table("t", cols, table_properties={"unique_key": parse_one("missing_col")})
+
+    with pytest.raises(SQLMeshError, match=r"physical_properties \(partition_by = RANGE"):
+        adapter.create_table("t", cols, partitioned_by=[parse_one("id")])
+
+    with pytest.raises(SQLMeshError, match=r"physical_properties \(partition_by = RANGE"):
+        adapter.create_table("t", cols, partitioned_by=[parse_one("id"), parse_one("val")])
 
 
 def test_delete_from_truncates_unconditional(make_mocked_engine_adapter: t.Callable):

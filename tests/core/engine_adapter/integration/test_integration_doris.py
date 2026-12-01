@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 """Live integration tests for the Apache Doris v1 engine adapter."""
 
 from __future__ import annotations
@@ -225,7 +227,7 @@ def test_context_models_end_to_end(ctx: TestContext, tmp_path):
         f"MODEL (name {schema}.full_m, kind FULL, dialect doris, start '2024-01-01'); SELECT id, name, ds FROM {src_sql};",
         f"MODEL (name {schema}.view_m, kind VIEW, dialect doris, start '2024-01-01', description 'Summary view', columns (id INT, name VARCHAR(50)), column_descriptions (id = 'User ID')); SELECT id, name FROM {schema}.full_m;",
         f"MODEL (name {schema}.inc_uk_m, kind INCREMENTAL_BY_UNIQUE_KEY (unique_key id), dialect doris, start '2024-01-01'); SELECT id, name, ds FROM {src_sql} WHERE ds BETWEEN @start_ds AND @end_ds;",
-        f"MODEL (name {schema}.inc_tr_m, kind INCREMENTAL_BY_TIME_RANGE (time_column ds), dialect doris, start '2024-01-01', physical_properties (unique_key = (id, ds))); SELECT id, name, ds FROM {src_sql} WHERE ds BETWEEN @start_ds AND @end_ds;",
+        f"MODEL (name {schema}.inc_tr_m, kind INCREMENTAL_BY_TIME_RANGE (time_column ds, partition_by_time_column false), dialect doris, start '2024-01-01', physical_properties (unique_key = (id, ds))); SELECT id, name, ds FROM {src_sql} WHERE ds BETWEEN @start_ds AND @end_ds;",
         f"MODEL (name {schema}.scd_time_m, kind SCD_TYPE_2_BY_TIME (unique_key id, updated_at_name updated_at), dialect doris, start '2024-01-01', physical_properties (unique_key = (id, valid_from))); SELECT id, name, updated_at FROM {src_sql};",
         f"MODEL (name {schema}.scd_col_m, kind SCD_TYPE_2_BY_COLUMN (unique_key id, columns (name)), dialect doris, start '2024-01-01', physical_properties (unique_key = (id, valid_from))); SELECT id, name FROM {src_sql};",
     ]

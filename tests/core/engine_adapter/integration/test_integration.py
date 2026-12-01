@@ -810,6 +810,8 @@ def test_insert_overwrite_by_time_partition(ctx_query_and_df: TestContext):
     table = ctx.table("test_table")
     if ctx.dialect == "bigquery":
         partitioned_by = ["DATE(ds)"]
+    elif ctx.dialect == "doris":
+        partitioned_by = None
     else:
         partitioned_by = ctx.partitioned_by  # type: ignore
     ctx.engine_adapter.create_table(
@@ -905,6 +907,8 @@ def test_insert_overwrite_by_time_partition_source_columns(ctx_query_and_df: Tes
     table = ctx.table("test_table")
     if ctx.dialect == "bigquery":
         partitioned_by = ["DATE(ds)"]
+    elif ctx.dialect == "doris":
+        partitioned_by = None
     else:
         partitioned_by = ctx.partitioned_by  # type: ignore
     ctx.engine_adapter.create_table(

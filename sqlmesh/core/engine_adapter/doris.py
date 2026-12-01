@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 from __future__ import annotations
 
 import logging
@@ -249,8 +251,8 @@ class DorisEngineAdapter(MySQLEngineAdapter):
                 )
             )
 
-        # 3. Partition clause (only explicit RANGE(...) / LIST(...); bare partitioned_by columns
-        # are ignored because Doris requires RANGE/LIST with NOT NULL partition columns)
+        # 3. Partition clause (requires explicit RANGE(...) / LIST(...); reject bare
+        # partitioned_by columns rather than silently creating an unpartitioned table)
         partition_by = props.pop("partition_by", None)
         partitions_raw = props.pop("partitions", None)
         partition_spec = None
@@ -261,8 +263,18 @@ class DorisEngineAdapter(MySQLEngineAdapter):
                     f"Unsupported Doris `partition_by` value: {partition_by!r}. "
                     "Expected `RANGE(...)` or `LIST(...)`."
                 )
-        elif partitioned_by and len(partitioned_by) == 1:
-            partition_spec = self._parse_partition_spec(partitioned_by[0])
+        elif partitioned_by:
+            if len(partitioned_by) == 1:
+                partition_spec = self._parse_partition_spec(partitioned_by[0])
+            if partition_spec is None:
+                rendered = ", ".join(e.sql(dialect=self.dialect) for e in partitioned_by)
+                raise SQLMeshError(
+                    f"Unsupported Doris `partitioned_by` value ({rendered}). "
+                    "Use `physical_properties (partition_by = RANGE(...), partitions = (...))` "
+                    "(or `LIST(...)`) to configure Doris partitioning, or set "
+                    "`partition_by_time_column false` on `INCREMENTAL_BY_TIME_RANGE` models "
+                    "for an unpartitioned table."
+                )
 
         if partition_spec is not None:
             partition_kind, partition_cols = partition_spec
