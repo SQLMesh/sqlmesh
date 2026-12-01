@@ -91,7 +91,7 @@ dev = [
     "mssql-python>=1.1.0;python_version>=\"3.10\"",
     "pyperf",
     "pyspark~=3.5.0",
-    "pytest",
+    "pytest<9.2",
     "pytest-asyncio",
     "pytest-mock",
     "pytest-rerunfailures",
