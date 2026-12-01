@@ -78,6 +78,7 @@ def identify_restatement_intervals_across_snapshot_versions(
     disable_restatement_models: t.Set[str],
     loaded_snapshots: t.Dict[SnapshotId, Snapshot],
     current_ts: t.Optional[int] = None,
+    shared_start_extensions: t.Optional[t.Dict[str, Interval]] = None,
 ) -> t.Dict[SnapshotId, SnapshotIntervalClearRequest]:
     """
     Given a map of snapshot names + intervals to restate in prod:
@@ -87,8 +88,11 @@ def identify_restatement_intervals_across_snapshot_versions(
 
     The goal here is to produce a list of intervals to invalidate across all dev snapshots so that a subsequent plan or
     cadence run in those environments causes the intervals to be repopulated.
+
+    Start extensions affect only descendants that read the same physical version as prod.
+    They do not invalidate orphaned snapshots, whose dependency version cannot be established here.
     """
-    if not prod_restatements:
+    if not prod_restatements and not shared_start_extensions:
         return {}
 
     # Although :loaded_snapshots is sourced from RestatementStage.all_snapshots, since the only time we ever need
@@ -98,6 +102,7 @@ def identify_restatement_intervals_across_snapshot_versions(
     }
 
     snapshot_intervals_to_clear: t.Dict[SnapshotId, SnapshotIntervalClearRequest] = {}
+    orphan_candidate_names: t.Set[str] = set()
 
     for env_summary in state_reader.get_environments_summary():
         # Fetch the full environment object one at a time to avoid loading all environments into memory at once
@@ -112,7 +117,15 @@ def identify_restatement_intervals_across_snapshot_versions(
         # so that if A gets restated in prod and dev has A <- B <- C, B and C get restated in dev
         env_dag = DAG({s.name: {p.name for p in s.parents} for s in env.snapshots})
 
-        for restate_snapshot_name, interval in prod_restatements.items():
+        scoped_start_extensions = {
+            name: interval
+            for name, interval in (shared_start_extensions or {}).items()
+            if name in snapshots_by_name
+            and snapshots_by_name[name].name_version in prod_name_versions
+        }
+        for restate_snapshot_name, interval, include_orphans in [
+            (name, interval, True) for name, interval in prod_restatements.items()
+        ] + [(name, interval, False) for name, interval in scoped_start_extensions.items()]:
             if restate_snapshot_name not in snapshots_by_name:
                 # snapshot is not promoted in this environment
                 continue
@@ -130,6 +143,8 @@ def identify_restatement_intervals_across_snapshot_versions(
                 # Otherwise, prod will be affected by what should be a dev operation
                 if affected_snapshot.name_version in prod_name_versions:
                     continue
+                if include_orphans:
+                    orphan_candidate_names.add(affected_snapshot_name)
 
                 clear_request = snapshot_intervals_to_clear.get(affected_snapshot.snapshot_id)
                 if not clear_request:
@@ -148,13 +163,11 @@ def identify_restatement_intervals_across_snapshot_versions(
     # snapshot_intervals_to_clear now contains the entire hierarchy of affected snapshots based
     # on building the DAG for each environment and including downstream snapshots
     # but, what if there are affected snapshots that arent part of any environment?
-    unique_snapshot_names = set(snapshot_id.name for snapshot_id in snapshot_intervals_to_clear)
-
     current_ts = current_ts or now_timestamp()
     all_matching_non_prod_snapshots = {
         s.snapshot_id: s
         for s in state_reader.get_snapshots_by_names(
-            snapshot_names=unique_snapshot_names, current_ts=current_ts, exclude_expired=True
+            snapshot_names=orphan_candidate_names, current_ts=current_ts, exclude_expired=True
         )
         # Don't clear intervals for a snapshot if it shares the same physical version with prod.
         # Otherwise, prod will be affected by what should be a dev operation

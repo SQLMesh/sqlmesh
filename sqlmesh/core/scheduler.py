@@ -39,6 +39,7 @@ from sqlmesh.core.snapshot.definition import (
     Interval,
     expand_range,
     parent_snapshots_by_name,
+    remove_interval,
 )
 from sqlmesh.core.state_sync import StateSync
 from sqlmesh.utils import CompletionStatus
@@ -50,6 +51,7 @@ from sqlmesh.utils.date import (
     validate_date_range,
 )
 from sqlmesh.utils.errors import (
+    PlanError,
     AuditError,
     NodeAuditsErrors,
     CircuitBreakerError,
@@ -452,6 +454,7 @@ class Scheduler:
         restatements: t.Optional[
             t.Union[t.Dict[SnapshotId, Interval], t.Dict[str, Interval]]
         ] = None,
+        required_intervals: t.Optional[SnapshotToIntervals] = None,
     ) -> t.Tuple[t.List[NodeExecutionFailedError[SchedulingUnit]], t.List[SchedulingUnit]]:
         """Runs precomputed batches of missing intervals.
 
@@ -466,6 +469,7 @@ class Scheduler:
             allow_destructive_snapshots: Snapshots for which destructive schema changes are allowed.
             allow_additive_snapshots: Snapshots for which additive schema changes are allowed.
             selected_snapshot_ids: The snapshots to include in the run DAG. If None, all snapshots with missing intervals will be included.
+            required_intervals: Intervals which must pass readiness checks before running any batches.
 
         Returns:
             A tuple of errors and skipped intervals.
@@ -493,6 +497,15 @@ class Scheduler:
                 is_restatement=is_restatement,
                 restatements=restatements,
             )
+            for snapshot, required in (required_intervals or {}).items():
+                remaining = required
+                for start_ts, end_ts in batched_intervals.get(snapshot, []):
+                    remaining = remove_interval(remaining, start_ts, end_ts)
+                if remaining:
+                    raise PlanError(
+                        f"Model '{snapshot.name}' is waiting for intervals needed for an earlier start. "
+                        "Apply the plan again when those intervals are ready."
+                    )
             self.console.start_evaluation_progress(
                 batched_intervals,
                 environment_naming_info,

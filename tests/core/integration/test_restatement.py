@@ -39,6 +39,7 @@ from sqlmesh.core.snapshot import (
 from sqlmesh.utils.date import to_timestamp
 from sqlmesh.utils.errors import (
     ConflictingPlanError,
+    PlanError,
 )
 from sqlmesh.core.snapshot import SnapshotChangeCategory
 from tests.core.integration.utils import add_projection_to_model, plan_choice
@@ -2340,8 +2341,14 @@ def test_start_extension_rebuilds_full_intermediate_starting_after_range_and_dow
 ):
     models = {
         "a": _extension_model("a", "s.src", "2023-01-02"),
-        "b": _extension_model("b", "s.a", "2023-01-03", kind="FULL"),
-        "c": _extension_model("c", "s.b", "2020-01-01"),
+        "b": _extension_model(
+            "b",
+            "s.a",
+            "2023-01-03",
+            kind="FULL",
+            query="SELECT ds, COUNT(*) OVER () AS total FROM s.a",
+        ),
+        "c": _extension_model("c", "s.b", "2020-01-01", extra_columns=", total"),
     }
     project = _ExtensionProject(tmp_path, models)
     project.context.plan(auto_apply=True, no_prompts=True)
@@ -2353,8 +2360,87 @@ def test_start_extension_rebuilds_full_intermediate_starting_after_range_and_dow
 
     restated = {s_id.name: interval for s_id, interval in plan.restatements.items()}
     assert set(restated) == {'"memory"."s"."b"', '"memory"."s"."c"'}
-    assert restated['"memory"."s"."c"'] == (to_timestamp("2023-01-01"), to_timestamp("2023-01-02"))
+    assert restated['"memory"."s"."c"'] == (to_timestamp("2023-01-01"), to_timestamp("2023-01-04"))
     assert project.ds("s.b") == ["2023-01-01", "2023-01-02", "2023-01-03"]
+    assert project.ds("s.c") == ["2023-01-01", "2023-01-02", "2023-01-03"]
+    assert project.context.engine_adapter.fetchall("SELECT total FROM s.c ORDER BY ds") == [
+        (3,),
+        (3,),
+        (3,),
+    ]
+
+
+@time_machine.travel(_EXTENSION_NOW, tick=False)
+def test_start_extension_invalidates_dev_only_descendant_of_shared_table(tmp_path: Path):
+    project = _ExtensionProject(tmp_path, {"a": _extension_model("a", "s.src", "2023-01-02")})
+    context = project.context
+    context.plan("prod", auto_apply=True, no_prompts=True)
+
+    dev_model = _extension_model("d", "s.a", "2023-01-01")
+    project.update({"d": dev_model})
+    context.plan("dev", auto_apply=True, no_prompts=True)
+    dev_d = context.get_snapshot("s.d")
+    assert dev_d is not None
+    assert project.ds("s__dev.d") == ["2023-01-02", "2023-01-03"]
+
+    (project.models_dir / "d.sql").unlink()
+    project.update({"a": _extension_model("a", "s.src", "2023-01-01")})
+    plan = context.plan("prod", auto_apply=True, no_prompts=True)
+    assert not plan.restatements
+
+    state_d = context.state_sync.get_snapshots([dev_d.snapshot_id])[dev_d.snapshot_id]
+    assert state_d.intervals == [(to_timestamp("2023-01-02"), to_timestamp("2023-01-04"))]
+
+    project.update({"d": dev_model})
+    context.plan("dev", auto_apply=True, no_prompts=True)
+    assert project.ds("s__dev.d") == ["2023-01-01", "2023-01-02", "2023-01-03"]
+
+
+@time_machine.travel(_EXTENSION_NOW, tick=False)
+def test_start_extension_waits_for_upstream_cron(tmp_path: Path):
+    project = _ExtensionProject(tmp_path, _chain("2023-01-02", c_start="2020-01-01"))
+    context = project.context
+    context.plan("prod", auto_apply=True, no_prompts=True)
+    previous_prod = context.state_sync.get_environment("prod")
+
+    model_a = _extension_model("a", "s.src", "2023-01-01", cron="0 0 * * 0")
+    project.update({"a": model_a.replace("cron '", "interval_unit day, cron '")})
+    with pytest.raises(
+        PlanError, match="cannot backfill all intervals needed for an earlier start"
+    ):
+        context.plan("prod", auto_apply=True, no_prompts=True)
+
+    assert context.state_sync.get_environment("prod") == previous_prod
+    assert project.ds("s.c") == ["2023-01-02", "2023-01-03"]
+
+
+@time_machine.travel(_EXTENSION_NOW, tick=False)
+def test_start_extension_waits_for_upstream_signal(tmp_path: Path, mocker):
+    from sqlmesh.core.scheduler import Scheduler
+
+    project = _ExtensionProject(tmp_path, _chain("2023-01-02", c_start="2020-01-01"))
+    context = project.context
+    context.plan("prod", auto_apply=True, no_prompts=True)
+    previous_prod = context.state_sync.get_environment("prod")
+    project.update({"a": _extension_model("a", "s.src", "2023-01-01")})
+
+    check_ready = Scheduler._check_ready_intervals
+
+    def reject_a(scheduler, snapshot, intervals, execution_context, environment):
+        if snapshot.name.endswith('."a"'):
+            return []
+        return check_ready(scheduler, snapshot, intervals, execution_context, environment)
+
+    check = mocker.patch.object(
+        Scheduler, "_check_ready_intervals", autospec=True, side_effect=reject_a
+    )
+    with pytest.raises(PlanError, match="waiting for intervals needed for an earlier start"):
+        context.plan("prod", auto_apply=True, no_prompts=True)
+
+    assert context.state_sync.get_environment("prod") == previous_prod
+    assert project.ds("s.c") == ["2023-01-02", "2023-01-03"]
+    check.side_effect = check_ready
+    context.plan("prod", auto_apply=True, no_prompts=True)
     assert project.ds("s.c") == ["2023-01-01", "2023-01-02", "2023-01-03"]
 
 

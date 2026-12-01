@@ -2007,13 +2007,18 @@ class TerminalConsole(Console):
         plan = plan_builder.build()
         if not no_prompts and plan.forward_only and plan.new_snapshots:
             self._prompt_effective_from(plan_builder, auto_apply, default_catalog)
+            plan = plan_builder.build()
 
         if plan.requires_backfill:
-            self._show_missing_dates(plan_builder.build(), default_catalog)
+            self._show_missing_dates(plan, default_catalog)
 
             if not no_prompts:
                 self._prompt_backfill(plan_builder, auto_apply, default_catalog)
+                plan = plan_builder.build()
 
+        self._show_start_extension_restatements(plan, default_catalog)
+
+        if plan.requires_backfill:
             backfill_or_preview = "preview" if plan.is_dev and plan.forward_only else "backfill"
             if not auto_apply and self._confirm(
                 f"Apply - {backfill_or_preview.capitalize()} Tables"
@@ -2074,22 +2079,6 @@ class TerminalConsole(Console):
                 no_diff=no_diff,
             )
 
-        if plan.start_extension_restatements:
-            model_fqn_to_snapshot = {s.name: s for s in plan.snapshots.values()}
-            tree = Tree(
-                "[bold]Models restated because the start of an upstream model moved earlier:[/bold]\n"
-                "Their existing intervals for the added date range were computed without the new upstream data"
-            )
-            for s_id in sorted(plan.start_extension_restatements):
-                tree.add(
-                    model_fqn_to_snapshot[s_id.name].display_name(
-                        plan.environment_naming_info,
-                        default_catalog if self.verbosity < Verbosity.VERY_VERBOSE else None,
-                        dialect=self.dialect,
-                    )
-                )
-            self._print(tree)
-
         if plan.context_diff.has_changes:
             self.show_model_difference_summary(
                 plan.context_diff,
@@ -2126,6 +2115,25 @@ class TerminalConsole(Console):
                 self._get_snapshot_change_category(
                     snapshot, plan_builder, auto_apply, default_catalog
                 )
+
+    def _show_start_extension_restatements(
+        self, plan: Plan, default_catalog: t.Optional[str]
+    ) -> None:
+        if not plan.start_extension_restatements:
+            return
+        tree = Tree(
+            "[bold]Models restated because the start of an upstream model moved earlier:[/bold]\n"
+            "Their existing intervals were computed without the new upstream data"
+        )
+        for s_id in sorted(plan.start_extension_restatements):
+            tree.add(
+                plan.snapshots[s_id].display_name(
+                    plan.environment_naming_info,
+                    default_catalog if self.verbosity < Verbosity.VERY_VERBOSE else None,
+                    dialect=self.dialect,
+                )
+            )
+        self._print(tree)
 
     def _show_categorized_snapshots(self, plan: Plan, default_catalog: t.Optional[str]) -> None:
         context_diff = plan.context_diff

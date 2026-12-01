@@ -263,6 +263,7 @@ class BuiltInPlanEvaluator(PlanEvaluator):
             selected_models=plan.selected_models,
             is_restatement=plan.is_restatement,
             restatements=plan.restatements,
+            required_intervals=stage.required_intervals,
         )
         if errors:
             raise PlanError("Plan application failed.")
@@ -304,12 +305,14 @@ class BuiltInPlanEvaluator(PlanEvaluator):
         #
         # Without this rule, its possible that promoting a dev table to prod will introduce old data to prod
 
+        prod_restatements = plan.restatements if plan.restate_all_snapshots else {}
         intervals_to_clear = identify_restatement_intervals_across_snapshot_versions(
             state_reader=self.state_sync,
-            prod_restatements=plan.restatements,
+            prod_restatements=prod_restatements,
             disable_restatement_models=plan.disabled_restatement_models,
             loaded_snapshots={s.snapshot_id: s for s in stage.all_snapshots.values()},
             current_ts=to_timestamp(plan.execution_time or now()),
+            shared_start_extensions=stage.shared_start_extensions,
         )
 
         if not intervals_to_clear:
@@ -346,7 +349,7 @@ class BuiltInPlanEvaluator(PlanEvaluator):
                 snapshot_maps = [{s.name: s for s in deployed_env.snapshots}]
 
             if stage.expected_previous_snapshots is not None:
-                for name in plan.restatements:
+                for name in prod_restatements.keys() | stage.shared_start_extensions.keys():
                     snapshot = stage.all_snapshots[name]
                     expected_prev = stage.expected_previous_snapshots.get(name)
 
@@ -369,7 +372,7 @@ class BuiltInPlanEvaluator(PlanEvaluator):
                             )
                             break
             else:
-                for name in plan.restatements:
+                for name in prod_restatements.keys() | stage.shared_start_extensions.keys():
                     snapshot = stage.all_snapshots[name]
                     version = snapshot.table_info.version
                     for promoted_snapshots_by_name in snapshot_maps:

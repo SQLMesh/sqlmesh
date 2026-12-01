@@ -1032,8 +1032,9 @@ def test_identify_restatement_intervals_widens_overlapping_downstream_dev_snapsh
 
 
 @pytest.mark.parametrize("ensure_finalized_snapshots", [False, True])
+@pytest.mark.parametrize("concurrent_deployment", [False, True])
 def test_restatement_stage_recreate_existing_environment_with_create_from_dev(
-    make_snapshot, ensure_finalized_snapshots: bool
+    make_snapshot, ensure_finalized_snapshots: bool, concurrent_deployment: bool
 ):
     # When always_recreate_environment=True and create_from="dev" targets an existing non-expired
     # prod environment, ContextDiff sets is_new_environment=True AND previous_plan_id=prod.plan_id,
@@ -1111,8 +1112,9 @@ def test_restatement_stage_recreate_existing_environment_with_create_from_dev(
             snap_b_new.snapshot_id: snap_b_new,
         },
         previous_plan_id="prod_plan_1",
+        target_environment_snapshots=[snap_a_old.table_info, snap_b_prod.table_info],
         previously_promoted_snapshot_ids=set(),
-        previous_finalized_snapshots=[snap_a_old.table_info, snap_b_dev.table_info],
+        previous_finalized_snapshots=None,
         previous_gateway_managed_virtual_layer=False,
         gateway_managed_virtual_layer=False,
         environment_statements=[],
@@ -1124,15 +1126,20 @@ def test_restatement_stage_recreate_existing_environment_with_create_from_dev(
         ensure_finalized_snapshots=ensure_finalized_snapshots,
     ).build()
     evaluatable_plan = plan.to_evaluatable()
-    assert evaluatable_plan.previous_environment_snapshots is None
+    assert evaluatable_plan.previous_environment_snapshots == {
+        snap_a_old.name: snap_a_old.table_info,
+        snap_b_prod.name: snap_b_prod.table_info,
+    }
 
     deployed_prod = Environment(
         name="prod",
-        snapshots=[snap_a_old.table_info, snap_b_prod.table_info],
-        previous_finalized_snapshots=[snap_a_old.table_info, snap_b_prod.table_info],
+        snapshots=[
+            snap_a_old.table_info,
+            snap_b_other.table_info if concurrent_deployment else snap_b_prod.table_info,
+        ],
         start_at="2020-01-01",
         end_at="2023-01-03",
-        plan_id="prod_plan_1",
+        plan_id="prod_plan_2" if concurrent_deployment else "prod_plan_1",
         finalized_ts=100,
     )
     other_dev = Environment(
@@ -1167,8 +1174,13 @@ def test_restatement_stage_recreate_existing_environment_with_create_from_dev(
         default_catalog=None,
         console=MagicMock(),
     )
-    evaluator.visit_restatement_stage(stage, evaluatable_plan)
-    state_sync.remove_intervals.assert_called_once()
+    if concurrent_deployment:
+        with pytest.raises(ConflictingPlanError, match="Another plan.*deployed new versions"):
+            evaluator.visit_restatement_stage(stage, evaluatable_plan)
+        state_sync.remove_intervals.assert_not_called()
+    else:
+        evaluator.visit_restatement_stage(stage, evaluatable_plan)
+        state_sync.remove_intervals.assert_called_once()
 
 
 def test_restatement_stage_same_plan_id_retry_is_idempotent(make_snapshot):

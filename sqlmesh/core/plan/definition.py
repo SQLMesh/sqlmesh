@@ -72,6 +72,8 @@ class Plan(PydanticModel, frozen=True):
     Models that are part of :restatements only because the start of one of their upstream models moved
     earlier, i.e. the restatement wasn't requested by a user.
     """
+    start_extensions: t.Dict[str, Interval] = {}
+    """Ranges newly available because a model starts earlier."""
     restate_all_snapshots: bool
     """Whether or not to clear intervals from state for other versions of the models listed in :restatements"""
 
@@ -268,8 +270,13 @@ class Plan(PydanticModel, frozen=True):
         return self.models_to_backfill is None or model_fqn in self.models_to_backfill
 
     def to_evaluatable(self) -> EvaluatablePlan:
-        if not self.context_diff.is_new_environment:
+        target_snapshots = self.context_diff.target_environment_snapshots
+        if target_snapshots is not None:
             previous_environment_snapshots: t.Optional[t.Dict[str, SnapshotTableInfo]] = {
+                s.name: s.table_info for s in target_snapshots
+            }
+        elif not self.context_diff.is_new_environment:
+            previous_environment_snapshots = {
                 s.name: s.table_info for s in self.context_diff.environment_snapshots
             }
         elif self.previous_plan_id is None:
@@ -287,6 +294,7 @@ class Plan(PydanticModel, frozen=True):
             empty_backfill=self.empty_backfill,
             restatements={s.name: i for s, i in self.restatements.items()},
             start_extension_restatements={s_id.name for s_id in self.start_extension_restatements},
+            start_extensions=self.start_extensions,
             restate_all_snapshots=self.restate_all_snapshots,
             is_dev=self.is_dev,
             allow_destructive_models=self.allow_destructive_models,
@@ -335,6 +343,8 @@ class EvaluatablePlan(PydanticModel):
     restatements: t.Dict[str, Interval]
     start_extension_restatements: t.Set[str] = set()
     """Names of the models in :restatements that are only there because an upstream start moved earlier."""
+    start_extensions: t.Dict[str, Interval] = {}
+    """Ranges newly available because a model starts earlier."""
     restate_all_snapshots: bool
     is_dev: bool
     allow_destructive_models: t.Set[str]

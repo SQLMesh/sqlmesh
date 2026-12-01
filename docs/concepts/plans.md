@@ -462,7 +462,7 @@ These examples demonstrate how to select which models to restate based on model 
 
 When you move an incremental model's `start` earlier, SQLMesh backfills that model for the newly added date range, as usual. Downstream models may already hold intervals for that same range, though, and those were computed while the upstream model was empty there.
 
-To keep that stale data from lingering, SQLMesh also restates the downstream models' existing intervals for the added range. The range is widened to each downstream model's interval unit. The plan output lists these models under the heading "Models restated because the start of an upstream model moved earlier".
+SQLMesh also restates affected downstream intervals. It aligns the range to each model's interval unit and includes history that a refreshed full model or materialized view could change. The plan output lists these models under the heading "Models restated because the start of an upstream model moved earlier".
 
 No restatement happens when the new `start` is later than before or when the change is [breaking](#breaking-change), because downstream models are rebuilt anyway.
 
@@ -472,7 +472,9 @@ SQLMesh skips a model and prints a single warning in these cases. Models downstr
 - The model's kind only supports restating its full history (`INCREMENTAL_BY_UNIQUE_KEY`, `INCREMENTAL_UNMANAGED`, `INCREMENTAL_BY_PARTITION`, and the SCD Type 2 kinds). The warning prints the `sqlmesh plan --restate-model ...` command to run manually.
 - The plan targets a development environment and the downstream model's table is one that `prod` uses or will use. These models are restated when the change is applied to `prod`.
 
-If you use `--select-model`, `--skip-backfill` or `--empty-backfill`, stale models that the plan does not backfill are not restated either. The same applies to the part of the added range before the plan's `--start`, when it is set later than the new model `start` outside a development environment. In both cases the warning prints the `--restate-model` command to run manually.
+If you use `--select-model`, `--skip-backfill` or `--empty-backfill`, stale models that the plan does not backfill are not restated either. The same applies to the part of the added range before the plan's `--start`, when it is set later than the new model `start` outside a development environment. The warning prints the `--restate-model` command to run manually, including the upstream model after an empty backfill.
+
+If a cron schedule or signal blocks a required interval, the apply fails so you can retry after those intervals become ready. A successful production backfill also clears stale intervals in dev models that read the updated production table.
 
 Unlike a plan with `--restate-model`, these automatic restatements do not make the plan a restatement plan (`context.is_restatement` remains `False`). Built-in signals like `freshness()` automatically evaluate intervals restated due to upstream start extensions while still respecting signals for un-restated intervals.
 

@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import pytest
 
-from sqlmesh.core.console import TerminalConsole
+from sqlmesh.core.console import CaptureTerminalConsole, TerminalConsole
 from sqlmesh.utils.metaprogramming import Executable
 from tests.core.test_table_diff import create_test_console
 import time_machine
@@ -5238,8 +5238,7 @@ def test_start_extension_full_downstream_is_restated(make_snapshot):
     )
     plan = PlanBuilder(context_diff).build()
     assert snaps["b"].snapshot_id in plan.restatements
-    # Descendants of the FULL model still only get the affected range.
-    assert plan.restatements[snaps["c"].snapshot_id] == (_ts("2023-01-01"), _ts("2023-01-02"))
+    assert plan.restatements[snaps["c"].snapshot_id] == (_ts("2020-01-01"), _ts("2023-01-04"))
 
 
 @time_machine.travel(_EXECUTION_TIME)
@@ -5352,6 +5351,34 @@ def test_start_extension_dev_restates_versions_with_their_own_table(
 
 
 @time_machine.travel(_EXECUTION_TIME)
+def test_start_extension_summary_uses_plan_after_backfill_prompt(
+    make_snapshot, mocker: MockerFixture
+):
+    specs = _chain_specs()
+    specs[0]["new"]["query"] = parse_one("select 1 as ds, 2 as extra")
+    context_diff, _, _ = _start_extension_context_diff(make_snapshot, specs, environment="dev")
+    console = CaptureTerminalConsole()
+    builder = PlanBuilder(
+        context_diff, is_dev=True, forward_only=True, default_start="2023-01-01", console=console
+    )
+    assert builder.build().start_extension_restatements
+
+    mocker.patch.object(console, "_prompt_effective_from")
+    mocker.patch.object(console, "_confirm", return_value=False)
+    mocker.patch.object(
+        console,
+        "_prompt_backfill",
+        side_effect=lambda *args: builder.set_start("2023-01-02"),
+    )
+    console.plan(builder, auto_apply=False, default_catalog=None, no_diff=True)
+
+    assert not builder.build().start_extension_restatements
+    assert (
+        "restated because the start of an upstream model" not in console.consume_captured_output()
+    )
+
+
+@time_machine.travel(_EXECUTION_TIME)
 def test_start_extension_flows_through_view_without_intervals(make_snapshot):
     specs = _chain_specs(kind=ViewKind(), intervals=[])
     context_diff, snaps, _ = _start_extension_context_diff(make_snapshot, specs)
@@ -5423,7 +5450,7 @@ def test_start_extension_refreshes_full_model_starting_after_range_and_flows_dow
 
     assert snaps["b"].snapshot_id in plan.restatements
     assert snaps["c"].snapshot_id in plan.restatements
-    assert plan.restatements[snaps["c"].snapshot_id] == (_ts("2023-01-01"), _ts("2023-01-02"))
+    assert plan.restatements[snaps["c"].snapshot_id] == (_ts("2023-01-01"), _ts("2023-01-05"))
     missing_by_id = {si.snapshot_id: si.intervals for si in plan.missing_intervals}
     assert snaps["b"].snapshot_id in missing_by_id
     assert snaps["c"].snapshot_id in missing_by_id
@@ -5443,7 +5470,7 @@ def test_start_extension_refreshes_materialized_view_starting_after_range_and_fl
 
     assert snaps["b"].snapshot_id in plan.restatements
     assert snaps["c"].snapshot_id in plan.restatements
-    assert plan.restatements[snaps["c"].snapshot_id] == (_ts("2023-01-01"), _ts("2023-01-02"))
+    assert plan.restatements[snaps["c"].snapshot_id] == (_ts("2023-01-01"), _ts("2023-01-05"))
     missing_by_id = {si.snapshot_id: si.intervals for si in plan.missing_intervals}
     assert snaps["b"].snapshot_id in missing_by_id
     assert snaps["c"].snapshot_id in missing_by_id
@@ -5464,6 +5491,21 @@ def test_start_extension_stops_at_future_unpopulated_full_model(
 
     assert not plan.restatements
     console.log_warning.assert_not_called()
+
+
+@time_machine.travel(_EXECUTION_TIME)
+def test_start_extension_stops_at_full_model_blocked_by_its_end_override(make_snapshot):
+    specs = _chain_specs(
+        kind=FullKind(),
+        start="2023-01-03",
+        intervals=[("2023-01-03", "2023-01-04")],
+    )
+    context_diff, snaps, _ = _start_extension_context_diff(make_snapshot, specs)
+    plan = PlanBuilder(
+        context_diff, end_override_per_model={snaps["b"].name: to_datetime("2023-01-03")}
+    ).build()
+
+    assert not plan.restatements
 
 
 @time_machine.travel(_EXECUTION_TIME)
@@ -5639,6 +5681,7 @@ def test_start_extension_warns_instead_of_restating_when_backfill_is_limited(
     message = console.log_warning.call_args[0][0]
     assert snaps["b"].name in message and snaps["c"].name in message
     assert "--restate-model" in message
+    assert (f"--restate-model '{snaps['a'].name}'" in message) == (flag == "empty_backfill")
     assert "--start 2023-01-01 --end 2023-01-01" in message
 
 
@@ -5770,7 +5813,7 @@ def test_start_extension_depends_on_past_propagates_expanded_range_to_descendant
 
 
 @time_machine.travel(_EXECUTION_TIME)
-def test_start_extension_full_model_does_not_over_expand_downstream(
+def test_start_extension_full_model_refreshes_previously_materialized_downstream_range(
     make_snapshot, mocker: MockerFixture
 ):
     specs: t.List[t.Dict[str, t.Any]] = [
@@ -5800,8 +5843,8 @@ def test_start_extension_full_model_does_not_over_expand_downstream(
     assert snaps["b"].snapshot_id in plan.restatements
     assert snaps["c"].snapshot_id in plan.restatements
     c_start, c_end = plan.restatements[snaps["c"].snapshot_id]
-    assert c_start == _ts("2023-01-01")
-    assert c_end == _ts("2023-01-02")
+    assert c_start == _ts("2020-01-01")
+    assert c_end == _ts("2023-01-04")
 
 
 def test_align_to_interval_unit_independent_start_and_end(make_snapshot):
@@ -5846,12 +5889,19 @@ def test_start_extension_retained_pre_start_intervals_no_key_error(
 
     assert snaps["b"].snapshot_id not in plan.restatements
     console.log_warning.assert_called_once()
-    assert snaps["b"].name in console.log_warning.call_args[0][0]
+    message = console.log_warning.call_args[0][0]
+    assert snaps["b"].name in message
+    assert "Move those starts earlier" in message
+    assert "sqlmesh plan" not in message
 
 
 def test_is_start_resolvable_memoization_diamond_dag(make_snapshot):
-    import time
     from sqlmesh.core.plan.builder import _is_start_resolvable
+
+    class CountingCache(dict):
+        def __setitem__(self, snapshot_id, resolved):
+            assert snapshot_id not in self
+            super().__setitem__(snapshot_id, resolved)
 
     snapshots = {}
     all_nodes = {}
@@ -5862,7 +5912,7 @@ def test_is_start_resolvable_memoization_diamond_dag(make_snapshot):
     all_nodes[root.name] = root.model
     prev_layer = [root]
 
-    for level in range(25):
+    for level in range(3):
         next_layer = []
         for i in range(2):
             node = make_snapshot(
@@ -5881,11 +5931,7 @@ def test_is_start_resolvable_memoization_diamond_dag(make_snapshot):
         prev_layer = next_layer
 
     leaf = prev_layer[0]
-    cache = {}
-    t0 = time.perf_counter()
-    res = _is_start_resolvable(leaf, snapshots, cache=cache)
-    duration = time.perf_counter() - t0
-
-    assert res is True
-    assert duration < 0.2
+    cache = CountingCache()
+    assert _is_start_resolvable(leaf, snapshots, cache=cache)
+    assert root.snapshot_id in cache
     assert leaf.snapshot_id in cache

@@ -338,7 +338,7 @@ class PlanBuilder:
             else DeployabilityIndex.all_deployable()
         )
 
-        restatements, start_extension_restatements = self._build_restatements(
+        restatements, start_extension_restatements, start_extensions = self._build_restatements(
             dag,
             earliest_interval_start(self._context_diff.snapshots.values(), self.execution_time),
             deployability_index,
@@ -378,6 +378,7 @@ class PlanBuilder:
             deployability_index=deployability_index,
             selected_models_to_restate=self._restate_models,
             restatements=restatements,
+            start_extensions={s_id.name: interval for s_id, interval in start_extensions.items()},
             start_extension_restatements=start_extension_restatements,
             restate_all_snapshots=self._restate_all_snapshots
             or self._restates_start_extension_in_prod(start_extension_restatements),
@@ -407,7 +408,7 @@ class PlanBuilder:
         dag: DAG[SnapshotId],
         earliest_interval_start: TimeLike,
         deployability_index: DeployabilityIndex,
-    ) -> t.Tuple[t.Dict[SnapshotId, Interval], t.Set[SnapshotId]]:
+    ) -> t.Tuple[t.Dict[SnapshotId, Interval], t.Set[SnapshotId], t.Dict[SnapshotId, Interval]]:
         """Builds the intervals to restate.
 
         Besides the models that were requested by a user (and their downstream models), this also covers
@@ -415,7 +416,7 @@ class PlanBuilder:
 
         Returns:
             The restatements and the subset of the restated snapshots that are only restated because
-            of an upstream start extension.
+            of an upstream start extension, followed by the extended upstream ranges.
         """
         restate_models = self._restate_models
         if restate_models == set():
@@ -423,7 +424,7 @@ class PlanBuilder:
             self._console.log_error(
                 "Provided restated models do not match any models. No models will be included in plan."
             )
-            return {}, set()
+            return {}, set(), {}
 
         restatements: t.Dict[SnapshotId, Interval] = {}
         forward_only_preview_needed = self._forward_only_preview_needed
@@ -450,7 +451,7 @@ class PlanBuilder:
         if cut_extensions and not self._is_dev:
             self._warn_about_cut_start_extensions(dag, cut_extensions, deployability_index)
         if not restate_models and not start_extensions:
-            return {}, set()
+            return {}, set(), {}
         restate_models = restate_models or set()
 
         start = self._start or earliest_interval_start
@@ -470,6 +471,7 @@ class PlanBuilder:
         start_extension_flow: t.Dict[SnapshotId, Interval] = {}
         # Snapshots with stale intervals that are not restated, grouped by the reason.
         outside_backfill_scope: t.List[Snapshot] = []
+        retained_before_start: t.List[Snapshot] = []
         shared_with_prod: t.List[Snapshot] = []
         full_history_only: t.List[Snapshot] = []
         stale_ranges: t.Dict[SnapshotId, Interval] = {}
@@ -538,15 +540,26 @@ class PlanBuilder:
                         if self._ignore_cron
                         else to_timestamp(snapshot.node.cron_floor(execution_ts))
                     )
-                    if not snapshot.allow_partials:
-                        upper_bound_ts = to_timestamp(
-                            snapshot.node.interval_unit.cron_floor(upper_bound_ts)
-                        )
                     if self.end:
                         plan_end_ts = snapshot.inclusive_exclusive(
                             self.end, self.end, strict=False
                         )[1]
                         upper_bound_ts = min(upper_bound_ts, plan_end_ts)
+                    if not self.override_end and (
+                        model_end := (self._end_override_per_model or {}).get(snapshot.name)
+                    ):
+                        upper_bound_ts = min(upper_bound_ts, to_timestamp(model_end))
+                    if snapshot.node.end:
+                        upper_bound_ts = min(
+                            upper_bound_ts,
+                            snapshot.inclusive_exclusive(
+                                snapshot.node.end, snapshot.node.end, strict=False
+                            )[1],
+                        )
+                    if not snapshot.allow_partials:
+                        upper_bound_ts = to_timestamp(
+                            snapshot.node.interval_unit.cron_floor(upper_bound_ts)
+                        )
 
                     can_backfill_in_plan = floored_snapshot_start < upper_bound_ts
                     if not existing_intervals:
@@ -581,8 +594,7 @@ class PlanBuilder:
                             aligned_extension[1],
                             deployability_index,
                         ):
-                            outside_backfill_scope.append(snapshot)
-                            stale_ranges[s_id] = aligned_extension
+                            retained_before_start.append(snapshot)
                         continue
 
                     if self._is_dev and (
@@ -676,6 +688,12 @@ class PlanBuilder:
                 possible_intervals.add(ext_removal)
                 if snapshot.is_incremental:
                     start_extension_flow[s_id] = _align_to_interval_unit(snapshot, *ext_removal)
+                elif is_full_refresh and existing_intervals:
+                    # A full refresh can change previously materialized output for any date.
+                    start_extension_flow[s_id] = (
+                        min(aligned_extension[0], existing_intervals[0][0]),
+                        max(aligned_extension[1], existing_intervals[-1][1]),
+                    )
 
             # We may be tasked with restating a time range smaller than the target snapshot interval unit
             # For example, restating an hour of Hourly Model A, which has a downstream dependency of Daily Model B
@@ -695,9 +713,12 @@ class PlanBuilder:
             shared_with_prod,
             full_history_only,
             stale_ranges,
+            retained_before_start,
+            dag,
+            start_extensions,
         )
 
-        return restatements, start_extension_restatements
+        return restatements, start_extension_restatements, start_extensions
 
     def _find_start_extensions(
         self,
@@ -787,11 +808,20 @@ class PlanBuilder:
         shared_with_prod: t.List[Snapshot],
         full_history_only: t.List[Snapshot],
         flow: t.Dict[SnapshotId, Interval],
+        retained_before_start: t.List[Snapshot],
+        dag: DAG[SnapshotId],
+        start_extensions: t.Dict[SnapshotId, Interval],
     ) -> None:
         intro = (
             "The start of an upstream model moved earlier, so some existing intervals of these "
             "downstream models were computed without the added data"
         )
+        if retained_before_start:
+            names = ", ".join(s.name for s in retained_before_start)
+            self._console.log_warning(
+                f"{intro}: {names}. Their retained intervals are before the models' configured "
+                "starts. Move those starts earlier before restating the retained intervals."
+            )
         if shared_with_prod:
             names = ", ".join(s.name for s in shared_with_prod)
             self._console.log_warning(
@@ -815,6 +845,17 @@ class PlanBuilder:
             end = max(flow[s.snapshot_id][1] for s in snapshots)
             range_args = _range_args(start, end)
             restate_args = " ".join(f"--restate-model '{s.name}'" for s in snapshots)
+            if self._empty_backfill:
+                # Empty backfills record intervals without materializing the new upstream data.
+                roots = {
+                    upstream.name
+                    for snapshot in snapshots
+                    for upstream in dag.upstream(snapshot.snapshot_id)
+                    if upstream in start_extensions
+                }
+                restate_args = " ".join(
+                    [*(f"--restate-model '{name}'" for name in sorted(roots)), restate_args]
+                )
             environment = (
                 f" {self._context_diff.environment}"
                 if self._context_diff.environment != c.PROD
