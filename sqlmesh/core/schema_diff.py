@@ -415,7 +415,14 @@ class SchemaDiffer(PydanticModel):
     def _is_same_type(self, current_type: exp.DataType, new_type: exp.DataType) -> bool:
         if current_type == new_type:
             return True
-        return self._resolve_type_synonym(current_type) == self._resolve_type_synonym(new_type)
+        resolved_current = self._resolve_type_synonym(current_type)
+        resolved_new = self._resolve_type_synonym(new_type)
+        if resolved_current is current_type and resolved_new is new_type:
+            return False
+        # Compare with omitted parameters filled in, so that NUMBER(38) matches INT's NUMBER(38, 0)
+        return resolved_current.this == resolved_new.this and self.get_type_parameters(
+            resolved_current
+        ) == self.get_type_parameters(resolved_new)
 
     def _is_coerceable_type(self, current_type: exp.DataType, new_type: exp.DataType) -> bool:
         if current_type in self.coerceable_types:
