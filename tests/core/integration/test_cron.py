@@ -200,6 +200,7 @@ def test_plan_creates_new_model_table_before_first_cron_interval(
         with time_machine.travel("2024-01-02 09:00:00 UTC", tick=False):
             context.run(environment)
         assert context.fetchdf(f"SELECT id FROM {schema}.upstream")["id"].tolist() == [1]
+        assert context.fetchdf(f"SELECT id FROM {schema}.downstream")["id"].tolist() == [1]
 
 
 @time_machine.travel("2023-01-08 00:00:00 UTC", tick=False)
