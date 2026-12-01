@@ -400,32 +400,45 @@ def test_audit_only_change_reads_parent_tables_of_dev_environment(
     assert audit_kwargs["deployability_index"].is_deployable(dev_p) is not forward_only
 
 
+@pytest.mark.parametrize("environment", ["dev", "prod"])
 def test_audit_only_change_with_non_parent_changed_in_same_plan(
-    tmp_path: Path, mocker: MockerFixture
+    tmp_path: Path, mocker: MockerFixture, environment: str
 ):
     def write(path: str, contents: str) -> None:
         create_temp_file(tmp_path, Path(path), contents)
 
+    kind = (
+        "FULL"
+        if environment == "dev"
+        else "INCREMENTAL_BY_UNIQUE_KEY (unique_key id, forward_only true)"
+    )
     write("models/p.sql", "MODEL (name db.p, kind FULL); SELECT 1 AS id")
-    write("models/s.sql", "MODEL (name db.s, kind FULL); SELECT 1 AS id, 's0' AS tag")
+    write("models/s.sql", f"MODEL (name db.s, kind {kind}); SELECT 1 AS id, 's0' AS tag")
     write("models/c.sql", "MODEL (name db.c, kind FULL); SELECT id FROM db.p")
     context = Context(
         paths=tmp_path, config=Config(model_defaults=ModelDefaultsConfig(dialect="duckdb"))
     )
     context.plan("prod", no_prompts=True, auto_apply=True)
 
-    # The audit reads s, which isn't a parent of c, so s's new table doesn't exist until the backfill
-    write("models/s.sql", "MODEL (name db.s, kind FULL); SELECT 1 AS id, 's1' AS tag")
-    write("audits/reads_s.sql", "AUDIT (name reads_s); SELECT * FROM db.s WHERE id IS NULL")
+    # In dev the audit needs the sibling's new physical table. In prod it needs the
+    # forward-only schema migration to add the column to the existing table.
+    write(
+        "models/s.sql",
+        f"MODEL (name db.s, kind {kind}); SELECT 1 AS id, 's1' AS tag, 2 AS added",
+    )
+    condition = "tag <> 's1'" if environment == "dev" else "added IS NOT NULL"
+    write(
+        "audits/reads_s.sql",
+        f"AUDIT (name reads_s); SELECT * FROM db.s WHERE {condition}",
+    )
     write("models/c.sql", "MODEL (name db.c, kind FULL, audits (reads_s)); SELECT id FROM db.p")
     context.load()
-    plan = context.plan_builder("dev").build()
+    plan = context.plan_builder(environment).build()
     assert {s.name: s.is_metadata for s in plan.new_snapshots}['"memory"."db"."c"']
 
     audit_spy = mocker.spy(SnapshotEvaluator, "audit")
     context.apply(plan)
 
-    # c is audited once and its audit finds nothing. spy_return would be s's, from the backfill
     c_results = [
         results
         for call, results in zip(audit_spy.call_args_list, audit_spy.spy_return_list)

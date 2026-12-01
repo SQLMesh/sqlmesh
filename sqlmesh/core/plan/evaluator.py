@@ -274,13 +274,12 @@ class BuiltInPlanEvaluator(PlanEvaluator):
             return
 
         # If there are any snapshots to be audited, we'll reuse the scheduler's internals to audit them.
-        # Like the backfill, the audits read the plan's physical tables of the audited snapshots' parents.
+        # Audits can read any model in the plan, and start inference can use transitive parents.
         # The scheduler gets copies because it overwrites the intervals of the snapshots it's given, and
         # later stages still use the original intervals.
         audit_names = {s.name for s in audit_snapshots}
-        names = audit_names | {p.name for s in audit_snapshots for p in s.parents}
         scheduler = self.create_scheduler(
-            [stage.all_snapshots[name].copy() for name in names], self.snapshot_evaluator
+            [snapshot.copy() for snapshot in stage.all_snapshots.values()], self.snapshot_evaluator
         )
         completion_status = scheduler.audit(
             plan.environment,

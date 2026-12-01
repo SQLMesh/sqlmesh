@@ -348,15 +348,28 @@ class PlanStagesBuilder:
                 )
             )
 
-        audit_only_snapshots = self._get_audit_only_snapshots(new_snapshots)
-        if audit_only_snapshots:
-            stages.append(
-                AuditOnlyRunStage(
-                    snapshots=list(audit_only_snapshots.values()),
-                    all_snapshots=snapshots_by_name,
-                    deployability_index=deployability_index,
-                )
+        audit_only_snapshots = [
+            snapshot
+            for snapshot in self._get_audit_only_snapshots(new_snapshots).values()
+            if not (
+                plan.is_dev
+                and needs_backfill
+                and not snapshot.is_symbolic
+                and not deployability_index.is_representative(snapshot)
+                and not plan.is_selected_for_backfill(snapshot.name)
+                and not snapshot.dev_intervals
             )
+        ]
+        audit_stage = AuditOnlyRunStage(
+            snapshots=audit_only_snapshots,
+            all_snapshots=snapshots_by_name,
+            deployability_index=deployability_index,
+        )
+        # An audit can read a non-parent table, including through a runtime macro.
+        # Wait for the late work whenever the plan has schema migrations or late backfills.
+        audit_after_migration = bool(
+            snapshots_with_schema_migration or missing_intervals_after_promote
+        )
 
         if missing_intervals_before_promote:
             stages.append(
@@ -390,6 +403,9 @@ class PlanStagesBuilder:
         restatement_stage = self._get_restatement_stage(plan, snapshots_by_name)
         if restatement_stage:
             stages.append(restatement_stage)
+
+        if audit_only_snapshots and not audit_after_migration:
+            stages.append(audit_stage)
 
         stages.append(
             EnvironmentRecordUpdateStage(
@@ -425,6 +441,9 @@ class PlanStagesBuilder:
                     deployability_index=deployability_index,
                 )
             )
+
+        if audit_only_snapshots and audit_after_migration:
+            stages.append(audit_stage)
 
         if not plan.is_dev and plan.ensure_finalized_snapshots and promoted_snapshots:
             # Unpause right before updating the virtual layer and finalizing the environment in case when

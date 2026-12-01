@@ -561,6 +561,38 @@ def test_external_model_audit(mocker, make_snapshot):
     spy.assert_called_once()
 
 
+def test_audit_has_no_intervals_when_cron_cutoff_precedes_start(mocker, make_snapshot):
+    snapshot = make_snapshot(
+        SqlModel(
+            name="audit_model",
+            query=parse_one("SELECT CAST('2023-01-05' AS DATE) AS ds"),
+            kind=IncrementalByTimeRangeKind(time_column=TimeColumn(column="ds")),
+            start="2023-01-05",
+            cron="@daily",
+        )
+    )
+    snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    scheduler = Scheduler(
+        snapshots=[snapshot],
+        snapshot_evaluator=mocker.MagicMock(spec=SnapshotEvaluator),
+        state_sync=mocker.MagicMock(),
+        max_workers=1,
+        default_catalog=None,
+    )
+    audit = mocker.patch.object(scheduler, "_audit_snapshot")
+
+    status = scheduler.audit(
+        EnvironmentNamingInfo(),
+        "2023-01-05",
+        "2023-01-06",
+        execution_time="2023-01-03",
+        selected_snapshots={snapshot.name},
+    )
+
+    assert status.is_nothing_to_do
+    audit.assert_not_called()
+
+
 def test_audit_failure_notifications(
     scheduler: Scheduler, waiter_names: Snapshot, mocker: MockerFixture
 ):
