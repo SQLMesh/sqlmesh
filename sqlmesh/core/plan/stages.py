@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import typing as t
 
 from dataclasses import dataclass, field
@@ -19,6 +21,10 @@ from sqlmesh.core.snapshot.definition import (
 )
 from sqlmesh.utils.dag import DAG
 from sqlmesh.utils.errors import PlanError
+
+
+if t.TYPE_CHECKING:
+    from sqlmesh.core.engine_adapter._typing import GrantsConfig
 
 
 @dataclass
@@ -160,12 +166,14 @@ class MigrateSchemasStage:
         deployability_index: Deployability index for this stage.
         metadata_only_snapshot_ids: Snapshot IDs requiring in-place metadata updates (e.g., physical grants)
             without DDL migration or view/materialized-view recreation.
+        previous_snapshots: Prior snapshots for in-place updates, keyed by incoming snapshot ID.
     """
 
     snapshots: t.List[Snapshot]
     all_snapshots: t.Dict[SnapshotId, Snapshot]
     deployability_index: DeployabilityIndex
     metadata_only_snapshot_ids: t.Set[SnapshotId] = field(default_factory=set)
+    previous_snapshots: t.Dict[SnapshotId, Snapshot] = field(default_factory=dict)
 
 
 @dataclass
@@ -178,6 +186,8 @@ class VirtualLayerUpdateStage:
         demoted_environment_naming_info: Environment naming info of the previous environment record.
         all_snapshots: All snapshots in the plan by snapshot ID.
         deployability_index: Deployability index for this stage.
+        previous_snapshots: Prior snapshots with existing grants, keyed by incoming snapshot ID.
+        virtual_grants_only: Snapshot IDs whose existing view only needs a grants update.
     """
 
     promoted_snapshots: t.Set[SnapshotTableInfo]
@@ -185,6 +195,8 @@ class VirtualLayerUpdateStage:
     demoted_environment_naming_info: t.Optional[EnvironmentNamingInfo]
     all_snapshots: t.Dict[SnapshotId, Snapshot]
     deployability_index: DeployabilityIndex
+    previous_snapshots: t.Dict[SnapshotId, Snapshot] = field(default_factory=dict)
+    virtual_grants_only: t.Set[SnapshotId] = field(default_factory=set)
 
 
 @dataclass
@@ -269,6 +281,7 @@ class PlanStagesBuilder:
         has_data_or_upstream_change: t.Set[SnapshotId] = set()
         full_migration_ids: t.Set[SnapshotId] = set()
         metadata_only_migration_ids: t.Set[SnapshotId] = set()
+        previous_snapshots: t.Dict[SnapshotId, Snapshot] = {}
 
         deployability_index = DeployabilityIndex.create(snapshots, start=plan.start)
         if plan.is_dev:
@@ -285,7 +298,34 @@ class PlanStagesBuilder:
             after_promote_snapshots = all_selected_for_backfill_snapshots - before_promote_snapshots
             deployability_index = DeployabilityIndex.all_deployable()
 
-            has_data_or_upstream_change, metadata_only_grants_snapshot_ids = (
+            if existing_environment and not existing_environment.finalized_ts:
+                current_ids = set(snapshots)
+                original_ids = {
+                    old.snapshot_id
+                    for old in existing_environment.previous_finalized_snapshots or []
+                    if old.snapshot_id not in current_ids and old.snapshot_id not in old_snapshots
+                }
+                if original_ids:
+                    old_snapshots.update(self.state_reader.get_snapshots(original_ids))
+            old_snapshots_by_name = {
+                info.name: old
+                for info in (
+                    existing_environment.finalized_or_current_snapshots
+                    if existing_environment
+                    else []
+                )
+                if (old := old_snapshots.get(info.snapshot_id)) is not None
+            }
+            previous_snapshots = {
+                snapshot.snapshot_id: old
+                for snapshot in snapshots.values()
+                if (old := old_snapshots_by_name.get(snapshot.name)) is not None
+                and snapshot.is_model
+                and old.is_model
+                and snapshot.table_name(True) == old.table_name(True)
+                and snapshot.model_gateway == old.model_gateway
+            }
+            has_data_or_upstream_change, metadata_only_update_ids = (
                 self._classify_prod_snapshot_changes(
                     snapshots, dag, existing_environment, old_snapshots
                 )
@@ -320,7 +360,7 @@ class PlanStagesBuilder:
                     full_migration_ids.add(s_id)
 
             metadata_only_migration_ids = (
-                raw_schema_migration_ids & metadata_only_grants_snapshot_ids
+                raw_schema_migration_ids & metadata_only_update_ids
             ) - full_migration_ids
             all_migration_ids = full_migration_ids | metadata_only_migration_ids
             snapshots_with_schema_migration = [
@@ -425,6 +465,7 @@ class PlanStagesBuilder:
                     all_snapshots=snapshots,
                     deployability_index=deployability_index,
                     metadata_only_snapshot_ids=metadata_only_migration_ids,
+                    previous_snapshots=previous_snapshots,
                 )
             )
 
@@ -570,30 +611,38 @@ class PlanStagesBuilder:
             not is_dev
             and existing_environment is not None
             and plan is not None
-            and plan.environment.can_partially_promote(existing_environment)
+            and (
+                plan.environment.can_partially_promote(existing_environment)
+                or (
+                    not existing_environment.finalized_ts
+                    and not existing_environment.expired
+                    and bool(existing_environment.previous_finalized_snapshots)
+                    and existing_environment.naming_info == plan.environment.naming_info
+                )
+            )
         )
-        existing_promoted_by_name = (
-            {s.name: s for s in existing_environment.promoted_snapshots}
-            if can_skip_unchanged_virtual and existing_environment is not None
-            else {}
-        )
+        previous_promoted: t.List[SnapshotTableInfo] = []
+        if not is_dev and existing_environment is not None:
+            previous_promoted = (
+                existing_environment.promoted_snapshots
+                if existing_environment.finalized_ts
+                else existing_environment.previous_finalized_snapshots or []
+            )
+        existing_promoted_by_name = {s.name: s for s in previous_promoted}
         old_snapshots_map = old_snapshots or {}
         data_changed_ids = has_data_or_upstream_change or set()
         migrated_ids = full_migration_ids or set()
         backfill_ids = snapshots_with_backfill or set()
-
-        def _has_virtual_grants(model: Model) -> bool:
-            return model.grants is not None and (
-                model.grants_target_layer.is_all or model.grants_target_layer.is_virtual
-            )
 
         def _has_dynamic_virtual_property(expr: exp.Expr) -> bool:
             return bool(expr.find(d.MacroFunc, d.MacroVar, d.Jinja)) or any(
                 "@" in ident.name for ident in expr.find_all(exp.Identifier)
             )
 
-        def _is_unchanged_in_virtual_layer(s_info: SnapshotTableInfo) -> bool:
-            if not can_skip_unchanged_virtual or plan is None:
+        def _is_unchanged_in_virtual_layer(
+            s_info: SnapshotTableInfo, *, check_grants: bool = True
+        ) -> bool:
+            if plan is None:
                 return False
             old_info = existing_promoted_by_name.get(s_info.name)
             if (
@@ -630,27 +679,41 @@ class PlanStagesBuilder:
                 or bool(new_model.on_virtual_update_)
             ):
                 return False
-            if _has_virtual_grants(new_model) and (
-                not _has_virtual_grants(old_model) or new_model.grants != old_model.grants
-            ):
+            if check_grants and self._virtual_grants(new_model) != self._virtual_grants(old_model):
                 return False
             return True
 
         promoted_snapshots = {
             s
             for s in promoted_snapshots
-            if _should_update_virtual_layer(s) and not _is_unchanged_in_virtual_layer(s)
+            if _should_update_virtual_layer(s)
+            and not (can_skip_unchanged_virtual and _is_unchanged_in_virtual_layer(s))
         }
         demoted_snapshots = {s for s in demoted_snapshots if _should_update_virtual_layer(s)}
         if not promoted_snapshots and not demoted_snapshots:
             return None
 
+        virtual_grants_only = {
+            snapshot.snapshot_id
+            for snapshot in promoted_snapshots
+            if _is_unchanged_in_virtual_layer(snapshot, check_grants=False)
+            and not _is_unchanged_in_virtual_layer(snapshot)
+        }
         return VirtualLayerUpdateStage(
             promoted_snapshots=promoted_snapshots,
+            virtual_grants_only=virtual_grants_only,
             demoted_snapshots=demoted_snapshots,
             demoted_environment_naming_info=demoted_environment_naming_info,
             all_snapshots=all_snapshots,
             deployability_index=deployability_index,
+            previous_snapshots={
+                current.snapshot_id: old_snapshot
+                for current in promoted_snapshots
+                if (old_info := existing_promoted_by_name.get(current.name)) is not None
+                and (old_snapshot := old_snapshots_map.get(old_info.snapshot_id)) is not None
+                and old_snapshot.is_model
+                and old_snapshot.model_gateway == current.model_gateway
+            },
         )
 
     def _get_promoted_demoted_snapshots(
@@ -804,23 +867,31 @@ class PlanStagesBuilder:
         )
 
     @staticmethod
-    def _has_physical_grants_in_prod(snapshot: Snapshot) -> bool:
-        if not snapshot.is_model:
-            return False
-        model = snapshot.model
-        return model.grants is not None and (
-            model.grants_target_layer.is_all
-            or model.grants_target_layer.is_physical
-            or model.virtual_environment_mode.is_dev_only
-        )
+    def _virtual_grants(model: Model) -> t.Optional[GrantsConfig]:
+        return model.grants if not model.grants_target_layer.is_physical else None
+
+    @staticmethod
+    def _physical_grants(model: Model) -> t.Optional[GrantsConfig]:
+        if model.grants_target_layer.is_virtual and not model.virtual_environment_mode.is_dev_only:
+            return None
+        return model.grants
 
     @classmethod
-    def _needs_physical_grants_sync(cls, old_snapshot: Snapshot, new_snapshot: Snapshot) -> bool:
-        if not cls._has_physical_grants_in_prod(new_snapshot):
+    def _needs_physical_metadata_update(
+        cls, old_snapshot: Snapshot, new_snapshot: Snapshot
+    ) -> bool:
+        if not old_snapshot.is_model or not new_snapshot.is_model:
             return False
-        if not cls._has_physical_grants_in_prod(old_snapshot):
+        old_model, new_model = old_snapshot.model, new_snapshot.model
+        if cls._physical_grants(old_model) != cls._physical_grants(new_model):
             return True
-        return old_snapshot.model.grants != new_snapshot.model.grants
+        return new_snapshot.is_view and (
+            bool(new_model.changed_metadata_post_statements(old_model))
+            or (
+                new_model.virtual_environment_mode.is_dev_only
+                and new_model.description != old_model.description
+            )
+        )
 
     def _classify_prod_snapshot_changes(
         self,
@@ -829,17 +900,22 @@ class PlanStagesBuilder:
         existing_environment: t.Optional[Environment],
         old_snapshots: t.Dict[SnapshotId, Snapshot],
     ) -> t.Tuple[t.Set[SnapshotId], t.Set[SnapshotId]]:
-        """Classifies prod snapshots into those with data/DDL/upstream changes vs physical-grants-only metadata changes."""
+        """Classifies prod snapshots into those with data/DDL/upstream changes vs in-place metadata changes."""
         if (
             existing_environment is None
-            or not existing_environment.finalized_ts
+            or (
+                not existing_environment.finalized_ts
+                and not existing_environment.previous_finalized_snapshots
+            )
             or existing_environment.expired
         ):
             return set(snapshots), set()
 
-        existing_env_by_name = {s.name: s for s in existing_environment.snapshots}
+        existing_env_by_name = {
+            s.name: s for s in existing_environment.finalized_or_current_snapshots
+        }
         has_data_or_upstream_change: t.Set[SnapshotId] = set()
-        metadata_only_grants_snapshot_ids: t.Set[SnapshotId] = set()
+        metadata_only_update_ids: t.Set[SnapshotId] = set()
 
         for s_id in dag.sorted:
             snapshot = snapshots.get(s_id)
@@ -883,8 +959,8 @@ class PlanStagesBuilder:
                     old_snapshot
                 ) or self._has_schema_or_migration_policy_change(old_snapshot, snapshot):
                     has_data_or_upstream_change.add(s_id)
-                elif self._needs_physical_grants_sync(old_snapshot, snapshot):
-                    metadata_only_grants_snapshot_ids.add(s_id)
+                elif self._needs_physical_metadata_update(old_snapshot, snapshot):
+                    metadata_only_update_ids.add(s_id)
             elif snapshot.is_model:
                 has_data_or_upstream_change.add(s_id)
             elif (
@@ -893,7 +969,7 @@ class PlanStagesBuilder:
             ):
                 has_data_or_upstream_change.add(s_id)
 
-        return has_data_or_upstream_change, metadata_only_grants_snapshot_ids
+        return has_data_or_upstream_change, metadata_only_update_ids
 
     def _adjust_intervals(
         self,

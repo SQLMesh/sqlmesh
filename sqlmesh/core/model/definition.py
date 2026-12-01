@@ -1305,6 +1305,22 @@ class _Model(ModelMeta, frozen=True):
                 return bool(target_macro.is_metadata)
         return False
 
+    def changed_metadata_post_statements(self, previous: Model) -> t.List[exp.Expr]:
+        """Return metadata-only post statements to run against an existing object."""
+        statements: t.List[exp.Expr] = [
+            statement
+            for statement in self.post_statements
+            if isinstance(statement, d.MacroFunc) and self._is_metadata_statement(statement)
+        ]
+        current_macros = [item for item in self.sorted_python_env if item[1].is_metadata]
+        previous_macros = [item for item in previous.sorted_python_env if item[1].is_metadata]
+        if (
+            current_macros != previous_macros
+            or self.macro_definitions != previous.macro_definitions
+        ):
+            return statements
+        return [statement for statement in statements if statement not in previous.post_statements]
+
     @property
     def full_depends_on(self) -> t.Set[str]:
         if not self.extract_dependencies_from_query:

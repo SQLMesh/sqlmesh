@@ -6453,10 +6453,12 @@ def test_migrate_view_recreates_when_explicitly_not_metadata_only(
     create_view_spy.assert_called_once()
 
 
+@pytest.mark.parametrize("with_existing_target", [False, True])
 def test_migrate_metadata_only_mv_recreates_when_target_missing(
     mocker: MockerFixture,
     make_snapshot,
     make_mocked_engine_adapter,
+    with_existing_target: bool,
 ) -> None:
     adapter = make_mocked_engine_adapter(PostgresEngineAdapter)
     dialect = adapter.dialect
@@ -6500,13 +6502,15 @@ def test_migrate_metadata_only_mv_recreates_when_target_missing(
                 name=existing_table.name,
                 type=DataObjectType.MATERIALIZED_VIEW,
             )
-        ],
+        ]
+        if with_existing_target
+        else [],
     )
     mocker.patch.object(evaluator.adapter, "table_exists", return_value=False)
     create_view_spy = mocker.spy(evaluator.adapter, "create_view")
 
     evaluator.migrate(
-        [existing_new, missing_new],
+        [existing_new, missing_new] if with_existing_target else [missing_new],
         {},
         metadata_only_snapshot_ids={existing_new.snapshot_id, missing_new.snapshot_id},
     )

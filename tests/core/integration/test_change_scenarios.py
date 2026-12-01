@@ -2008,3 +2008,45 @@ def test_metadata_change_on_materialized_view_does_not_recreate_in_prod(tmp_path
     assert create_view_spy.call_count == 0
     assert drop_view_spy.call_count == 0
     assert ctx.engine_adapter.fetchall("SELECT a FROM db.mv_c") == [(10,)]
+
+
+def test_metadata_only_view_post_hook_updates_in_place(tmp_path: Path):
+    (tmp_path / "macros").mkdir()
+    (tmp_path / "macros" / "record_metadata.py").write_text("""
+from sqlglot import parse_one
+
+from sqlmesh import macro
+
+
+@macro(metadata_only=True)
+def record_metadata(evaluator, value):
+    return parse_one(f"CREATE OR REPLACE VIEW marker AS SELECT {value.sql()} AS id")
+""")
+    (tmp_path / "models").mkdir()
+    model_path = tmp_path / "models" / "v.sql"
+
+    def write_model(value: int) -> None:
+        model_path.write_text(f"""
+        MODEL (name db.v, kind VIEW);
+        SELECT 1 AS id;
+        @record_metadata({value});
+        """)
+
+    write_model(1)
+    context = Context(
+        paths=tmp_path, config=Config(model_defaults=ModelDefaultsConfig(dialect="duckdb"))
+    )
+    context.plan(no_prompts=True, auto_apply=True)
+    adapter = context.engine_adapter
+    assert adapter.fetchone("SELECT id FROM marker") == (1,)
+
+    write_model(2)
+    context.load()
+    plan = context.plan(no_prompts=True, auto_apply=True)
+    assert plan.new_snapshots[0].is_metadata
+    assert adapter.fetchone("SELECT id FROM marker") == (2,)
+
+    adapter.execute("CREATE OR REPLACE VIEW marker AS SELECT 3 AS id")
+    context.upsert_model("db.v", tags=["metadata"])
+    context.plan(no_prompts=True, auto_apply=True)
+    assert adapter.fetchone("SELECT id FROM marker") == (3,)
