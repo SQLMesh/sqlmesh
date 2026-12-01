@@ -557,11 +557,15 @@ def test_drop_copy_staging_table_error_handling(
         return_value=in_transaction,
     )
     table = exp.to_table("tbl")
+    pool = copy_adapter._connection_pool
+    if in_transaction:
+        pool.set_attribute("transaction_token", object())
+    creating_transaction = pool.transaction_token
     if raises:
         with pytest.raises(_FakeDbError):
-            copy_adapter._drop_copy_staging_table(table)
+            copy_adapter._drop_copy_staging_table(table, creating_transaction=creating_transaction)
     else:
-        copy_adapter._drop_copy_staging_table(table)
+        copy_adapter._drop_copy_staging_table(table, creating_transaction=creating_transaction)
 
 
 def test_df_copy_failure_drops_staging_table_and_reraises(

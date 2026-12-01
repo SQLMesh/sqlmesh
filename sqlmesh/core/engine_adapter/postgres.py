@@ -172,27 +172,24 @@ class PostgresEngineAdapter(
             )
 
         staging_table = self._get_temp_table(target_table or "pandas")
-        committed_standalone = False
+        creating_transaction: t.Optional[object] = None
 
         def query_factory() -> Query:
-            nonlocal committed_standalone
+            nonlocal creating_transaction
             # The factory can be called multiple times. The staging table is only loaded once, which
             # assumes that every call would have produced the same result.
             if not self.table_exists(staging_table):
-                committed_standalone = False
-                created_in_outer_tx = self._connection_pool.is_transaction_active
+                creating_transaction = self._connection_pool.transaction_token
                 try:
                     with self.transaction():
                         self.create_table(staging_table, staging_columns_to_types)
                         self._copy_df(staging_table, ordered_df, null_marker, batch_size)
-                    if not created_in_outer_tx:
-                        committed_standalone = True
                 except Exception:
                     # Callers such as `replace_query` invoke the factory outside of `with source_query`,
                     # so `cleanup_func` won't run and a committed staging table would leak.
                     try:
                         self._drop_copy_staging_table(
-                            staging_table, committed_standalone=committed_standalone
+                            staging_table, creating_transaction=creating_transaction
                         )
                     except Exception:
                         logger.warning("Failed to drop staging table %s", staging_table.sql())
@@ -205,7 +202,7 @@ class PostgresEngineAdapter(
             SourceQuery(
                 query_factory=query_factory,
                 cleanup_func=lambda: self._drop_copy_staging_table(
-                    staging_table, committed_standalone=committed_standalone
+                    staging_table, creating_transaction=creating_transaction
                 ),
             )
         ]
@@ -272,7 +269,7 @@ class PostgresEngineAdapter(
                 )
 
     def _drop_copy_staging_table(
-        self, staging_table: exp.Table, *, committed_standalone: bool = False
+        self, staging_table: exp.Table, *, creating_transaction: t.Optional[object] = None
     ) -> None:
         exc_propagating = sys.exc_info()[0] is not None
         try:
@@ -281,16 +278,16 @@ class PostgresEngineAdapter(
             sqlstate = getattr(ex, "pgcode", None) or getattr(ex, "sqlstate", None)
             if (
                 sqlstate == "25P02"
-                and self._connection_pool.is_transaction_active
-                and not committed_standalone
+                and creating_transaction is not None
+                and creating_transaction is self._connection_pool.transaction_token
             ):
                 # The staging table was created in the active (aborted) outer transaction, so its
                 # rollback removes it without masking the caller's error.
                 logger.debug("Skipped dropping %s from an aborted transaction", staging_table.sql())
                 return
-            if sqlstate == "25P02" and committed_standalone:
-                # The staging table was already committed in its own transaction before a subsequent
-                # statement aborted the connection's transaction, so rollback alone will not drop it.
+            if sqlstate == "25P02":
+                # The current transaction did not create the staging table. Roll it back
+                # before dropping the table in a new transaction.
                 was_in_tx = self._connection_pool.is_transaction_active
                 try:
                     self._connection_pool.rollback()

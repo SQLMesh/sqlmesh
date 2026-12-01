@@ -1983,7 +1983,7 @@ def execute(context: ExecutionContext, start: datetime, end: datetime, execution
 """)
 
     sqlmesh = ctx.create_context(path=tmp_path)
-    with time_machine.travel("2020-01-04 00:00:00"):
+    with time_machine.travel("2020-01-04 00:00:00 UTC", tick=False):
         sqlmesh.plan(auto_apply=True, no_prompts=True)
 
     py_rows = engine_adapter.fetchall(
@@ -2219,6 +2219,29 @@ def test_df_copy_standalone_source_query_cleanup_after_aborted_tx(
                 adapter.execute("SELECT 'bad_explicit_int'::int")
     assert "current transaction is aborted" not in str(exc2.value)
     assert _leftover_staging_tables(adapter, schema_name) == []
+    assert _leftover_staging_tables(engine_adapter, schema_name) == []
+    assert adapter.fetchone("SELECT 1") == (1,)
+
+
+def test_df_copy_source_query_cleanup_after_creating_transaction_commits(
+    engine_adapter: PostgresEngineAdapter, ctx: TestContext
+):
+    adapter = t.cast(PostgresEngineAdapter, engine_adapter.with_settings(pre_ping=False))
+    schema_name = exp.to_table(ctx.schema(TEST_SCHEMA)).name
+    table = ctx.table("source_query_after_commit")
+    types = _types(a="int")
+    adapter.create_table(table, types)
+
+    source = adapter._df_to_source_queries(pd.DataFrame({"a": [1]}), types, 1000, table)[0]
+    with adapter.transaction():
+        source.query_factory()
+    assert len(_leftover_staging_tables(engine_adapter, schema_name)) == 1
+
+    with pytest.raises(Exception, match="bad_int_after_commit"):
+        with adapter.transaction():
+            with source:
+                adapter.execute("SELECT 'bad_int_after_commit'::int")
+
     assert _leftover_staging_tables(engine_adapter, schema_name) == []
     assert adapter.fetchone("SELECT 1") == (1,)
 
