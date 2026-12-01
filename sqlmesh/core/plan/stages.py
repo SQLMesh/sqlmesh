@@ -248,6 +248,10 @@ class PlanStagesBuilder:
         """
         new_snapshots = {s.snapshot_id: s for s in plan.new_snapshots}
         stored_snapshots = self.state_reader.get_snapshots(plan.environment.snapshots)
+        for snapshot_id, snapshot in stored_snapshots.items():
+            seed = plan.seed_models.get(snapshot.name)
+            if seed is not None and snapshot.is_seed:
+                stored_snapshots[snapshot_id] = snapshot.copy(update={"node": seed})
         snapshots = {**new_snapshots, **stored_snapshots}
         snapshots_by_name = {s.name: s for s in snapshots.values()}
         dag = snapshots_to_dag(snapshots.values())
@@ -719,7 +723,8 @@ class PlanStagesBuilder:
             if candidate_envs:
                 incremental_kind_change_ids: t.Set[SnapshotId] = set()
                 env_promoted_maps = [
-                    {s.name: s for s in env.promoted_snapshots} for env in candidate_envs
+                    (env.name, {s.name: s for s in env.promoted_snapshots})
+                    for env in candidate_envs
                 ]
                 for new in snapshots_by_name.values():
                     if (
@@ -728,7 +733,9 @@ class PlanStagesBuilder:
                         or not new.intervals
                     ):
                         continue
-                    for promoted_by_name in env_promoted_maps:
+                    for env_name, promoted_by_name in env_promoted_maps:
+                        if env_name == c.PROD:
+                            continue
                         old_info = promoted_by_name.get(new.name)
                         if old_info is None or old_info.snapshot_id == new.snapshot_id:
                             continue
@@ -752,11 +759,15 @@ class PlanStagesBuilder:
                         or not new.intervals
                     ):
                         continue
-                    for promoted_by_name in env_promoted_maps:
+                    for env_name, promoted_by_name in env_promoted_maps:
                         old_info = promoted_by_name.get(new.name)
                         if old_info is None or old_info.snapshot_id == new.snapshot_id:
                             continue
-                        old_target = full_old_snapshots.get(old_info.snapshot_id, old_info)
+                        old_target = (
+                            old_info
+                            if env_name == c.PROD
+                            else full_old_snapshots.get(old_info.snapshot_id, old_info)
+                        )
                         if is_breaking_kind_change(old_target, new):
                             new.intervals = []
                             break

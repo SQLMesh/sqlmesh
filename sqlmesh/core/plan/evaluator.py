@@ -125,7 +125,14 @@ class BuiltInPlanEvaluator(PlanEvaluator):
     def _evaluate_stages(
         self, plan_stages: t.List[stages.PlanStage], plan: EvaluatablePlan
     ) -> None:
-        self._clear_stale_dev_only_intervals_in_prod(plan)
+        seed_backfill_ids = {
+            snapshot.snapshot_id
+            for stage in plan_stages
+            if isinstance(stage, stages.BackfillStage)
+            for snapshot in stage.snapshot_to_intervals
+            if snapshot.is_seed and snapshot.snapshot_id in stage.selected_snapshot_ids
+        }
+        self._clear_stale_dev_only_intervals_in_prod(plan, seed_backfill_ids)
         for stage in plan_stages:
             stage_name = stage.__class__.__name__
             handler_name = f"visit_{to_snake_case(stage_name)}"
@@ -136,14 +143,18 @@ class BuiltInPlanEvaluator(PlanEvaluator):
             with action("stage", stage_name, native_plan_id=plan.plan_id):
                 handler(stage, plan)
 
-    def _clear_stale_dev_only_intervals_in_prod(self, plan: EvaluatablePlan) -> None:
+    def _clear_stale_dev_only_intervals_in_prod(
+        self, plan: EvaluatablePlan, seed_backfill_ids: t.Set[SnapshotId]
+    ) -> None:
         if not isinstance(plan, EvaluatablePlan) or not plan.is_prod:
             return
 
         dev_only_infos = [
             s
             for s in plan.environment.snapshots
-            if s.is_model and not s.virtual_environment_mode.is_full
+            if s.is_model
+            and not s.virtual_environment_mode.is_full
+            and (not s.is_seed or s.snapshot_id in seed_backfill_ids)
         ]
         if not dev_only_infos:
             return

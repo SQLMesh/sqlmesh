@@ -1334,8 +1334,9 @@ def test_destructive_change_checks_with_vde_mode_transitions_and_per_model_overr
 
 
 @time_machine.travel("2023-01-08 15:00:00 UTC")
-def test_dev_only_prod_kind_change_classification_is_stable_across_dev_plans(
-    init_and_plan_context: t.Callable,
+@pytest.mark.parametrize("mode", [VirtualEnvironmentMode.DEV_ONLY, VirtualEnvironmentMode.FULL])
+def test_prod_kind_change_classification_is_stable_across_dev_plans(
+    init_and_plan_context: t.Callable, mode: VirtualEnvironmentMode
 ):
     context, _ = init_and_plan_context(
         "examples/sushi", config="test_config_virtual_environment_mode_dev_only"
@@ -1349,24 +1350,27 @@ def test_dev_only_prod_kind_change_classification_is_stable_across_dev_plans(
             SELECT 1 AS id, 'a' AS value;
             """
         )
-    ).copy(update={"virtual_environment_mode": VirtualEnvironmentMode.DEV_ONLY})
+    ).copy(update={"virtual_environment_mode": mode})
     context.upsert_model(unmanaged)
     context.plan("prod", auto_apply=True, no_prompts=True)
 
     unique_key = load_sql_based_model(
         d.parse(
             f"""
-            MODEL (name {model_name}, kind INCREMENTAL_BY_UNIQUE_KEY (unique_key id));
+            MODEL (
+                name {model_name},
+                kind INCREMENTAL_BY_UNIQUE_KEY (unique_key id, forward_only true)
+            );
             SELECT 1 AS id, 'a' AS value;
             """
         )
-    ).copy(update={"virtual_environment_mode": VirtualEnvironmentMode.DEV_ONLY})
+    ).copy(update={"virtual_environment_mode": mode})
     context.upsert_model(unique_key)
 
     # First dev plan: the baseline is the prod snapshot.
     plan_1 = context.plan_builder("dev", skip_tests=True).build()
     snapshot_1 = plan_1.context_diff.snapshots[context.get_snapshot(model_name).snapshot_id]
-    assert not snapshot_1.is_forward_only
+    assert snapshot_1.is_forward_only == mode.is_full
     context.apply(plan_1)
 
     # Follow-up dev plan: the baseline is the earlier dev snapshot, but prod is still the unmanaged version.
@@ -1374,9 +1378,10 @@ def test_dev_only_prod_kind_change_classification_is_stable_across_dev_plans(
     context.upsert_model(follow_up)
     plan_2 = context.plan_builder("dev", skip_tests=True).build()
     snapshot_2 = plan_2.context_diff.snapshots[context.get_snapshot(model_name).snapshot_id]
-    assert not snapshot_2.is_forward_only
+    assert snapshot_2.is_forward_only == mode.is_full
     assert snapshot_2.change_category == snapshot_1.change_category
-    assert not snapshot_2.intervals
+    if mode.is_dev_only:
+        assert not snapshot_2.intervals
 
 
 @time_machine.travel("2023-01-08 15:00:00 UTC")
@@ -1464,4 +1469,36 @@ def test_dev_only_seed_metadata_only_change_dev_then_prod_keeps_prod_intervals(
     refreshed = context.state_sync.get_snapshots([new_snapshot_id])[new_snapshot_id]
     context.state_sync.refresh_snapshot_intervals([refreshed])
     assert refreshed.intervals
+    assert not context.plan_builder("prod", skip_tests=True).build().missing_intervals
+
+
+@time_machine.travel("2023-01-08 15:00:00 UTC", tick=False)
+def test_seed_mode_change_rebuilds_in_prod_after_dev(init_and_plan_context: t.Callable) -> None:
+    context, _ = init_and_plan_context("examples/sushi")
+    context.plan("prod", auto_apply=True, no_prompts=True, skip_tests=True)
+    seed_name = "sushi.waiter_names"
+    seed = context.get_model(seed_name)
+    with open(seed.seed_path, "a") as seed_file:
+        seed_file.write("\n123,New Test Name")
+
+    context.load()
+    context.upsert_model(seed_name, virtual_environment_mode=VirtualEnvironmentMode.DEV_ONLY)
+    context.plan("dev", auto_apply=True, no_prompts=True, skip_tests=True)
+    plan = context.plan_builder("prod", skip_tests=True).build()
+    seed_snapshot = context.get_snapshot(seed_name, raise_if_missing=True)
+    assert seed_snapshot.snapshot_id not in {
+        snapshot.snapshot_id for snapshot in plan.new_snapshots
+    }
+    assert any(item.snapshot_id == seed_snapshot.snapshot_id for item in plan.missing_intervals)
+
+    target = seed_snapshot.table_name(is_deployable=True)
+    existing = context.engine_adapter.get_data_object(target)
+    assert existing and existing.type.is_view
+    context.apply(plan)
+
+    replacement = context.engine_adapter.get_data_object(target)
+    assert replacement and replacement.type.is_table
+    assert context.engine_adapter.fetchone(
+        "SELECT name FROM sushi.waiter_names WHERE id = 123"
+    ) == ("New Test Name",)
     assert not context.plan_builder("prod", skip_tests=True).build().missing_intervals

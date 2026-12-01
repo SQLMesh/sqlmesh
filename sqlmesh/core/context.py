@@ -551,7 +551,7 @@ class GenericContext(BaseContext, t.Generic[C]):
             raise SQLMeshError(f"The disabled model '{model.name}' cannot be upserted")
         path = model._path
 
-        if kwargs.get("virtual_environment_mode") is not None:
+        if "virtual_environment_mode" in kwargs:
             # model_copy(update=...) does not validate, so normalize strings to the enum here.
             raw_mode = kwargs["virtual_environment_mode"]
             try:

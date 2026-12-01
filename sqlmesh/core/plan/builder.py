@@ -580,16 +580,10 @@ class PlanBuilder:
         prod_info = self._context_diff.prod_snapshots.get(snapshot.name)
         if prod_info is None:
             return False
-        if (
-            prod_info.virtual_environment_mode.is_full and snapshot.virtual_environment_mode.is_full
-        ) and (
-            snapshot.name in self._context_diff.modified_snapshots
-            and self._context_diff.modified_snapshots[snapshot.name][1].snapshot_id
-            == prod_info.snapshot_id
-        ):
-            return is_breaking_kind_change(
-                self._context_diff.modified_snapshots[snapshot.name][1], snapshot
-            )
+        if prod_info.virtual_environment_mode.is_full and snapshot.virtual_environment_mode.is_full:
+            prod_snapshot = self._context_diff.prod_kind_change_snapshots.get(prod_info.snapshot_id)
+            if prod_snapshot is not None:
+                return is_breaking_kind_change(prod_snapshot, snapshot)
         # DEV_ONLY incremental kind changes are deliberately treated conservatively as breaking.
         # For DEV_ONLY models always compare against the prod table info, which can't tell whether
         # the partitioning is unchanged. Comparing the full snapshots when prod is the dev baseline

@@ -94,6 +94,8 @@ class ContextDiff(PydanticModel):
     version."""
     prod_snapshots: t.Dict[str, SnapshotTableInfo] = {}
     """Promoted snapshot table infos currently active in the `prod` environment."""
+    prod_kind_change_snapshots: t.Dict[SnapshotId, Snapshot] = {}
+    """Production snapshots needed to compare partitioning for incremental FULL models."""
 
     @classmethod
     def create(
@@ -253,6 +255,20 @@ class ContextDiff(PydanticModel):
             )
             prod_snapshots = {s.name: s for s in prod_snapshot_infos}
 
+        prod_kind_change_ids = {
+            prod_info.snapshot_id
+            for name, snapshot in snapshots.items()
+            if (prod_info := prod_snapshots.get(name)) is not None
+            and prod_info.virtual_environment_mode.is_full
+            and snapshot.virtual_environment_mode.is_full
+            and prod_info.is_incremental
+            and snapshot.is_incremental
+            and prod_info.model_kind_name != snapshot.model_kind_name
+        }
+        missing_prod_kind_change_ids = prod_kind_change_ids.difference(stored)
+        if missing_prod_kind_change_ids:
+            stored.update(state_reader.get_snapshots(missing_prod_kind_change_ids))
+
         return ContextDiff(
             environment=environment,
             stored_parent_forward_only=_get_stored_parent_forward_only(
@@ -279,6 +295,11 @@ class ContextDiff(PydanticModel):
             previous_gateway_managed_virtual_layer=env.gateway_managed if env else False,
             gateway_managed_virtual_layer=gateway_managed_virtual_layer,
             prod_snapshots=prod_snapshots,
+            prod_kind_change_snapshots={
+                snapshot_id: stored[snapshot_id]
+                for snapshot_id in prod_kind_change_ids
+                if snapshot_id in stored
+            },
         )
 
     @classmethod

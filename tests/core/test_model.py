@@ -13963,6 +13963,10 @@ def test_upsert_model_normalizes_string_virtual_environment_mode(tmp_path: Path)
             with pytest.raises(ConfigError, match="finalized state"):
                 ctx.upsert_model("db.m", virtual_environment_mode=dev_only)
             assert ctx.get_model("db.m").virtual_environment_mode == VirtualEnvironmentMode.FULL
+
+        with pytest.raises(ConfigError, match="Invalid virtual_environment_mode 'None'"):
+            ctx.upsert_model("db.m", virtual_environment_mode=None)
+        assert ctx.get_model("db.m").virtual_environment_mode == VirtualEnvironmentMode.FULL
     finally:
         ctx.close()
 

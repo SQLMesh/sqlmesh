@@ -6307,8 +6307,8 @@ def test_cleanup_snapshot_dev_only_does_not_drop_prod_table_or_view(
 def test_seed_create_drops_existing_view_in_dev_only_prod(adapter_mock: Mock) -> None:
     seed_model = SeedModel(
         name="test_schema.seed_model",
-        kind=SeedKind(path="./seed.csv"),
-        seed=Seed(content="id,name\n1,alice\n"),
+        kind=SeedKind(path="./seed.csv", batch_size=1),
+        seed=Seed(content="id,name\n1,alice\n2,bob\n"),
         column_hashes={"id": "1", "name": "2"},
         columns={"id": "int", "name": "varchar"},
         virtual_environment_mode=VirtualEnvironmentMode.DEV_ONLY,
@@ -6320,9 +6320,10 @@ def test_seed_create_drops_existing_view_in_dev_only_prod(adapter_mock: Mock) ->
         type=DataObjectType.VIEW,
     )
 
-    # 1. Hydrated SeedModel in DEV_ONLY deployable prod drops mismatched view once content is rendered, BEFORE create_table
+    # Load every chunk before replacing the existing view.
     events: t.List[str] = []
     adapter_mock.get_data_object.return_value = existing_view_obj
+    adapter_mock._get_temp_table.return_value = exp.to_table("test_schema.staged_seed")
 
     def _record_drop(obj: t.Any, tpe: t.Any) -> bool:
         events.append("drop_mismatch")
@@ -6331,8 +6332,12 @@ def test_seed_create_drops_existing_view_in_dev_only_prod(adapter_mock: Mock) ->
     def _record_create_table(*args: t.Any, **kwargs: t.Any) -> None:
         events.append("create_table")
 
+    def _record_append(*args: t.Any, **kwargs: t.Any) -> None:
+        events.append("append")
+
     adapter_mock.drop_data_object_on_type_mismatch.side_effect = _record_drop
     adapter_mock.create_table.side_effect = _record_create_table
+    adapter_mock.insert_append.side_effect = _record_append
 
     SeedStrategy(adapter_mock).create(
         table_name="test_schema.seed_model",
@@ -6344,25 +6349,46 @@ def test_seed_create_drops_existing_view_in_dev_only_prod(adapter_mock: Mock) ->
     adapter_mock.drop_data_object_on_type_mismatch.assert_called_once_with(
         existing_view_obj, DataObjectType.TABLE
     )
-    assert events == ["drop_mismatch", "create_table"]
+    assert events == ["create_table", "append", "drop_mismatch"]
+    adapter_mock.rename_table.assert_called_once_with(
+        "test_schema.staged_seed", "test_schema.seed_model"
+    )
 
-    # 2. Dehydrated SeedModel has no content to rebuild the table from, so the existing object must be kept
+    # A later chunk failure cleans up the staging table while preserving the original object.
     adapter_mock.drop_data_object_on_type_mismatch.reset_mock()
+    adapter_mock.rename_table.reset_mock()
+    adapter_mock.insert_append.side_effect = SQLMeshError("append failed")
+    with pytest.raises(SQLMeshError, match="append failed"):
+        SeedStrategy(adapter_mock).create(
+            table_name="test_schema.seed_model",
+            model=seed_model,
+            is_table_deployable=True,
+            render_kwargs={},
+            skip_grants=True,
+        )
+    adapter_mock.drop_data_object_on_type_mismatch.assert_not_called()
+    adapter_mock.rename_table.assert_not_called()
+    adapter_mock.drop_table.assert_called_once_with("test_schema.staged_seed")
+    adapter_mock.insert_append.side_effect = None
+
+    # A dehydrated seed can't rebuild an existing view and must fail without modifying it.
     adapter_mock.create_table.reset_mock()
     adapter_mock.table_exists.side_effect = lambda name: True
 
-    SeedStrategy(adapter_mock).create(
-        table_name="test_schema.seed_model",
-        model=dehydrated_seed_model,
-        is_table_deployable=True,
-        render_kwargs={},
-        skip_grants=True,
-    )
+    with pytest.raises(SQLMeshError, match="is not hydrated.*non-table"):
+        SeedStrategy(adapter_mock).create(
+            table_name="test_schema.seed_model",
+            model=dehydrated_seed_model,
+            is_table_deployable=True,
+            render_kwargs={},
+            skip_grants=True,
+        )
     adapter_mock.drop_data_object_on_type_mismatch.assert_not_called()
     adapter_mock.drop_data_object.assert_not_called()
     adapter_mock.create_table.assert_not_called()
 
     # And if nothing exists, a dehydrated seed still fails clearly without touching anything
+    adapter_mock.get_data_object.return_value = None
     adapter_mock.table_exists.side_effect = lambda name: False
     with pytest.raises(SQLMeshError, match="is not hydrated"):
         SeedStrategy(adapter_mock).create(
