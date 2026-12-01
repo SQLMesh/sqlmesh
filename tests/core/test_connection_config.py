@@ -2588,7 +2588,7 @@ def test_starrocks(make_config):
     assert advanced_config.concurrent_tasks == 10
 
 
-def test_doris(make_config):
+def test_doris(make_config, monkeypatch):
     """Test DorisConnectionConfig defaults, options, and state sync status."""
     from sqlmesh.core.engine_adapter import DorisEngineAdapter
 
@@ -2608,6 +2608,11 @@ def test_doris(make_config):
     assert config.DISPLAY_ORDER == 20
     assert config.is_forbidden_for_state_sync is True
     assert config.is_recommended_for_state_sync is False
+    monkeypatch.setattr(
+        DorisConnectionConfig,
+        "_connection_factory",
+        property(lambda self: lambda **kwargs: None),
+    )
     assert isinstance(config.create_engine_adapter(), DorisEngineAdapter)
 
     advanced_config = make_config(

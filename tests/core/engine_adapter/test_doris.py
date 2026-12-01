@@ -101,6 +101,26 @@ def test_ctas_reorders_key_columns_for_known_and_unknown_types(
     ]
 
 
+def test_ctas_wildcard_projection_with_unique_key(make_mocked_engine_adapter: t.Callable):
+    adapter = make_mocked_engine_adapter(DorisEngineAdapter)
+
+    adapter.ctas(
+        "db.prefix_star",
+        parse_one("SELECT id, s.* FROM db.src AS s"),
+        table_properties={"unique_key": parse_one("id")},
+    )
+    assert to_sql_calls(adapter) == [
+        "CREATE TABLE IF NOT EXISTS `db`.`prefix_star` UNIQUE KEY (`id`) DISTRIBUTED BY HASH (`id`) BUCKETS AUTO PROPERTIES ('enable_unique_key_merge_on_write'='true') AS SELECT `id`, `s`.* FROM `db`.`src` AS `s`",
+    ]
+
+    with pytest.raises(SQLMeshError, match="wildcard"):
+        adapter.ctas(
+            "db.non_prefix_star",
+            parse_one("SELECT 1 AS version, 2 AS id, s.* FROM db.src AS s"),
+            table_properties={"unique_key": parse_one("id")},
+        )
+
+
 def test_create_table_partitions_and_distribution(make_mocked_engine_adapter: t.Callable):
     adapter = make_mocked_engine_adapter(DorisEngineAdapter)
 
@@ -243,6 +263,15 @@ def test_adjust_physical_properties_for_incremental(make_mocked_engine_adapter: 
             {},
             requires_delete_capable_table=True,
             unique_key=None,
+            model_name="db.m",
+        )
+
+    # Expression unique_key fails with an error naming the model
+    with pytest.raises(SQLMeshError, match="db.m.*plain column names"):
+        adapter.adjust_physical_properties_for_incremental(
+            {},
+            requires_delete_capable_table=True,
+            unique_key=[parse_one("COALESCE(id, 0)")],
             model_name="db.m",
         )
 

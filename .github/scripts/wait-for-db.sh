@@ -82,10 +82,19 @@ starrocks_ready() {
 }
 
 doris_ready() {
-    probe_port 9030
+    local hostname="${DOCKER_HOSTNAME:-localhost}"
+    echo "Probing '$hostname' on port 9030"
+    local deadline=$((SECONDS + 180))
+    until nc -z "$hostname" 9030; do
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            echo "ERROR: Timed out waiting for Doris FE port 9030"
+            docker logs --tail 50 doris-fe || true
+            exit 1
+        fi
+        sleep 1
+    done
 
     echo "Waiting for Doris FE MySQL endpoint..."
-    local deadline=$((SECONDS + 180))
     until docker exec doris-fe mysql -h127.0.0.1 -P9030 -uroot -e "SHOW FRONTENDS\G" 2>/dev/null | grep -q "Alive: true"; do
         if [ "$SECONDS" -ge "$deadline" ]; then
             echo "ERROR: Timed out waiting for Doris FE readiness"

@@ -36,7 +36,7 @@ gateways:
       # connect_timeout: 10
     state_connection:
       type: duckdb
-      database: ./state/sqlmesh_state.db
+      database: ./sqlmesh_state.db
 
 default_gateway: doris
 

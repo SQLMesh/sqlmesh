@@ -103,6 +103,15 @@ class DorisEngineAdapter(MySQLEngineAdapter):
             return physical_properties
 
         if unique_key:
+            invalid_keys = [
+                k for k in unique_key if not isinstance(k, (exp.Column, exp.Identifier))
+            ]
+            if invalid_keys:
+                raise SQLMeshError(
+                    f"Doris incremental model '{model_name}' requires plain column names in `unique_key`; "
+                    f"got expression(s): {[k.sql(dialect=self.dialect) for k in invalid_keys]}. "
+                    "Project the expression as a named column or specify `physical_properties (unique_key = (...))`."
+                )
             physical_properties["unique_key"] = (
                 unique_key[0] if len(unique_key) == 1 else exp.Tuple(expressions=unique_key)
             )
@@ -479,9 +488,18 @@ class DorisEngineAdapter(MySQLEngineAdapter):
         if not isinstance(query, exp.Query) or query.parent is not None:
             return t.cast(exp.Query, query)
 
-        selects = [col for col in query.named_selects if col != "*"]
-        if not selects or selects[: len(key_columns)] == list(key_columns):
+        named_selects = query.named_selects
+        has_wildcard = "*" in named_selects
+        selects = [col for col in named_selects if col != "*"]
+        if not selects or (not has_wildcard and selects[: len(key_columns)] == list(key_columns)):
             return query
+        if has_wildcard:
+            if named_selects[: len(key_columns)] == list(key_columns):
+                return query
+            raise SQLMeshError(
+                f"Cannot reorder Doris `{key_type}` columns {list(key_columns)} for a CTAS query "
+                "containing wildcard (`*`) projections. Select columns explicitly or declare model column types."
+            )
 
         missing = [c for c in key_columns if c not in selects]
         if missing:
