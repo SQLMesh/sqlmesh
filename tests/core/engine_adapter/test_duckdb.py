@@ -704,35 +704,26 @@ def test_merge_native_target_table_name_stripped_from_update_set(native_merge_ad
     assert _rows(duck_conn) == [(1, "a", 20)]
 
 
-def test_merge_native_composite_unique_key_option_a(native_merge_adapter, duck_conn):
-    duck_conn.execute("DROP TABLE IF EXISTS tgt")
-    duck_conn.execute("DROP TABLE IF EXISTS src")
-    duck_conn.execute("CREATE TABLE tgt (id INT, name TEXT, value INT)")
-    duck_conn.execute("CREATE TABLE src (id INT, name TEXT, value INT)")
-
-    duck_conn.execute("INSERT INTO tgt VALUES (1, 'a', 10), (1, NULL, 20), (NULL, 'b', 30)")
-    duck_conn.execute("INSERT INTO src VALUES (1, NULL, 25), (NULL, 'b', 35), (2, 'c', 40)")
-
-    # Standard SQL = equality on composite key: NULL != NULL
-    _merge(
-        native_merge_adapter,
-        unique_key=[exp.to_column("id"), exp.to_column("name")],
+def test_merge_native_nullable_composite_unique_key(native_merge_adapter, duck_conn):
+    _set_up_merge_tables(
+        duck_conn,
+        "(1, 'a', 10), (1, NULL, 20), (NULL, '1', 30), (NULL, NULL, 50)",
+        "(1, NULL, 25), (2, 'c', 40), (NULL, NULL, 55)",
     )
-    rows = duck_conn.execute("SELECT * FROM tgt ORDER BY id NULLS LAST, name NULLS LAST").fetchall()
-    assert rows == [
-        (1, "a", 10),
-        (1, None, 20),
-        (1, None, 25),
-        (2, "c", 40),
-        (None, "b", 30),
-        (None, "b", 35),
-    ]
+    keys = [exp.to_column("id"), exp.to_column("name")]
+    for _ in range(2):
+        _merge(native_merge_adapter, unique_key=keys)
+        assert _rows(duck_conn) == [
+            (1, "a", 10),
+            (1, None, 25),
+            (2, "c", 40),
+            (None, "1", 30),
+            (None, None, 55),
+        ]
 
-    # Null-safe matching with COALESCE expression keys
-    duck_conn.execute("DELETE FROM tgt")
-    duck_conn.execute("DELETE FROM src")
-    duck_conn.execute("INSERT INTO tgt VALUES (1, 'a', 10), (1, NULL, 20)")
-    duck_conn.execute("INSERT INTO src VALUES (1, NULL, 25)")
+
+def test_merge_native_composite_unique_key_expressions(native_merge_adapter, duck_conn):
+    _set_up_merge_tables(duck_conn, "(1, 'a', 10), (1, NULL, 20)", "(1, NULL, 25)")
 
     _merge(
         native_merge_adapter,

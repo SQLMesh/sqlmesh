@@ -2284,7 +2284,11 @@ class EngineAdapter:
         target_columns_to_types = target_columns_to_types or self.columns(target_table)
         on = exp.and_(
             *(
-                add_table(part, MERGE_TARGET_ALIAS).eq(add_table(part, MERGE_SOURCE_ALIAS))
+                self._merge_key_comparison(
+                    add_table(part, MERGE_TARGET_ALIAS),
+                    add_table(part, MERGE_SOURCE_ALIAS),
+                    is_composite=len(unique_key) > 1,
+                )
                 for part in unique_key
             )
         )
@@ -2341,6 +2345,11 @@ class EngineAdapter:
                     on=on,
                     whens=exp.Whens(expressions=match_expressions),
                 )
+
+    def _merge_key_comparison(
+        self, target: exp.Expr, source: exp.Expr, *, is_composite: bool
+    ) -> exp.Expr:
+        return target.eq(source)
 
     def rename_table(
         self,

@@ -119,6 +119,15 @@ class DuckDBEngineAdapter(GetCurrentCatalogFromFunctionMixin, RowDiffMixin):
             source_columns=source_columns,
         )
 
+    def _merge_key_comparison(
+        self, target: exp.Expr, source: exp.Expr, *, is_composite: bool
+    ) -> exp.Expr:
+        # Composite keys matched NULL values in the logical merge. Comparing each part preserves
+        # those matches without conflating different tuples as CONCAT_WS did.
+        if is_composite:
+            return exp.NullSafeEQ(this=target, expression=source)
+        return super()._merge_key_comparison(target, source, is_composite=is_composite)
+
     def _prepare_merge_source_query(
         self,
         query: Query,
