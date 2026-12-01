@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import re
 import sys
 import types
 import typing as t
@@ -79,6 +80,16 @@ class MacroStrTemplate(Template):
 
 EXPRESSIONS_NAME_MAP = {}
 SQL = t.NewType("SQL", str)
+_DOLLAR_IDENTIFIER = re.compile(r"[a-zA-Z_][a-zA-Z_0-9$]*")
+_DOLLAR_IDENTIFIER_DIALECTS = {
+    "duckdb",
+    "mysql",
+    "oracle",
+    "postgres",
+    "redshift",
+    "snowflake",
+    "tsql",
+}
 
 
 @lru_cache()
@@ -288,7 +299,7 @@ class MacroEvaluator:
                 text = self.template(node.this, {})
                 if node.this != text:
                     changed = True
-                    return exp.to_identifier(text, quoted=node.quoted or None)
+                    return self._templated_identifier(node, text)
             if isinstance(node, MacroFunc):
                 changed = True
                 return self.evaluate(node)
@@ -312,6 +323,21 @@ class MacroEvaluator:
                 return self.parse_one(transformed.sql(dialect=self.dialect, copy=False))
 
         return transformed
+
+    def _templated_identifier(
+        self, template: exp.Identifier, text: str, *, in_lambda: bool = False
+    ) -> exp.Identifier:
+        # SQLGlot's generic identifier rule quotes dollar signs. In dialects that allow
+        # them unquoted, quoting can change which alias the rendered identifier resolves to.
+        if not template.quoted and "$" in text and _DOLLAR_IDENTIFIER.fullmatch(text):
+            dialect = Dialect.get_or_raise(self.dialect)
+            if dialect in _DOLLAR_IDENTIFIER_DIALECTS and (
+                dialect != "oracle" or not text.startswith("_")
+            ):
+                return exp.to_identifier(text, quoted=False)
+
+        # Lambda templates have historically dropped quotes around otherwise safe names.
+        return exp.to_identifier(text, quoted=True if template.quoted and not in_lambda else None)
 
     def template(self, text: t.Any, local_variables: t.Dict[str, t.Any]) -> str:
         """Substitute @vars with locals.
@@ -657,9 +683,7 @@ def _norm_var_arg_lambda(
             if SQLMESH_MACRO_PREFIX in node.name:
                 text = evaluator.template(node.name, {k: v.name for k, v in args.items()})
                 if isinstance(node, exp.Identifier):
-                    # Only quote the result if it isn't a safe identifier (e.g. it contains
-                    # spaces), so that names which were already valid render as before
-                    return exp.to_identifier(text)
+                    return evaluator._templated_identifier(node, text, in_lambda=True)
                 return node.__class__(this=text)
         elif isinstance(node, MacroFunc):
             local_copy = evaluator.locals.copy()

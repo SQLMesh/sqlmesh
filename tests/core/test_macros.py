@@ -663,6 +663,32 @@ def test_each_lambda_quotes_identifiers_needing_quotes():
     )
 
 
+@pytest.mark.parametrize(
+    "dialect, template, expected",
+    [
+        ("snowflake", "prefix_@x", "prefix_a$b"),
+        ("snowflake", '"prefix_@x"', '"prefix_a$b"'),
+        ("postgres", "prefix_@x", "prefix_a$b"),
+        ("duckdb", "prefix_@x", "prefix_a$b"),
+        ("bigquery", "prefix_@x", "`prefix_a$b`"),
+        ("oracle", "prefix_@x", "prefix_a$b"),
+        ("oracle", "_prefix_@x", '"_prefix_a$b"'),
+    ],
+)
+def test_templated_dollar_identifiers(dialect, template, expected):
+    evaluator = MacroEvaluator(dialect=dialect)
+    evaluator.locals["x"] = "a$b"
+    expected_sql = parse_one(
+        f"SELECT {expected} FROM (SELECT 1 AS {expected}) AS t", dialect=dialect
+    ).sql(dialect=dialect)
+
+    for expression in (template, f"@EACH(['a$b'], x -> {template})"):
+        query = parse_one(
+            f"SELECT {expression} FROM (SELECT 1 AS {expected}) AS t", dialect=dialect
+        )
+        assert evaluator.transform(query).sql(dialect=dialect) == expected_sql
+
+
 def test_macro_returns_none(macro_evaluator: MacroEvaluator):
     assert macro_evaluator.transform(parse_one("@NOOP()")) is None
 
