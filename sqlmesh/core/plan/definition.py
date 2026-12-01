@@ -198,7 +198,7 @@ class Plan(PydanticModel, frozen=True):
             SnapshotIntervals(snapshot_id=snapshot.snapshot_id, intervals=missing)
             for snapshot, missing in missing_intervals(
                 [s for s in self.snapshots.values() if self.is_selected_for_backfill(s.name)],
-                start=self.provided_start or self._earliest_interval_start,
+                start=self._interval_start,
                 end=self.provided_end,
                 execution_time=self.execution_time,
                 restatements=self.restatements,
@@ -292,6 +292,7 @@ class Plan(PydanticModel, frozen=True):
             ensure_finalized_snapshots=self.ensure_finalized_snapshots,
             ignore_cron=self.ignore_cron,
             is_initial_plan=self.is_initial_plan,
+            initial_backfill_start=self._interval_start if self.is_initial_plan else None,
             directly_modified_snapshots=sorted(self.directly_modified),
             indirectly_modified_snapshots={
                 s.name: sorted(snapshot_ids) for s, snapshot_ids in self.indirectly_modified.items()
@@ -317,6 +318,10 @@ class Plan(PydanticModel, frozen=True):
     def _earliest_interval_start(self) -> datetime:
         return earliest_interval_start(self.snapshots.values(), self.execution_time)
 
+    @property
+    def _interval_start(self) -> TimeLike:
+        return self.provided_start or self._earliest_interval_start
+
 
 class EvaluatablePlan(PydanticModel):
     """A serializable version of a plan that can be evaluated."""
@@ -338,6 +343,7 @@ class EvaluatablePlan(PydanticModel):
     ensure_finalized_snapshots: bool
     ignore_cron: bool = False
     is_initial_plan: bool = False
+    initial_backfill_start: t.Optional[TimeLike] = None
     directly_modified_snapshots: t.List[SnapshotId]
     indirectly_modified_snapshots: t.Dict[str, t.List[SnapshotId]]
     metadata_updated_snapshots: t.List[SnapshotId]

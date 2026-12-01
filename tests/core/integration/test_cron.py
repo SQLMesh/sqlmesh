@@ -17,7 +17,7 @@ from sqlmesh.core.model import (
 )
 from sqlmesh.core.plan import SnapshotIntervals
 from sqlmesh.core.plan.evaluator import BuiltInPlanEvaluator
-from sqlmesh.utils.date import to_timestamp
+from sqlmesh.utils.date import to_datetime, to_timestamp
 from tests.core.integration.utils import add_projection_to_model
 
 pytestmark = pytest.mark.slow
@@ -150,6 +150,50 @@ def test_first_plan_backfills_parent_from_plan_start(
 
         schema = "test" if environment == "prod" else "test__dev"
         assert context.engine_adapter.fetchone(f"SELECT COUNT(*) FROM {schema}.child") == (4,)
+
+
+@time_machine.travel("2024-01-05 00:00:00 UTC", tick=False)
+def test_first_plan_preview_matches_backfill_with_offset_cron(tmp_path: Path):
+    config = Config(model_defaults=ModelDefaultsConfig(dialect="duckdb"))
+    with closing(Context(paths=tmp_path, config=config)) as context:
+        context.upsert_model(
+            load_sql_based_model(
+                d.parse("""
+                MODEL (name test.parent, kind FULL, cron '0 12 * * *');
+                SELECT 1 AS value;
+                """)
+            )
+        )
+        child = context.upsert_model(
+            load_sql_based_model(
+                d.parse("""
+                MODEL (
+                    name test.child,
+                    kind INCREMENTAL_BY_TIME_RANGE (time_column ts, batch_size 1),
+                    cron '0 * * * *'
+                );
+                SELECT CAST(@start_ts AS TIMESTAMP) AS ts FROM test.parent;
+                """)
+            )
+        )
+
+        plan = context.plan_builder("prod", skip_tests=True).build()
+        preview = next(
+            item for item in plan.missing_intervals if item.snapshot_id.name == child.fqn
+        )
+        assert to_timestamp(plan.start) == to_timestamp("2024-01-03 00:00:00")
+        expected_start = to_timestamp("2024-01-03 12:00:00")
+        assert preview.intervals[0][0] == expected_start
+
+        context.apply(plan)
+
+        snapshot = context.state_sync.get_snapshots([preview.snapshot_id])[preview.snapshot_id]
+        assert snapshot.intervals == [(expected_start, preview.intervals[-1][1])]
+        first_row, count = context.engine_adapter.fetchone(
+            "SELECT MIN(ts), COUNT(*) FROM test.child"
+        )
+        assert to_datetime(first_row) == to_datetime(expected_start)
+        assert count == len(preview.intervals)
 
 
 @time_machine.travel("2023-01-08 00:00:00 UTC")
