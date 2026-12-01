@@ -31,6 +31,7 @@ class VersionState:
             "schema_version": exp.DataType.build("int"),
             "sqlglot_version": exp.DataType.build(index_type),
             "sqlmesh_version": exp.DataType.build(index_type),
+            "protected_run": exp.DataType.build("text"),
         }
 
     def update_versions(
@@ -41,22 +42,26 @@ class VersionState:
     ) -> None:
         import pandas as pd
 
-        self.engine_adapter.delete_from(self.versions_table, "TRUE")
-
-        self.engine_adapter.insert_append(
-            self.versions_table,
-            pd.DataFrame(
-                [
-                    {
-                        "schema_version": schema_version,
-                        "sqlglot_version": sqlglot_version,
-                        "sqlmesh_version": sqlmesh_version,
-                    }
-                ]
-            ),
-            target_columns_to_types=self._version_columns_to_types,
-            track_rows_processed=False,
-        )
+        values: t.Dict[str, t.Any] = {
+            "schema_version": schema_version,
+            "sqlglot_version": sqlglot_version,
+            "sqlmesh_version": sqlmesh_version,
+        }
+        # Preserve reserved nullable metadata while updating the native version columns.
+        # Do not replace or transiently delete the version row.
+        with self.engine_adapter.transaction():
+            row = fetchone(
+                self.engine_adapter, exp.select("schema_version").from_(self.versions_table)
+            )
+            if row:
+                self.engine_adapter.update_table(self.versions_table, values, "TRUE")
+            else:
+                self.engine_adapter.insert_append(
+                    self.versions_table,
+                    pd.DataFrame([values]),
+                    target_columns_to_types={k: self._version_columns_to_types[k] for k in values},
+                    track_rows_processed=False,
+                )
 
     def get_versions(self) -> Versions:
         no_version = Versions()
