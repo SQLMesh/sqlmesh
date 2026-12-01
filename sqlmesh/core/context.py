@@ -2801,10 +2801,12 @@ class GenericContext(BaseContext, t.Generic[C]):
 
         Please contact your SQLMesh administrator before doing this.
         """
-        self.state_sync.ensure_unprotected()
+        if self._state_sync:
+            self._state_sync.ensure_unprotected()
+        state_sync = self._new_state_sync()
+        state_sync.ensure_unprotected()
         self.notification_target_manager.notify(NotificationEvent.MIGRATION_START)
         self._load_materializations()
-        state_sync = self._new_state_sync()
         previous_versions = self._state_versions(state_sync)
         try:
             state_sync.migrate(
@@ -2824,8 +2826,10 @@ class GenericContext(BaseContext, t.Generic[C]):
 
         Please contact your SQLMesh administrator before doing this. This action cannot be undone.
         """
-        self.state_sync.ensure_unprotected()
+        if self._state_sync:
+            self._state_sync.ensure_unprotected()
         state_sync = self._new_state_sync()
+        state_sync.ensure_unprotected()
         previous_versions = self._state_versions(state_sync)
         state_sync.rollback()
         self._print_state_versions(self._state_versions(state_sync), previous_versions)

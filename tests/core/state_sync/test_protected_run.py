@@ -1309,3 +1309,142 @@ def test_named_project_unactivated_loading_preserves_tracked_owner(protected_con
         "tracked-named-project-" + operation,
         {"rows_after_rollback": rows, "native_tracked_nesting_preserved": True},
     )
+
+
+@pytest.mark.parametrize("operation", ["migrate", "rollback"])
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("activated", [False, True])
+def test_lifecycle_preserves_raw_owner_before_version_validation(
+    protected_context, operation, cached, wrapped, activated
+):
+    context, state, warehouse = protected_context
+    if activated:
+        state.activate_protected_run(context.engine_adapter)
+    handle = CachingStateSync(DelegatingStateSync(state)) if wrapped else state
+    context._state_sync = handle if cached else None
+    adapter = state.engine_adapter
+    table = f'"{state.schema}".lifecycle_owner'
+    adapter.execute(f"CREATE TABLE {table} (id INT)")
+    connection = adapter.connection
+    with connection.cursor() as cursor:
+        cursor.execute("BEGIN")
+        cursor.execute(f"INSERT INTO {table} VALUES (124)")
+    error = None
+    try:
+        with (
+            patch.object(context, "_new_state_sync", return_value=handle),
+            patch.object(adapter, "execute", side_effect=AssertionError("owner SQL")),
+            patch.object(adapter._connection_pool, "commit", side_effect=AssertionError("commit")),
+            patch.object(
+                adapter._connection_pool, "rollback", side_effect=AssertionError("rollback")
+            ),
+            patch.object(
+                adapter._connection_pool,
+                "_connection_factory",
+                side_effect=AssertionError("replacement"),
+            ),
+            patch.object(context, "_load_materializations") as materializations,
+        ):
+            try:
+                getattr(context, operation)()
+            except SQLMeshError as ex:
+                error = str(ex)
+            materializations.assert_not_called()
+        status = connection.get_transaction_status()
+        connection.rollback()
+        fresh = adapter._connection_pool.new_connection()
+        try:
+            with fresh.cursor() as cursor:
+                cursor.execute(f"SELECT id FROM {table}")
+                rows = cursor.fetchall()
+        finally:
+            fresh.close()
+        _save_evidence(
+            f"lifecycle-owner-{operation}-{cached}-{wrapped}-{activated}",
+            {"error": error, "status_before_rollback": status, "rows_after_rollback": rows},
+        )
+        assert error and "idle, tracked PostgreSQL" in error
+        assert status == 2
+        assert rows == []
+    finally:
+        connection.rollback()
+        context._state_sync = state
+
+
+@pytest.mark.parametrize("operation", ["migrate", "rollback"])
+def test_lifecycle_refuses_protected_state_before_version_validation(protected_context, operation):
+    context, state, warehouse = protected_context
+    state.activate_protected_run(context.engine_adapter)
+    state.version_state.update_versions(schema_version=9999)
+    with (
+        patch.object(context, "_new_state_sync", return_value=state),
+        patch.object(context, "_load_materializations") as materializations,
+    ):
+        with pytest.raises(SQLMeshError, match="unsupported on protected run state"):
+            getattr(context, operation)()
+        materializations.assert_not_called()
+    assert state.get_versions(validate=False).schema_version == 9999
+    assert state.protected_run_identity() is not None
+
+
+def test_native_context_migration_and_rollback_accept_unactivated_prior_schema(protected_context):
+    context, state, warehouse = protected_context
+    adapter = state.engine_adapter
+    adapter.execute(f'ALTER TABLE "{state.schema}"._versions DROP COLUMN protected_run')
+    state.version_state.update_versions(schema_version=102)
+    context._state_sync = None
+    handle = CachingStateSync(DelegatingStateSync(state))
+    with patch.object(context, "_new_state_sync", return_value=handle):
+        context.migrate()
+        assert state.get_versions(validate=False).schema_version == 103
+        assert state.protected_run_identity() is None
+        context.rollback()
+    versions = state.get_versions(validate=False)
+    assert versions.schema_version == 102
+    assert "protected_run" not in adapter.columns(state.version_state.versions_table)
+    assert state.protected_run_identity() is None
+    _save_evidence(
+        "native-context-migrate-rollback-102", {"restored_schema": versions.schema_version}
+    )
+    context._state_sync = state
+
+
+@pytest.mark.parametrize("operation", ["migrate", "rollback"])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_cached_lifecycle_refuses_raw_owner_before_fresh_handle(
+    protected_context, operation, wrapped
+):
+    context, state, warehouse = protected_context
+    context._state_sync = CachingStateSync(DelegatingStateSync(state)) if wrapped else state
+    adapter = state.engine_adapter
+    table = f'"{state.schema}".cached_lifecycle_owner'
+    adapter.execute(f"CREATE TABLE {table} (id INT)")
+    connection = adapter.connection
+    with connection.cursor() as cursor:
+        cursor.execute("BEGIN")
+        cursor.execute(f"INSERT INTO {table} VALUES (124)")
+    try:
+        with patch.object(
+            context, "_new_state_sync", side_effect=AssertionError("fresh handle constructed")
+        ):
+            with pytest.raises(SQLMeshError, match="idle, tracked PostgreSQL"):
+                getattr(context, operation)()
+        status = connection.get_transaction_status()
+        connection.rollback()
+        fresh = adapter._connection_pool.new_connection()
+        try:
+            with fresh.cursor() as cursor:
+                cursor.execute(f"SELECT id FROM {table}")
+                rows = cursor.fetchall()
+        finally:
+            fresh.close()
+        assert status == 2
+        assert rows == []
+        _save_evidence(
+            f"cached-lifecycle-before-factory-{operation}-{wrapped}",
+            {"status_before_rollback": status, "rows_after_rollback": rows},
+        )
+    finally:
+        connection.rollback()
+        context._state_sync = state
