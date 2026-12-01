@@ -20,6 +20,7 @@ nav:
       - guides/configuration.md
       - guides/connections.md
       - guides/scheduling.md
+      - guides/protected_runs.md
       - guides/notifications.md
       - guides/migrations.md
       - guides/table_migration.md

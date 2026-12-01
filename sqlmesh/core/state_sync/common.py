@@ -28,14 +28,14 @@ logger = logging.getLogger(__name__)
 EXPIRED_SNAPSHOT_DEFAULT_BATCH_SIZE = 200
 
 
-def transactional() -> t.Callable[[t.Callable], t.Callable]:
+def transactional(*, interval: bool = False) -> t.Callable[[t.Callable], t.Callable]:
     def decorator(func: t.Callable) -> t.Callable:
         @wraps(func)
         def wrapper(self: t.Any, *args: t.Any, **kwargs: t.Any) -> t.Any:
             if not hasattr(self, "_transaction"):
                 return func(self, *args, **kwargs)
 
-            with self._transaction():
+            with self._interval_transaction() if interval else self._transaction():
                 return func(self, *args, **kwargs)
 
         return wrapper

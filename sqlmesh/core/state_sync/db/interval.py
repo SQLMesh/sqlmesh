@@ -25,6 +25,7 @@ from sqlmesh.core.snapshot.definition import Interval
 from sqlmesh.utils.migration import index_text_type
 from sqlmesh.utils import random_id
 from sqlmesh.utils.date import now_timestamp
+from sqlmesh.utils.errors import SQLMeshError
 
 if t.TYPE_CHECKING:
     import pandas as pd
@@ -45,6 +46,7 @@ class IntervalState:
     ):
         self.engine_adapter = engine_adapter
         self.intervals_table = exp.table_(table_name or "_intervals", db=schema)
+        self.protected_check: t.Optional[t.Callable[[], None]] = None
 
         index_type = index_text_type(engine_adapter.dialect)
         self._interval_columns_to_types = {
@@ -115,12 +117,7 @@ class IntervalState:
             snapshot_ids = ", ".join(str(s.snapshot_id) for s, _ in intervals_to_remove)
             logger.info("Removing interval for snapshots: %s", snapshot_ids)
 
-        self.engine_adapter.insert_append(
-            self.intervals_table,
-            _intervals_to_df(intervals_to_remove, is_dev=False, is_removed=True),
-            target_columns_to_types=self._interval_columns_to_types,
-            track_rows_processed=False,
-        )
+        self._append(_intervals_to_df(intervals_to_remove, is_dev=False, is_removed=True))
 
     def get_snapshot_intervals(
         self, snapshots: t.Collection[SnapshotNameVersionLike]
@@ -255,12 +252,32 @@ class IntervalState:
                 )
 
         if new_intervals:
-            self.engine_adapter.insert_append(
-                self.intervals_table,
-                pd.DataFrame(new_intervals),
-                target_columns_to_types=self._interval_columns_to_types,
-                track_rows_processed=False,
+            self._append(pd.DataFrame(new_intervals))
+
+    def _append(self, intervals: pd.DataFrame) -> None:
+        if self.intervals_table.name == "_ordered_intervals":
+            if (
+                self.protected_check is None
+                or not self.engine_adapter._connection_pool.is_transaction_active
+            ):
+                raise SQLMeshError(
+                    "Protected interval append requires admitted, owned state transaction"
+                )
+            self.protected_check()
+            rows = fetchall(
+                self.engine_adapter,
+                exp.select(exp.func("MAX", exp.column("created_ts"))).from_(self.intervals_table),
             )
+            high_water = rows[0][0] if rows and rows[0][0] is not None else -1
+            # Whole-table order survives restart and clock regression. Batch ties retain
+            # native removal/dev/pending semantics. Empty-table reset has no surviving past.
+            intervals["created_ts"] = max(now_timestamp(), high_water + 1)
+        self.engine_adapter.insert_append(
+            self.intervals_table,
+            intervals,
+            target_columns_to_types=self._interval_columns_to_types,
+            track_rows_processed=False,
+        )
 
     def _get_snapshot_intervals(
         self,

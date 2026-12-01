@@ -231,6 +231,8 @@ class Scheduler:
 
         is_deployable = deployability_index.is_deployable(snapshot)
 
+        self.state_sync.invalidate_before_evaluate(snapshot, start, end)
+
         wap_id = self.snapshot_evaluator.evaluate(
             snapshot,
             start=start,
@@ -459,6 +461,7 @@ class Scheduler:
         Returns:
             A tuple of errors and skipped intervals.
         """
+        self.state_sync.check_protected_run()
         with console_observer_scope(self.console):
             execution_time = execution_time or now_timestamp()
 
@@ -840,6 +843,7 @@ class Scheduler:
             True if the execution was successful and False otherwise.
         """
         validate_date_range(start, end)
+        self.state_sync.check_protected_run()
         if isinstance(environment, str):
             env = self.state_sync.get_environment(environment)
             if not env:

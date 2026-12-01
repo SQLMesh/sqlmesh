@@ -8,6 +8,10 @@ logger = logging.getLogger(__name__)
 
 
 class ConnectionPool(abc.ABC):
+    def new_connection(self) -> t.Any:
+        """Create an independently owned connection; callers must close it."""
+        raise NotImplementedError("This pool cannot create an independent connection")
+
     @abc.abstractmethod
     def get_cursor(self) -> t.Any:
         """Returns cached cursor instance.
@@ -98,6 +102,21 @@ class ConnectionPool(abc.ABC):
 
 
 class _TransactionManagementMixin(ConnectionPool):
+    _connection_factory: t.Callable[[], t.Any]
+    _cursor_init: t.Optional[t.Callable[[t.Any], None]]
+
+    def new_connection(self) -> t.Any:
+        connection = self._connection_factory()
+        try:
+            if self._cursor_init:
+                with connection.cursor() as cursor:
+                    self._cursor_init(cursor)
+                connection.commit()
+            return connection
+        except BaseException:
+            connection.close()
+            raise
+
     def _do_begin(self) -> None:
         cursor = self.get_cursor()
         if hasattr(cursor, "begin"):

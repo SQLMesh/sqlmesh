@@ -11,9 +11,11 @@ class RunConfig(BaseConfig):
     Args:
         environment_check_interval: Interval in seconds between environment checks.
         environment_check_max_wait: Maximum time in seconds to wait for environment to be ready.
+        protected_run: Require explicitly activated serialized failed-refresh protection.
     """
 
     environment_check_interval: int = 30
+    protected_run: bool = False
     environment_check_max_wait: int = 6 * 60 * 60  # 6 hours by default
 
     @field_validator("environment_check_interval", "environment_check_max_wait", mode="after")

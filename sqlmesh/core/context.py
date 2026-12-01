@@ -41,7 +41,8 @@ import sys
 import time
 import traceback
 import typing as t
-from functools import cached_property
+import contextlib
+from functools import cached_property, wraps
 from io import StringIO
 from itertools import chain
 from pathlib import Path
@@ -62,7 +63,8 @@ from sqlmesh.core.config import (
     Config,
     load_configs,
 )
-from sqlmesh.core.config.connection import ConnectionConfig
+from sqlmesh.core.config.connection import ConnectionConfig, DuckDBConnectionConfig
+from sqlmesh.core.config.scheduler import BuiltInSchedulerConfig
 from sqlmesh.core.config.loader import C
 from sqlmesh.core.config.root import RegexKeyDict
 from sqlmesh.core.console import get_console
@@ -263,6 +265,22 @@ class BaseContext(abc.ABC):
             A PySpark dataframe.
         """
         return self.engine_adapter.fetch_pyspark_df(query, quote_identifiers=quote_identifiers)
+
+
+def _admitted_run(func: t.Callable) -> t.Callable:
+    @wraps(func)
+    def run(
+        self: Context, environment: t.Optional[str] = None, **kwargs: t.Any
+    ) -> CompletionStatus:
+        with self._ordinary_run_scope(
+            environment,
+            kwargs.get("skip_janitor", False),
+            kwargs.get("select_models"),
+            kwargs.get("no_auto_upstream", False),
+        ):
+            return func(self, environment, **kwargs)
+
+    return run
 
 
 class ExecutionContext(BaseContext):
@@ -505,8 +523,15 @@ class GenericContext(BaseContext, t.Generic[C]):
                 },
                 ddl_concurrent_tasks=self.concurrent_tasks,
                 selected_gateway=self.selected_gateway,
+                operation_guard=self._guard_evaluator_operation,
             )
         return self._snapshot_evaluator
+
+    def _guard_evaluator_operation(self, operation: str) -> None:
+        if operation == "evaluate":
+            self.state_sync.check_protected_run()
+        else:
+            self.state_sync.ensure_unprotected()
 
     def _ensure_virtual_catalog_injection(self) -> None:
         """Ensure virtual catalog injection has run before adapters are cloned for SnapshotEvaluator.
@@ -666,6 +691,10 @@ class GenericContext(BaseContext, t.Generic[C]):
                 ``model_fqns``.
         """
         load_start_ts = time.perf_counter()
+
+        if self._load_state and any(self._projects):
+            # Check the shared ownership boundary before cached loading reads state.
+            self.state_reader.get_versions(validate=False)
 
         loaded_projects = [
             loader.load(
@@ -886,6 +915,7 @@ class GenericContext(BaseContext, t.Generic[C]):
             # The model definition can be validated correctly only after the schema is set.
             model.validate_definition()
 
+    @_admitted_run
     @python_api_analytics
     def run(
         self,
@@ -1024,6 +1054,94 @@ class GenericContext(BaseContext, t.Generic[C]):
 
         return completion_status
 
+    @contextlib.contextmanager
+    def _ordinary_run_scope(
+        self,
+        environment: t.Optional[str],
+        skip_janitor: bool,
+        select_models: t.Optional[t.Collection[str]],
+        no_auto_upstream: bool,
+    ) -> t.Iterator[None]:
+        enabled = self.config.run.protected_run
+        if enabled:
+            if self.concurrent_tasks != 1:
+                raise SQLMeshError("Protected runs require concurrent_tasks=1")
+            if type(self._scheduler) is not BuiltInSchedulerConfig:
+                raise SQLMeshError("Protected runs require the native built-in scheduler")
+            connection = self.connection_config
+            if (
+                type(connection) is not DuckDBConnectionConfig
+                or not connection.database
+                or connection.database == ":memory:"
+                or connection.catalogs
+                or connection.extensions
+                or connection.secrets
+                or connection.filesystems
+                or connection.connector_config
+            ):
+                raise SQLMeshError(
+                    "Protected runs require one persistent local DuckDB warehouse without external connectors"
+                )
+            environment = Environment.sanitize_name(
+                environment or self.config.default_target_environment
+            )
+            if environment != c.PROD or not skip_janitor or no_auto_upstream:
+                raise SQLMeshError(
+                    "Protected runs require prod, skip_janitor=True and automatic upstream selection"
+                )
+        with self.state_sync.protected_run_scope(enabled, self.engine_adapter):
+            if enabled:
+                if self.state_sync.get_environment_statements(c.PROD):
+                    raise SQLMeshError("Environment hooks are unsupported in protected runs")
+                scheduler = self.scheduler(environment=environment)
+                snapshots = scheduler.snapshots
+                selected = (
+                    self._select_models_for_run(select_models, False, snapshots.values())
+                    if select_models is not None
+                    else {s.name for s in snapshots.values()}
+                )
+                by_id = {s.snapshot_id: s for s in snapshots.values()}
+                pending = [s for s in snapshots.values() if s.name in selected]
+                checked = set()
+                while pending:
+                    snapshot = pending.pop()
+                    if snapshot.snapshot_id in checked:
+                        continue
+                    checked.add(snapshot.snapshot_id)
+                    if any(parent not in by_id for parent in snapshot.parents):
+                        raise SQLMeshError(
+                            f"Protected runs require all dependencies of '{snapshot.name}'"
+                        )
+                    pending.extend(by_id[parent] for parent in snapshot.parents)
+                    if snapshot.is_external:
+                        continue
+                    model = snapshot.model
+                    if (
+                        not model.is_sql
+                        or not model.kind.is_incremental_by_time_range
+                        or model.pre_statements
+                        or model.post_statements
+                        or model.on_virtual_update
+                        or model.auto_restatement_cron
+                        or model.auto_restatement_intervals
+                        or model.gateway not in (None, self.selected_gateway)
+                        or model.depends_on_self
+                        or model.signals
+                        or model.python_env
+                        or model.session_properties
+                        or model.physical_properties
+                    ):
+                        raise SQLMeshError(
+                            f"Model '{snapshot.name}' is unsupported in protected runs"
+                        )
+                    if not self.engine_adapter.table_exists(
+                        snapshot.table_name(is_deployable=True)
+                    ):
+                        raise SQLMeshError(
+                            f"Protected runs require an already deployed table for '{snapshot.name}'"
+                        )
+            yield
+
     @python_api_analytics
     def run_janitor(
         self,
@@ -1031,6 +1149,7 @@ class GenericContext(BaseContext, t.Generic[C]):
         force_delete: bool = False,
         environment: t.Optional[str] = None,
     ) -> bool:
+        self.state_sync.ensure_unprotected()
         if environment is not None:
             environment = Environment.sanitize_name(environment)
 
@@ -1049,6 +1168,7 @@ class GenericContext(BaseContext, t.Generic[C]):
     def destroy(self) -> bool:
         # Load first so snapshot unpickling cannot import a custom-kind module that this load then reimports.
         # If loading fails, abort before invalidating any environments.
+        self.state_sync.ensure_unprotected()
         self._load_materializations()
 
         success = False
@@ -1549,6 +1669,7 @@ class GenericContext(BaseContext, t.Generic[C]):
         Returns:
             The populated Plan object.
         """
+        self.state_sync.ensure_unprotected()
         plan_builder = self.plan_builder(
             environment,
             start=start,
@@ -1682,6 +1803,7 @@ class GenericContext(BaseContext, t.Generic[C]):
         Returns:
             The plan builder.
         """
+        self.state_sync.ensure_unprotected()
         kwargs: t.Dict[str, t.Optional[UserProvidedFlags]] = {
             "start": start,
             "end": end,
@@ -1991,6 +2113,7 @@ class GenericContext(BaseContext, t.Generic[C]):
             plan: The plan to apply.
             circuit_breaker: An optional handler which checks if the apply should be aborted.
         """
+        self.state_sync.ensure_unprotected()
         if (
             not plan.context_diff.has_changes
             and not plan.requires_backfill
@@ -2047,6 +2170,7 @@ class GenericContext(BaseContext, t.Generic[C]):
                 `GithubController.try_invalidate_pr_environment` rely on the default no-op behavior, since
                 a PR environment may never have been created.
         """
+        self.state_sync.ensure_unprotected()
         name = Environment.sanitize_name(name)
         if must_exist and self.state_sync.get_environment(name) is None:
             raise SQLMeshError(f"Environment '{name}' was not found.")
@@ -2677,6 +2801,7 @@ class GenericContext(BaseContext, t.Generic[C]):
 
         Please contact your SQLMesh administrator before doing this.
         """
+        self.state_sync.ensure_unprotected()
         self.notification_target_manager.notify(NotificationEvent.MIGRATION_START)
         self._load_materializations()
         state_sync = self._new_state_sync()
@@ -2699,6 +2824,7 @@ class GenericContext(BaseContext, t.Generic[C]):
 
         Please contact your SQLMesh administrator before doing this. This action cannot be undone.
         """
+        self.state_sync.ensure_unprotected()
         state_sync = self._new_state_sync()
         previous_versions = self._state_versions(state_sync)
         state_sync.rollback()
@@ -2829,8 +2955,9 @@ class GenericContext(BaseContext, t.Generic[C]):
             ignore_cron=ignore_cron,
             circuit_breaker=circuit_breaker,
             selected_snapshots=select_models,
-            auto_restatement_enabled=environment.lower() == c.PROD,
-            run_environment_statements=True,
+            auto_restatement_enabled=environment.lower() == c.PROD
+            and not self.config.run.protected_run,
+            run_environment_statements=not self.config.run.protected_run,
         )
 
         if completion_status.is_nothing_to_do:
@@ -2850,6 +2977,7 @@ class GenericContext(BaseContext, t.Generic[C]):
         return completion_status
 
     def _apply(self, plan: Plan, circuit_breaker: t.Optional[t.Callable[[], bool]]) -> None:
+        self.state_sync.ensure_unprotected()
         self._scheduler.create_plan_evaluator(self).evaluate(
             plan.to_evaluatable(), circuit_breaker=circuit_breaker
         )
@@ -2946,6 +3074,7 @@ class GenericContext(BaseContext, t.Generic[C]):
                 raise
 
     def import_state(self, input_file: Path, clear: bool = False, confirm: bool = True) -> None:
+        self.state_sync.ensure_unprotected()
         from sqlmesh.core.state_sync.export_import import import_state
 
         if self.console.start_state_import(
@@ -3207,6 +3336,7 @@ class GenericContext(BaseContext, t.Generic[C]):
 
     def _destroy(self) -> bool:
         # Invalidate all environments, including prod
+        self.state_sync.ensure_unprotected()
         for environment in self.state_reader.get_environments():
             self.state_sync.invalidate_environment(name=environment.name, protect_prod=False)
             self.console.log_success(f"Environment '{environment.name}' invalidated.")
@@ -3229,6 +3359,7 @@ class GenericContext(BaseContext, t.Generic[C]):
         force_delete: bool = False,
         environment: t.Optional[str] = None,
     ) -> None:
+        self.state_sync.ensure_unprotected()
         current_ts = now_timestamp()
         failures: t.List[str] = []
 

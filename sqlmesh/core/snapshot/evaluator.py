@@ -136,6 +136,7 @@ class SnapshotEvaluator:
         adapters: EngineAdapter | t.Dict[str, EngineAdapter],
         ddl_concurrent_tasks: int = 1,
         selected_gateway: t.Optional[str] = None,
+        operation_guard: t.Optional[t.Callable[[str], None]] = None,
     ):
         self.adapters = (
             adapters if isinstance(adapters, t.Dict) else {selected_gateway or "": adapters}
@@ -152,6 +153,11 @@ class SnapshotEvaluator:
         )
         self.selected_gateway = selected_gateway
         self.ddl_concurrent_tasks = ddl_concurrent_tasks
+        self.operation_guard = operation_guard
+
+    def _guard_operation(self, operation: str) -> None:
+        if self.operation_guard is not None:
+            self.operation_guard(operation)
 
     def evaluate(
         self,
@@ -186,6 +192,7 @@ class SnapshotEvaluator:
         Returns:
             The WAP ID of this evaluation if supported, None otherwise.
         """
+        self._guard_operation("evaluate")
         with self.execution_tracker.track_execution(
             SnapshotIdBatch(snapshot_id=snapshot.snapshot_id, batch_id=batch_index)
         ):
@@ -292,6 +299,7 @@ class SnapshotEvaluator:
             on_complete: A callback to call on each successfully promoted snapshot.
         """
 
+        self._guard_operation("promote")
         tables_by_gateway: t.Dict[t.Union[str, None], t.List[exp.Table]] = defaultdict(list)
         for snapshot in target_snapshots:
             if snapshot.is_model and not snapshot.is_symbolic:
@@ -353,6 +361,7 @@ class SnapshotEvaluator:
             environment_naming_info: Naming info for the target environment.
             on_complete: A callback to call on each successfully demoted snapshot.
         """
+        self._guard_operation("demote")
         with self.concurrent_context():
             concurrent_apply_to_snapshots(
                 target_snapshots,
@@ -391,6 +400,7 @@ class SnapshotEvaluator:
         Returns:
             CompletionStatus: The status of the creation operation (success, failure, nothing to do).
         """
+        self._guard_operation("create")
         deployability_index = deployability_index or DeployabilityIndex.all_deployable()
 
         snapshots_to_create = self.get_snapshots_to_create(target_snapshots, deployability_index)
@@ -418,6 +428,7 @@ class SnapshotEvaluator:
             snapshots: Snapshots to create physical schemas for.
             deployability_index: Determines snapshots that are deployable in the context of this creation.
         """
+        self._guard_operation("create_physical_schemas")
         tables_by_gateway: t.Dict[t.Optional[str], t.List[str]] = defaultdict(list)
         for snapshot in snapshots:
             if snapshot.is_model and not snapshot.is_symbolic:
@@ -498,6 +509,7 @@ class SnapshotEvaluator:
             allow_additive_snapshots: Set of snapshots that are allowed to have additive schema changes.
             deployability_index: Determines snapshots that are deployable in the context of this evaluation.
         """
+        self._guard_operation("migrate")
         deployability_index = deployability_index or DeployabilityIndex.all_deployable()
         target_data_objects = self._get_physical_data_objects(target_snapshots, deployability_index)
         if not target_data_objects:
@@ -537,6 +549,7 @@ class SnapshotEvaluator:
             target_snapshots: Snapshots to cleanup.
             on_complete: A callback to call on each successfully deleted database object.
         """
+        self._guard_operation("cleanup")
         target_snapshots = [
             t for t in target_snapshots if t.snapshot.is_model and not t.snapshot.is_symbolic
         ]
@@ -709,6 +722,7 @@ class SnapshotEvaluator:
             },
             self.ddl_concurrent_tasks,
             self.selected_gateway,
+            self.operation_guard,
         )
 
     def _evaluate_snapshot(
@@ -912,6 +926,7 @@ class SnapshotEvaluator:
             allow_destructive_snapshots: Snapshots for which destructive schema changes are allowed.
             allow_additive_snapshots: Snapshots for which additive schema changes are allowed.
         """
+        self._guard_operation("create_snapshot")
         if not snapshot.is_model:
             return
 
@@ -977,6 +992,7 @@ class SnapshotEvaluator:
         wap_id: str,
         deployability_index: t.Optional[DeployabilityIndex],
     ) -> None:
+        self._guard_operation("wap_publish_snapshot")
         deployability_index = deployability_index or DeployabilityIndex.all_deployable()
         table_name = snapshot.table_name(is_deployable=deployability_index.is_deployable(snapshot))
         adapter = self.get_adapter(snapshot.model_gateway)

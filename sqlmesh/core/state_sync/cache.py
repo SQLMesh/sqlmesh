@@ -46,6 +46,12 @@ class CachingStateSync(DelegatingStateSync):
 
         return snapshot
 
+    def invalidate_before_evaluate(
+        self, snapshot: Snapshot, start: TimeLike, end: TimeLike
+    ) -> None:
+        self.snapshot_cache.pop(snapshot.snapshot_id, None)
+        self.state_sync.invalidate_before_evaluate(snapshot, start, end)
+
     def get_snapshots(
         self, snapshot_ids: t.Iterable[SnapshotIdLike]
     ) -> t.Dict[SnapshotId, Snapshot]:

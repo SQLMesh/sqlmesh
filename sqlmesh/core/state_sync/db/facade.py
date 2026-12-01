@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import typing as t
+import threading
 from pathlib import Path
 from datetime import datetime
 
@@ -64,6 +65,14 @@ from sqlmesh.core.state_sync.db.version import VersionState
 from sqlmesh.core.state_sync.db.migrator import StateMigrator, _backup_table_name
 from sqlmesh.utils.date import TimeLike, to_timestamp, time_like_to_str, now_timestamp
 from sqlmesh.utils.errors import ConflictingPlanError, SQLMeshError
+from sqlmesh.core.state_sync.protected import (
+    ProtectedRunIdentity,
+    ProtectedRunAdmission,
+    admit_protected_run,
+    refuse_outer_transaction,
+    require_explicit_schema,
+)
+from sqlglot import exp
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +116,101 @@ class EngineAdapterStateSync(StateSync):
         self.schema = schema or None
         self.engine_adapter = engine_adapter
         self.console = console or get_console()
+        self._protected_admission: t.Optional[ProtectedRunAdmission] = None
+        self._protected_interval_lock = threading.RLock()
+        self._protected_interval_depth = threading.local()
+
+    def protected_run_identity(self) -> t.Optional[ProtectedRunIdentity]:
+        identity = self.version_state.get_protected_run()
+        legacy = self.engine_adapter.table_exists(exp.table_("_intervals", db=self.schema))
+        protected = self.engine_adapter.table_exists(
+            exp.table_("_ordered_intervals", db=self.schema)
+        )
+        if (identity is None and protected) or (identity is not None and (legacy or not protected)):
+            raise SQLMeshError("Inconsistent protected run metadata and interval layout")
+        if identity is not None:
+            require_explicit_schema(self.schema)
+        self.interval_state.intervals_table = exp.table_(
+            "_ordered_intervals" if identity is not None else "_intervals", db=self.schema
+        )
+        return identity
+
+    @contextlib.contextmanager
+    def protected_run_scope(
+        self, enabled: bool, warehouse_adapter: EngineAdapter
+    ) -> t.Iterator[None]:
+        if enabled:
+            if self.engine_adapter.dialect != "postgres":
+                raise SQLMeshError("Protected runs require PostgreSQL state")
+            require_explicit_schema(self.schema)
+            refuse_outer_transaction(self.engine_adapter)
+        identity = self.protected_run_identity()
+        if identity is None:
+            if enabled:
+                raise SQLMeshError("Protected run state must be explicitly activated before run")
+            yield
+            return
+        if not enabled:
+            raise SQLMeshError("Protected run state requires an enabled compatible client")
+        self.get_versions()
+        with admit_protected_run(
+            self.engine_adapter, self.schema, warehouse_adapter, identity
+        ) as admission:
+            # Recheck under admission. Activation is never inferred from an empty lock.
+            if self.protected_run_identity() != identity:
+                raise SQLMeshError("Protected run identity changed during admission")
+            self._protected_admission = admission
+            self.interval_state.protected_check = self.check_protected_run
+            try:
+                yield
+            finally:
+                self._protected_admission = None
+
+    def activate_protected_run(self, warehouse_adapter: EngineAdapter) -> ProtectedRunIdentity:
+        """Explicit cutover primitive. Caller must first drain/isolate all legacy operations."""
+        require_explicit_schema(self.schema)
+        refuse_outer_transaction(self.engine_adapter)
+        if self.protected_run_identity() is not None:
+            raise SQLMeshError("Protected run state is already activated")
+        self.get_versions()
+        if "protected_run" not in self.engine_adapter.columns(self.version_state.versions_table):
+            raise SQLMeshError("Migrate state before protected run activation")
+        databases = warehouse_adapter.fetchall("PRAGMA database_list")
+        paths = [Path(row[2]) for row in databases if row[2]]
+        if len(paths) != 1:
+            raise SQLMeshError("Protected run activation requires one persistent local DuckDB file")
+        identity = ProtectedRunIdentity.for_file(paths[0])
+        with admit_protected_run(self.engine_adapter, self.schema, warehouse_adapter, identity):
+            if self.protected_run_identity() is not None:
+                raise SQLMeshError("Protected run state is already activated")
+            with self.engine_adapter.transaction():
+                self.version_state.set_protected_run(identity)
+                self.engine_adapter.rename_table(
+                    exp.table_("_intervals", db=self.schema),
+                    exp.table_("_ordered_intervals", db=self.schema),
+                )
+        self.protected_run_identity()
+        return identity
+
+    def check_protected_run(self) -> None:
+        if self.protected_run_identity() is not None:
+            if self._protected_admission is None:
+                raise SQLMeshError("Protected interval writes require ordinary-run admission")
+            self._protected_admission.check()
+
+    def invalidate_before_evaluate(
+        self, snapshot: Snapshot, start: TimeLike, end: TimeLike
+    ) -> None:
+        if self._protected_admission is not None:
+            refuse_outer_transaction(self.engine_adapter)
+        if self.protected_run_identity() is None:
+            return
+        self.check_protected_run()
+        refuse_outer_transaction(self.engine_adapter)
+        interval = snapshot.inclusive_exclusive(start, end, strict=False, expand=False)
+        self.remove_intervals([(snapshot, interval)])
+        # The owned state transaction has acknowledged commit before warehouse work.
+        self.check_protected_run()
 
     @transactional()
     def push_snapshots(self, snapshots: t.Iterable[Snapshot]) -> None:
@@ -259,6 +363,7 @@ class EngineAdapterStateSync(StateSync):
         self.snapshot_state.unpause_snapshots(snapshots, unpaused_dt)
 
     def invalidate_environment(self, name: str, protect_prod: bool = True) -> None:
+        self.ensure_unprotected()
         self.environment_state.invalidate_environment(name, protect_prod)
 
     def get_expired_snapshots(
@@ -305,6 +410,7 @@ class EngineAdapterStateSync(StateSync):
         return self.environment_state.delete_expired_environments(current_ts=current_ts, name=name)
 
     def delete_snapshots(self, snapshot_ids: t.Iterable[SnapshotIdLike]) -> None:
+        self.ensure_unprotected()
         self.snapshot_state.delete_snapshots(snapshot_ids)
 
     def snapshots_exist(self, snapshot_ids: t.Iterable[SnapshotIdLike]) -> t.Set[SnapshotId]:
@@ -315,6 +421,7 @@ class EngineAdapterStateSync(StateSync):
 
     def remove_state(self, including_backup: bool = False) -> None:
         """Removes the state store objects."""
+        self.ensure_unprotected()
         for table in (
             self.snapshot_state.snapshots_table,
             self.snapshot_state.auto_restatements_table,
@@ -331,6 +438,7 @@ class EngineAdapterStateSync(StateSync):
 
     def reset(self, default_catalog: t.Optional[str]) -> None:
         """Resets the state store to the state when it was first initialized."""
+        self.ensure_unprotected()
         self.remove_state()
         self.migrate(default_catalog)
 
@@ -374,6 +482,7 @@ class EngineAdapterStateSync(StateSync):
         Returns:
             A dict of snapshots.
         """
+        self.protected_run_identity()
         snapshots = self.snapshot_state.get_snapshots(snapshot_ids)
         intervals = self.interval_state.get_snapshot_intervals(snapshots.values())
         Snapshot.hydrate_with_intervals_by_version(snapshots.values(), intervals)
@@ -389,7 +498,7 @@ class EngineAdapterStateSync(StateSync):
             snapshot_names=snapshot_names, current_ts=current_ts, exclude_expired=exclude_expired
         )
 
-    @transactional()
+    @transactional(interval=True)
     def add_interval(
         self,
         snapshot: Snapshot,
@@ -400,7 +509,7 @@ class EngineAdapterStateSync(StateSync):
     ) -> None:
         super().add_interval(snapshot, start, end, is_dev, last_altered_ts)
 
-    @transactional()
+    @transactional(interval=True)
     def add_snapshots_intervals(self, snapshots_intervals: t.Sequence[SnapshotIntervals]) -> None:
         intervals_to_insert = []
         for snapshot_intervals in snapshots_intervals:
@@ -421,7 +530,7 @@ class EngineAdapterStateSync(StateSync):
         if intervals_to_insert:
             self.interval_state.add_snapshots_intervals(intervals_to_insert)
 
-    @transactional()
+    @transactional(interval=True)
     def remove_intervals(
         self,
         snapshot_intervals: t.Sequence[t.Tuple[SnapshotIdAndVersionLike, Interval]],
@@ -429,11 +538,12 @@ class EngineAdapterStateSync(StateSync):
     ) -> None:
         self.interval_state.remove_intervals(snapshot_intervals, remove_shared_versions)
 
-    @transactional()
+    @transactional(interval=True)
     def compact_intervals(self) -> None:
         self.interval_state.compact_intervals()
 
     def refresh_snapshot_intervals(self, snapshots: t.Collection[Snapshot]) -> t.List[Snapshot]:
+        self.protected_run_identity()
         return self.interval_state.refresh_snapshot_intervals(snapshots)
 
     def max_interval_end_per_model(
@@ -626,8 +736,33 @@ class EngineAdapterStateSync(StateSync):
 
     @contextlib.contextmanager
     def _transaction(self) -> t.Iterator[None]:
+        self.ensure_unprotected()
         with self.engine_adapter.transaction():
             yield
+
+    @contextlib.contextmanager
+    def _interval_transaction(self) -> t.Iterator[None]:
+        if (
+            self._protected_admission is not None
+            and getattr(self._protected_interval_depth, "value", 0) == 0
+        ):
+            refuse_outer_transaction(self.engine_adapter)
+        if self.protected_run_identity() is None:
+            with self.engine_adapter.transaction():
+                yield
+            return
+        self.check_protected_run()
+        with self._protected_interval_lock:
+            depth = getattr(self._protected_interval_depth, "value", 0)
+            if depth == 0:
+                refuse_outer_transaction(self.engine_adapter)
+            self._protected_interval_depth.value = depth + 1
+            try:
+                with self.engine_adapter.transaction():
+                    yield
+                    self.check_protected_run()
+            finally:
+                self._protected_interval_depth.value = depth
 
 
 def _remove_partial_intervals(

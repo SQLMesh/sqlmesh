@@ -5,6 +5,7 @@ import importlib
 import logging
 import pkgutil
 import typing as t
+import contextlib
 
 from sqlglot import __version__ as SQLGLOT_VERSION
 
@@ -34,6 +35,7 @@ from sqlmesh.core.state_sync.common import (
     PromotionResult,
     ExpiredBatchRange,
 )
+from sqlmesh.core.state_sync.protected import ProtectedRunIdentity
 
 logger = logging.getLogger(__name__)
 
@@ -340,6 +342,29 @@ class StateReader(abc.ABC):
 class StateSync(StateReader, abc.ABC):
     """Abstract base class for snapshot and environment state management."""
 
+    def protected_run_identity(self) -> t.Optional[ProtectedRunIdentity]:
+        """Unsupported state transports cannot opt into protected runs."""
+        return None
+
+    def ensure_unprotected(self) -> None:
+        if self.protected_run_identity() is not None:
+            raise SQLMeshError("This operation is unsupported on protected run state")
+
+    @contextlib.contextmanager
+    def protected_run_scope(self, enabled: bool, warehouse_adapter: t.Any) -> t.Iterator[None]:
+        if enabled:
+            raise SQLMeshError("This state backend does not support protected runs")
+        self.ensure_unprotected()
+        yield
+
+    def check_protected_run(self) -> None:
+        self.ensure_unprotected()
+
+    def invalidate_before_evaluate(
+        self, snapshot: Snapshot, start: TimeLike, end: TimeLike
+    ) -> None:
+        self.ensure_unprotected()
+
     @abc.abstractmethod
     def push_snapshots(self, snapshots: t.Iterable[Snapshot]) -> None:
         """Push snapshots into the state sync.
@@ -547,6 +572,25 @@ class StateSync(StateReader, abc.ABC):
 class DelegatingStateSync(StateSync):
     def __init__(self, state_sync: StateSync) -> None:
         self.state_sync = state_sync
+
+    def protected_run_identity(self) -> t.Optional[ProtectedRunIdentity]:
+        return self.state_sync.protected_run_identity()
+
+    def ensure_unprotected(self) -> None:
+        self.state_sync.ensure_unprotected()
+
+    @contextlib.contextmanager
+    def protected_run_scope(self, enabled: bool, warehouse_adapter: t.Any) -> t.Iterator[None]:
+        with self.state_sync.protected_run_scope(enabled, warehouse_adapter):
+            yield
+
+    def check_protected_run(self) -> None:
+        self.state_sync.check_protected_run()
+
+    def invalidate_before_evaluate(
+        self, snapshot: Snapshot, start: TimeLike, end: TimeLike
+    ) -> None:
+        self.state_sync.invalidate_before_evaluate(snapshot, start, end)
 
 
 def _create_delegate_method(name: str) -> t.Callable:

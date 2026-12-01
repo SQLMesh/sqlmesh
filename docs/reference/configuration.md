@@ -111,6 +111,7 @@ Configuration for the `sqlmesh run` command. Please note that this is only appli
 | ---------------------------- | ------------------------------------------------------------------------------------------------------------------ | :--: | :------: |
 | `environment_check_interval` | The number of seconds to wait between attempts to check the target environment for readiness (Default: 30 seconds) | int  |    N     |
 | `environment_check_max_wait` | The maximum number of seconds to wait for the target environment to be ready (Default: 6 hours)                    | int  |    N     |
+| `protected_run` | Require explicitly activated [local failed-refresh protection](../guides/protected_runs.md). Default: `false`. Enabling this option does not activate state. | bool | N |
 
 ## Format
 
