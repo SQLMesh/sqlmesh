@@ -26,7 +26,9 @@ pip install "sqlmesh[postgres]"
 
 ### DataFrame loading
 
-When using the `psycopg2` driver, SQLMesh loads pandas DataFrames (such as those returned by Python models and used for seeds) with `COPY ... FROM STDIN (FORMAT csv)` instead of batched `INSERT ... VALUES` statements, which is much faster for large DataFrames. The data is copied into a regular schema-qualified staging table (`__temp_...`, rather than a session-local PostgreSQL `TEMP` table) created in the same schema as the target table and then cast into the target table's column types. SQLMesh DataFrame loads run inside a transaction and drop the staging table at the end of the load (or roll back its creation if the load fails inside the transaction); if a staging query is run outside an enclosing transaction, default schema privileges apply while the table exists and an abrupt connection drop or process crash may leave a `__temp_*` table behind that operators can remove. Because the staging table is created in the target's schema, the connecting user needs the `CREATE` privilege on that schema, as for other SQLMesh DDL.
+SQLMesh uses `COPY ... FROM STDIN (FORMAT csv)` with `psycopg2` to bulk-load pandas DataFrames from Python models and seeds. It copies data into an ordinary `__temp_...` staging table in the target schema, then casts the values to the target column types. The connection needs `CREATE` on that schema.
+
+The staging table is visible beyond the connection that created it once its creation commits. Roles that receive `SELECT` through applicable default privileges may be able to read the staged rows while the table exists. SQLMesh attempts to drop the table after use. A connection loss or process crash may leave it behind for operators to remove.
 
 No configuration is required and there is no option to disable this behavior. SQLMesh automatically falls back to `INSERT ... VALUES` when:
 
