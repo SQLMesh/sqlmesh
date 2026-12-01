@@ -19,6 +19,7 @@ from sqlglot.errors import SchemaError
 import sqlmesh.core.constants
 from sqlmesh.cli.project_init import init_example_project
 from sqlmesh.core.audit import StandaloneAudit
+from sqlmesh.core.audit.builtin import not_null_audit
 from sqlmesh.core.console import TerminalConsole
 from sqlmesh.core import dialect as d, constants as c
 from sqlmesh.core.config import (
@@ -44,8 +45,9 @@ from sqlmesh.core.plan.definition import Plan
 from sqlmesh.core.macros import MacroEvaluator, RuntimeStage
 from sqlmesh.core.model import load_sql_based_model, model, SqlModel, Model, update_model_schemas
 from sqlmesh.core.model.common import ParsableSql
+from sqlmesh.core.model.definition import AuditResult
 from sqlmesh.core.model.cache import OptimizedQueryCache
-from sqlmesh.core.snapshot import SnapshotChangeCategory
+from sqlmesh.core.snapshot import Snapshot, SnapshotChangeCategory
 from sqlmesh.core.renderer import render_statements
 from sqlmesh.core.model.kind import ModelKindName
 from sqlmesh.core.state_sync.cache import CachingStateSync
@@ -3979,6 +3981,56 @@ def test_audit():
     context.plan(no_prompts=True, auto_apply=True)
 
     assert context.audit(models=["dummy"], start="2020-01-01", end="2020-01-01") is True
+
+
+def test_audit_failure_sql_uses_model_gateway_dialect(mocker: MockerFixture):
+    context = Context(config=Config())
+    model = load_sql_based_model(
+        parse(
+            """
+            MODEL (
+              name dummy,
+              audits (
+                not_null_non_blocking(columns=[c])
+              )
+            );
+
+            SELECT NULL AS c
+            """
+        )
+    )
+    context.upsert_model(model)
+    context.plan(no_prompts=True, auto_apply=True)
+
+    # The audit query runs on the model's gateway, whose dialect differs from the default gateway's
+    default_dialect = context.snapshot_evaluator.adapter.dialect
+    gateway_adapter = mocker.Mock()
+    gateway_adapter.dialect = "bigquery"
+    assert gateway_adapter.dialect != default_dialect
+    mocker.patch.dict(context.snapshot_evaluator.adapters, {"other_gateway": gateway_adapter})
+    mocker.patch.object(
+        Snapshot, "model_gateway", new_callable=PropertyMock, return_value="other_gateway"
+    )
+
+    query = model.render_query_or_raise()
+    assert query.sql("bigquery") != query.sql(default_dialect)
+    mocker.patch(
+        "sqlmesh.core.snapshot.evaluator.SnapshotEvaluator.audit",
+        return_value=[
+            AuditResult(
+                audit=not_null_audit,
+                audit_args={},
+                model=model,
+                query=query,
+                count=1,
+                blocking=False,
+            )
+        ],
+    )
+    show_sql_mock = mocker.patch.object(context.console, "show_sql")
+
+    assert context.audit(models=iter(["dummy"]), start="2020-01-01", end="2020-01-01") is False
+    show_sql_mock.assert_called_once_with(query.sql("bigquery"))
 
 
 def test_prompt_if_uncategorized_snapshot(mocker: MockerFixture, tmp_path: Path) -> None:
