@@ -1,0 +1,289 @@
+"""Live integration tests for the Apache Doris v1 engine adapter."""
+
+from __future__ import annotations
+
+import os
+import typing as t
+from functools import partial
+
+import pandas as pd  # noqa: TID253
+import pytest
+from sqlglot import exp, parse_one
+
+import sqlmesh.core.dialect as d
+from sqlmesh.core.config import Config, GatewayConfig
+from sqlmesh.core.config.connection import DorisConnectionConfig, DuckDBConnectionConfig
+from sqlmesh.core.context import Context
+from sqlmesh.core.engine_adapter.doris import DorisEngineAdapter
+from sqlmesh.core.model.definition import load_sql_based_model
+from sqlmesh.core.schema_diff import TableAlterOperation
+from sqlmesh.utils.errors import SQLMeshError
+from tests.core.engine_adapter.integration import TestContext
+from tests.utils.pandas import compare_dataframes
+
+pytestmark = [pytest.mark.doris, pytest.mark.docker, pytest.mark.engine]
+
+
+@pytest.fixture(scope="module")
+def doris_connection_config() -> t.Dict[str, t.Any]:
+    return {
+        "host": os.getenv("DOCKER_HOSTNAME", "localhost"),
+        "port": int(os.getenv("DORIS_PORT", "9030")),
+        "user": os.getenv("DORIS_USER", "root"),
+        "password": os.getenv("DORIS_PASSWORD", ""),
+        "autocommit": True,
+    }
+
+
+@pytest.fixture
+def ctx(tmp_path, doris_connection_config) -> t.Generator[TestContext, None, None]:
+    from pymysql import connect
+
+    adapter = DorisEngineAdapter(partial(connect, **doris_connection_config))
+    context = TestContext(
+        "query", adapter, mark="doris", gateway="manual_doris", tmp_path=tmp_path, is_remote=False
+    )
+    context.init()
+    try:
+        yield context
+    finally:
+        context.cleanup()
+
+
+def _create_sqlmesh_context(ctx: TestContext, tmp_path) -> Context:
+    def _mutator(gateway: str, config: Config) -> None:
+        config.gateways[gateway] = GatewayConfig(
+            connection=DorisConnectionConfig(
+                host=os.getenv("DOCKER_HOSTNAME", "localhost"),
+                port=int(os.getenv("DORIS_PORT", "9030")),
+                user=os.getenv("DORIS_USER", "root"),
+                password=os.getenv("DORIS_PASSWORD", ""),
+                concurrent_tasks=1,
+            ),
+            state_connection=DuckDBConnectionConfig(),
+        )
+        config.model_defaults.dialect = "doris"
+
+    return ctx.create_context(path=tmp_path, config_mutator=_mutator)
+
+
+def test_table_types_partitions_and_properties(ctx: TestContext):
+    adapter = ctx.engine_adapter
+
+    dup_tbl = ctx.table("dup_events")
+    adapter.create_table(
+        dup_tbl,
+        {
+            "payload": exp.DataType.build("VARCHAR(100)"),
+            "ds": exp.DataType.build("DATE"),
+            "id": exp.DataType.build("INT"),
+        },
+        table_properties={
+            "duplicate_key": parse_one("(id, ds)"),
+            "partition_by": parse_one("RANGE(ds)"),
+            "partitions": parse_one("('PARTITION p2025 VALUES LESS THAN (\"2026-01-01\")')"),
+            "distributed_by": exp.Literal.string("HASH(id) BUCKETS 2"),
+            "replication_num": exp.Literal.string("1"),
+        },
+    )
+
+    uniq_tbl = ctx.table("uniq_orders")
+    adapter.create_table(
+        uniq_tbl,
+        {
+            "amount": exp.DataType.build("DECIMAL(10, 2)"),
+            "region": exp.DataType.build("VARCHAR(20)"),
+            "order_id": exp.DataType.build("BIGINT"),
+        },
+        table_properties={
+            "unique_key": parse_one("(order_id, region)"),
+            "partition_by": parse_one("LIST(region)"),
+            "partitions": parse_one(
+                "('PARTITION p_us VALUES IN (\"us\")', 'PARTITION p_eu VALUES IN (\"eu\")')"
+            ),
+            "replication_num": exp.Literal.string("1"),
+        },
+    )
+
+    assert list(adapter.columns(dup_tbl)) == ["id", "ds", "payload"]
+    assert list(adapter.columns(uniq_tbl)) == ["order_id", "region", "amount"]
+
+    uniq_ddl = adapter.fetchone(f"SHOW CREATE TABLE {uniq_tbl.sql(dialect='doris', identify=True)}")
+    assert uniq_ddl is not None
+    assert "UNIQUE KEY(`order_id`, `region`)" in uniq_ddl[1]
+    assert "PARTITION BY LIST (`region`)" in uniq_ddl[1]
+
+
+def test_composite_key_merge(ctx: TestContext):
+    adapter = ctx.engine_adapter
+    comp_tbl = ctx.table("merge_composite")
+    cols_comp = {
+        "id": exp.DataType.build("INT"),
+        "tenant": exp.DataType.build("VARCHAR(20)"),
+        "val": exp.DataType.build("INT"),
+    }
+    adapter.create_table(
+        comp_tbl, cols_comp, table_properties={"unique_key": parse_one("(id, tenant)")}
+    )
+    adapter.merge(
+        comp_tbl,
+        pd.DataFrame([{"id": 1, "tenant": "t1", "val": 10}, {"id": 1, "tenant": "t2", "val": 20}]),
+        target_columns_to_types=cols_comp,
+        unique_key=[exp.column("id"), exp.column("tenant")],
+    )
+    adapter.merge(
+        comp_tbl,
+        pd.DataFrame([{"id": 1, "tenant": "t2", "val": 99}, {"id": 2, "tenant": "t1", "val": 30}]),
+        target_columns_to_types=cols_comp,
+        unique_key=[exp.column("id"), exp.column("tenant")],
+    )
+    ctx.compare_with_current(
+        comp_tbl,
+        pd.DataFrame(
+            [
+                {"id": 1, "tenant": "t1", "val": 10},
+                {"id": 1, "tenant": "t2", "val": 99},
+                {"id": 2, "tenant": "t1", "val": 30},
+            ]
+        ),
+    )
+
+
+def test_sequential_alter_table_and_comments(ctx: TestContext):
+    adapter = ctx.engine_adapter
+    tbl = ctx.table("alter_and_cmt")
+    adapter.create_table(
+        tbl,
+        {"id": exp.DataType.build("INT"), "name": exp.DataType.build("VARCHAR(20)")},
+        table_description="initial table comment",
+        column_descriptions={"name": "initial col comment"},
+    )
+    adapter._create_table_comment(tbl, "updated table comment")
+    adapter._create_column_comments(tbl, {"name": "updated col comment"})
+
+    assert ctx.get_table_comment(tbl.db, tbl.name) == "updated table comment"
+    assert ctx.get_column_comments(tbl.db, tbl.name).get("name") == "updated col comment"
+
+    initial_cols = adapter.columns(tbl)
+    with_extra = {**initial_cols, "extra": exp.DataType.build("INT")}
+    widened_with_extra = {
+        "id": initial_cols["id"],
+        "name": exp.DataType.build("VARCHAR(100)"),
+        "extra": exp.DataType.build("INT"),
+    }
+    widened = {"id": initial_cols["id"], "name": exp.DataType.build("VARCHAR(100)")}
+
+    for target in (with_extra, widened_with_extra, widened):
+        ops: t.List[TableAlterOperation] = list(
+            adapter.schema_differ.compare_columns(tbl, adapter.columns(tbl), target)
+        )
+        adapter.alter_table(ops)
+    cols = adapter.columns(tbl)
+    assert list(cols) == ["id", "name"]
+    assert cols["name"].sql(dialect="doris") == "VARCHAR(100)"
+
+    view = ctx.table("cmt_view")
+    adapter.create_view(
+        view,
+        exp.select("id", "name").from_(tbl),
+        target_columns_to_types={
+            "id": exp.DataType.build("INT"),
+            "name": exp.DataType.build("VARCHAR(100)"),
+        },
+        table_description="view table comment",
+        column_descriptions={"id": "view id comment"},
+    )
+    assert ctx.get_table_comment(view.db, view.name, table_kind="VIEW") == "view table comment"
+    assert (
+        ctx.get_column_comments(view.db, view.name, table_kind="VIEW").get("id")
+        == "view id comment"
+    )
+
+
+def test_context_models_end_to_end(ctx: TestContext, tmp_path):
+    src = ctx.table("raw_src")
+    schema = src.db
+    ctx.engine_adapter.create_table(
+        src,
+        {
+            "id": exp.DataType.build("INT"),
+            "name": exp.DataType.build("VARCHAR(50)"),
+            "ds": exp.DataType.build("DATE"),
+            "updated_at": exp.DataType.build("DATETIME"),
+        },
+        table_properties={"unique_key": parse_one("id")},
+    )
+    src_sql = src.sql(dialect="doris", identify=True)
+    ctx.engine_adapter.execute(
+        f"INSERT INTO {src_sql} (id, name, ds, updated_at) VALUES "
+        "(1, 'alice', '2024-01-01', '2024-01-01 00:00:00'), "
+        "(2, 'bob', '2024-01-02', '2024-01-02 00:00:00')"
+    )
+
+    sqlmesh = _create_sqlmesh_context(ctx, tmp_path)
+    model_defs = [
+        f"MODEL (name {schema}.full_m, kind FULL, dialect doris, start '2024-01-01'); SELECT id, name, ds FROM {src_sql};",
+        f"MODEL (name {schema}.view_m, kind VIEW, dialect doris, start '2024-01-01', description 'Summary view', columns (id INT, name VARCHAR(50)), column_descriptions (id = 'User ID')); SELECT id, name FROM {schema}.full_m;",
+        f"MODEL (name {schema}.inc_uk_m, kind INCREMENTAL_BY_UNIQUE_KEY (unique_key id), dialect doris, start '2024-01-01'); SELECT id, name, ds FROM {src_sql} WHERE ds BETWEEN @start_ds AND @end_ds;",
+        f"MODEL (name {schema}.inc_tr_m, kind INCREMENTAL_BY_TIME_RANGE (time_column ds), dialect doris, start '2024-01-01', physical_properties (unique_key = (id, ds))); SELECT id, name, ds FROM {src_sql} WHERE ds BETWEEN @start_ds AND @end_ds;",
+        f"MODEL (name {schema}.scd_time_m, kind SCD_TYPE_2_BY_TIME (unique_key id, updated_at_name updated_at), dialect doris, start '2024-01-01', physical_properties (unique_key = (id, valid_from))); SELECT id, name, updated_at FROM {src_sql};",
+        f"MODEL (name {schema}.scd_col_m, kind SCD_TYPE_2_BY_COLUMN (unique_key id, columns (name)), dialect doris, start '2024-01-01', physical_properties (unique_key = (id, valid_from))); SELECT id, name FROM {src_sql};",
+    ]
+    for definition in model_defs:
+        sqlmesh.upsert_model(load_sql_based_model(d.parse(definition)))
+
+    sqlmesh.plan(execution_time="2024-01-03 00:00:00", auto_apply=True, no_prompts=True)
+
+    for tbl_name in ("full_m", "view_m", "inc_uk_m", "inc_tr_m", "scd_time_m", "scd_col_m"):
+        row = ctx.engine_adapter.fetchone(f"SELECT COUNT(*) FROM `{schema}`.`{tbl_name}`")
+        assert row is not None and row[0] == 2
+
+    assert ctx.get_table_comment(schema, "view_m", table_kind="VIEW") == "Summary view"
+    physical_schema = f"sqlmesh__{schema}"
+    physical_view_name = next(
+        v for v in ctx.get_metadata_results(physical_schema).views if "view_m" in v
+    )
+    assert (
+        ctx.get_column_comments(physical_schema, physical_view_name, table_kind="VIEW").get("id")
+        == "User ID"
+    )
+
+    ctx.engine_adapter.execute(f"DELETE FROM {src_sql} WHERE id = 1")
+    ctx.engine_adapter.execute(
+        f"INSERT INTO {src_sql} (id, name, ds, updated_at) VALUES "
+        "(2, 'bob_v2', '2024-01-03', '2024-01-03 00:00:00'), "
+        "(3, 'carol', '2024-01-03', '2024-01-03 00:00:00')"
+    )
+    sqlmesh.run(execution_time="2024-01-04 00:00:00")
+
+    compare_dataframes(
+        ctx.engine_adapter.fetchdf(f"SELECT id, name FROM `{schema}`.`inc_uk_m` ORDER BY id"),
+        pd.DataFrame(
+            [{"id": 1, "name": "alice"}, {"id": 2, "name": "bob_v2"}, {"id": 3, "name": "carol"}]
+        ),
+    )
+    compare_dataframes(
+        ctx.engine_adapter.fetchdf(f"SELECT id, name FROM `{schema}`.`inc_tr_m` ORDER BY id, ds"),
+        pd.DataFrame(
+            [
+                {"id": 1, "name": "alice"},
+                {"id": 2, "name": "bob"},
+                {"id": 2, "name": "bob_v2"},
+                {"id": 3, "name": "carol"},
+            ]
+        ),
+    )
+    expected_scd = [(1, "alice", 1), (2, "bob", 0), (2, "bob_v2", 1), (3, "carol", 1)]
+    for scd_tbl in ("scd_time_m", "scd_col_m"):
+        rows = ctx.engine_adapter.fetchall(
+            f"SELECT id, name, valid_to IS NULL AS is_current FROM `{schema}`.`{scd_tbl}` ORDER BY id, valid_from"
+        )
+        assert list(rows) == expected_scd
+
+    with pytest.raises(SQLMeshError, match="requires a UNIQUE KEY table"):
+        ctx.engine_adapter.adjust_physical_properties_for_incremental(
+            {},
+            requires_delete_capable_table=True,
+            unique_key=None,
+            model_name=f"{schema}.bad_inc_tr",
+        )
