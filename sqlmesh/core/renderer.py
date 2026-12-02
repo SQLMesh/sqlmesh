@@ -13,6 +13,11 @@ from sqlglot.optimizer.annotate_types import annotate_types
 from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.simplify import simplify
 
+# infer_schema was removed from qualify() in SQLGlot >=30.14; pass it only when present.
+_qualify_extra_kwargs: t.Dict[str, t.Any] = (
+    {"infer_schema": False} if "infer_schema" in qualify.__code__.co_varnames else {}
+)
+
 from sqlmesh.core import constants as c
 from sqlmesh.core import dialect as d
 from sqlmesh.core.macros import MacroEvaluator, RuntimeStage
@@ -753,9 +758,11 @@ class QueryRenderer(BaseExpressionRenderer):
                             query,
                             dialect=self._dialect,
                             schema=self.schema,
-                            infer_schema=False,
                             catalog=self._default_catalog,
                             quote_identifiers=self._quote_identifiers,
+                            # infer_schema was removed in SQLGlot >=30.14; pass it only
+                            # when the installed version still supports it.
+                            **_qualify_extra_kwargs,
                         ),
                         schema=self.schema,
                         dialect=self._dialect,
