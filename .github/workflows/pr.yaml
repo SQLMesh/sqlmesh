@@ -358,7 +358,6 @@ jobs:
             databricks,
             redshift,
             bigquery,
-            clickhouse-cloud,
             athena,
             fabric,
             gcp-postgres,
