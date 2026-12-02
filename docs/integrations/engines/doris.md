@@ -31,6 +31,7 @@ gateways:
       user: root
       password: your_password
       database: your_database
+      # catalog: internal  # Optional catalog (for example, 'internal' or an external catalog)
       # Optional PyMySQL settings:
       # charset: utf8mb4
       # connect_timeout: 10
@@ -54,6 +55,7 @@ model_defaults:
 | `password`         | Password for authentication                                 | string | `""`    |    N     |
 | `port`             | Query port of the Doris FE node                             |  int   | `9030`  |    N     |
 | `database`         | Default database name                                       | string | `None`  |    N     |
+| `catalog`          | Default catalog name (e.g. `internal` or an external catalog)| string | `None`  |    N     |
 | `charset`          | Character set for the connection                            | string | `None`  |    N     |
 | `collation`        | Collation for the connection                                | string | `None`  |    N     |
 | `ssl_disabled`     | Whether to disable SSL                                      |  bool  | `None`  |    N     |
@@ -124,10 +126,18 @@ FROM raw.events
 WHERE event_date BETWEEN @start_ds AND @end_ds;
 ```
 
-## v1 Scope & Limitations
+## Multi-Catalog Support
 
-- **Scalar types only:** Supports Doris scalar types (`BOOLEAN`, `TINYINT`, `SMALLINT`, `INT`, `BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL`, `CHAR`, `VARCHAR`, `STRING`/`TEXT`, `DATE`, `DATETIME`). Complex types (`STRUCT`, `MAP`, `ARRAY`, `JSON`, `VARIANT`) and `AGGREGATE KEY` tables are not supported in v1.
-- **No materialized views or external catalogs in v1:** Targets standard Doris internal tables and regular views (`kind VIEW`).
+SQLMesh supports three-part `catalog.database.table` identifiers on Apache Doris across both the built-in `internal` catalog and configured Doris external catalogs (such as Iceberg or Hive).
+
+- Set the optional `catalog` field on the Doris connection configuration to select the default catalog on connect (`SWITCH <catalog>`, followed by `USE <database>` if `database` is also configured). When `catalog` is omitted, Doris defaults to `internal`.
+- Reference external catalog tables directly in model queries (for example, `SELECT * FROM iceberg_catalog.raw.events`), or declare models targeting writable catalogs using a three-part `MODEL (name my_catalog.my_db.my_model, ...)`.
+- Write and DDL support in external catalogs depends on the underlying Doris catalog connector (for example, Iceberg/Hive catalogs vs. read-only JDBC/external catalogs).
+
+## Scope & Limitations
+
+- **Scalar types only:** Supports Doris scalar types (`BOOLEAN`, `TINYINT`, `SMALLINT`, `INT`, `BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL`, `CHAR`, `VARCHAR`, `STRING`/`TEXT`, `DATE`, `DATETIME`). Complex types (`STRUCT`, `MAP`, `ARRAY`, `JSON`, `VARIANT`) and `AGGREGATE KEY` tables are not yet supported.
+- **No materialized views yet:** Targets Doris internal/external tables and regular views (`kind VIEW`).
 - **Non-atomic `FULL` replacement:** Doris does not support `CREATE OR REPLACE TABLE` or multi-statement DDL/DML transactions; `FULL` refreshes empty and repopulate the target table using separate statements.
 - **No tuple `IN` or standalone `CREATE INDEX`:** Handled automatically via adapter capability flags (`SUPPORTS_TUPLE_IN = False`, `SUPPORTS_INDEXES = False`).
-- **Async schema changes:** `alter_table` polls `SHOW ALTER TABLE COLUMN` until each `ALTER TABLE` job completes so sequential alters do not conflict.
+- **Async schema changes:** `alter_table` polls `SHOW ALTER TABLE COLUMN` for internal tables until each `ALTER TABLE` job completes so sequential alters do not conflict.

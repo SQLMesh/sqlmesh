@@ -17,6 +17,7 @@ from sqlmesh.core.config import Config, GatewayConfig
 from sqlmesh.core.config.connection import DorisConnectionConfig, DuckDBConnectionConfig
 from sqlmesh.core.context import Context
 from sqlmesh.core.engine_adapter.doris import DorisEngineAdapter
+from sqlmesh.core.engine_adapter.shared import CatalogSupport, DataObject, DataObjectType
 from sqlmesh.core.model.definition import load_sql_based_model
 from sqlmesh.core.schema_diff import TableAlterOperation
 from sqlmesh.utils.errors import SQLMeshError
@@ -289,3 +290,43 @@ def test_context_models_end_to_end(ctx: TestContext, tmp_path):
             unique_key=None,
             model_name=f"{schema}.bad_inc_tr",
         )
+
+
+def test_catalog_operations_and_connection_handshake(
+    ctx: TestContext, doris_connection_config: t.Dict[str, t.Any]
+):
+    adapter = ctx.engine_adapter
+    assert adapter.catalog_support == CatalogSupport.FULL_SUPPORT
+    assert adapter.get_current_catalog() == "internal"
+    assert adapter.default_catalog == "internal"
+
+    adapter.set_current_catalog("internal")
+    assert adapter.get_current_catalog() == "internal"
+
+    tbl = ctx.table("cat_tbl")
+    assert tbl.catalog == "internal"
+    adapter.create_table(
+        tbl,
+        {"id": exp.DataType.build("INT")},
+        table_properties={"unique_key": parse_one("id")},
+    )
+    objects = adapter.get_data_objects(f"internal.{tbl.db}", {"cat_tbl"})
+    assert objects == [
+        DataObject(catalog="internal", schema=tbl.db, name="cat_tbl", type=DataObjectType.TABLE)
+    ]
+
+    conn_cfg = DorisConnectionConfig(
+        host=doris_connection_config["host"],
+        port=doris_connection_config["port"],
+        user=doris_connection_config["user"],
+        password=doris_connection_config["password"],
+        catalog="internal",
+        database=tbl.db,
+        concurrent_tasks=1,
+    )
+    cfg_adapter = conn_cfg.create_engine_adapter()
+    try:
+        row = cfg_adapter.fetchone("SELECT CURRENT_CATALOG(), DATABASE()")
+        assert row == ("internal", tbl.db)
+    finally:
+        cfg_adapter.close()
