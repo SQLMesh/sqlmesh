@@ -45,9 +45,20 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
         if not isinstance(connection_factory_or_pool, ConnectionPool):
             original_connection_factory = connection_factory_or_pool
 
-            connection_factory_or_pool = lambda *args, **kwargs: original_connection_factory(
-                target_catalog=self._target_catalog, *args, **kwargs
-            )
+            def connection_factory(*args: t.Any, **kwargs: t.Any) -> t.Any:
+                target_catalog = self._target_catalog
+                try:
+                    return original_connection_factory(
+                        target_catalog=target_catalog, *args, **kwargs
+                    )
+                except Exception:
+                    logger.warning(
+                        "Failed to create Fabric connection to warehouse '%s'",
+                        self._catalog_state_label(target_catalog),
+                    )
+                    raise
+
+            connection_factory_or_pool = connection_factory
 
         super().__init__(connection_factory_or_pool, *args, **kwargs)
 
@@ -143,16 +154,42 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
         self.api_client.delete_warehouse(warehouse_name)
 
         # Close all connections if any thread may be using the dropped warehouse.
-        # We must check both the logical target and the physical connection catalog
-        # (falling back to the configured default when either is neutral) because
         # Fabric validates the DATABASE= connection argument and raises
         # 'Authentication Failed' when it points at a non-existent warehouse.
+        # A thread that switched to this warehouse and lazily restored keeps its
+        # connection open on it, and a thread's logical target can still name it.
+        # Both are thread-local, so inspect the attributes of every thread, not
+        # only the calling one. Neutral values fall back to the configured default.
+        # The calling thread's current catalog is also checked because a thread with
+        # no attributes yet still resolves to the default warehouse.
+        # Closing resets every thread's catalog state, which is acceptable because
+        # warehouses are only dropped during janitor / environment cleanup.
         default_db = self._extra_config.get("database")
-        in_use = {
-            self.get_current_catalog() or default_db,
-            self._normalize_catalog(self._connected_catalog) or default_db,
-        }
-        if warehouse_name in in_use:
+        matched: t.List[str] = []
+        if self.get_current_catalog() == warehouse_name:
+            matched.append("current_catalog")
+        try:
+            for key in ("target_catalog", "connected_catalog"):
+                if any(
+                    (self._normalize_catalog(catalog) or default_db) == warehouse_name
+                    for catalog in self._connection_pool.get_all_attributes(key)
+                ):
+                    matched.append(key)
+        except RuntimeError:
+            # get_all_attributes iterates without a lock, so a thread starting up
+            # can resize the dict mid-iteration. Be conservative and close.
+            logger.info(
+                "Could not inspect all threads' catalog state; closing connections "
+                "after dropping Fabric warehouse '%s'",
+                warehouse_name,
+            )
+            matched.append("unknown")
+        if matched:
+            logger.info(
+                "Closing all connections after dropping Fabric warehouse '%s' (matched: %s)",
+                warehouse_name,
+                ", ".join(matched),
+            )
             self.close()
 
     def _get_current_catalog_for_set_catalog(self) -> t.Optional[str]:
