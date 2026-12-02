@@ -11,6 +11,11 @@ from sqlglot.optimizer import Scope, build_scope, qualify
 
 from sqlmesh.core.dialect import normalize_mapping_schema, normalize_model_name
 
+# infer_schema was removed from qualify() in SQLGlot >=30.14; pass it only when present.
+_lineage_qualify_extra_kwargs: t.Dict[str, t.Any] = (
+    {"infer_schema": True} if "infer_schema" in qualify.qualify.__code__.co_varnames else {}
+)
+
 if t.TYPE_CHECKING:
     from sqlmesh.core.context import Context
     from sqlmesh.core.model import Model
@@ -52,7 +57,7 @@ def lineage(
             query,
             dialect=model.dialect,
             schema=normalize_mapping_schema(model.mapping_schema, dialect=model.dialect),
-            **{"validate_qualify_columns": False, "infer_schema": True, **kwargs},
+            **{"validate_qualify_columns": False, **_lineage_qualify_extra_kwargs, **kwargs},
         )
 
         scope = build_scope(query)

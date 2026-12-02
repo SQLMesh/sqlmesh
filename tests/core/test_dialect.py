@@ -1640,3 +1640,38 @@ def test_extend_sqlglot_is_idempotent():
     assert parse_one("SELECT CAST(1 AS INT)").sql() == "SELECT CAST(1 AS INT)"
     # The class-level registries must not grow on repeated calls.
     assert Generator.UNWRAPPED_INTERVAL_VALUES == before
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for SQLGlot >=30.14.0 compatibility (Issue #5948, PR #5952)
+# ---------------------------------------------------------------------------
+
+
+def test_duckdb_safe_division_rendering():
+    """DuckDB safe-division: a / b must remain `a / b`, NOT `a / NULLIF(b, 0)`."""
+    sql = parse_one("SELECT a / b FROM t", read="duckdb").sql("duckdb")
+    assert "NULLIF" not in sql
+    assert "a / b" in sql or "a/b" in sql.replace(" ", "")
+
+
+def test_extend_sqlglot_at_sign_macro_postgres():
+    """In SQLGlot >=30.34, Postgres tokenises @ as AT_SIGN instead of PARAMETER.
+    SQLMesh must still treat @name as a macro variable."""
+    q = parse_one("SELECT @my_var FROM t", read="postgres")
+    assert "@my_var" in q.sql("postgres"), f"Expected @my_var in output, got: {q.sql('postgres')}"
+
+
+def test_extend_sqlglot_at_sign_macro_redshift():
+    """Same AT_SIGN→macro fix for Redshift."""
+    q = parse_one("SELECT @my_var FROM t", read="redshift")
+    assert "@my_var" in q.sql("redshift"), f"Expected @my_var, got: {q.sql('redshift')}"
+
+
+def test_snowflake_at_if_macro_copy_into():
+    """@IF(cond, COPY INTO …) with Snowflake dialect must parse without error."""
+    q = parse_one(
+        "@IF(TRUE, COPY INTO 's3://bucket/key.csv' FROM MY_TABLE FILE_FORMAT = (TYPE = CSV))",
+        read="snowflake",
+    )
+    sql = q.sql("snowflake")
+    assert sql.startswith("@IF(TRUE, COPY INTO"), f"Unexpected output: {sql}"
