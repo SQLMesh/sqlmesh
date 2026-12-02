@@ -105,6 +105,10 @@ def test_catalog_operations(ctx: TestContext):
         pytest.skip(
             f"Engine adapter {ctx.engine_adapter.dialect} doesn't support catalog operations"
         )
+    if ctx.dialect == "doris":
+        pytest.skip(
+            "Local Doris Docker only provisions the built-in 'internal' catalog; external catalogs require an external metastore."
+        )
 
     # use a unique name so that integration tests on cloud databases can run in parallel
     catalog_name = "testing" if not ctx.is_remote else ctx.add_test_suffix("testing")
@@ -164,7 +168,7 @@ def test_drop_schema_catalog(ctx: TestContext, caplog):
         )
 
     catalog_name = "testing" if not ctx.is_remote else ctx.add_test_suffix("testing")
-    if ctx.dialect == "bigquery":
+    if ctx.dialect in ("bigquery", "doris"):
         catalog_name = ctx.engine_adapter.get_current_catalog()
 
     catalog_name = normalize_identifiers(catalog_name, dialect=ctx.dialect).sql(dialect=ctx.dialect)
