@@ -2743,9 +2743,16 @@ class DorisConnectionConfig(ConnectionConfig):
         )
 
         def init(cursor: t.Any) -> None:
-            cursor.execute(f"SWITCH {catalog_sql}")
-            if db_sql:
-                cursor.execute(f"USE {db_sql}")
+            try:
+                cursor.execute(f"SWITCH {catalog_sql}")
+                if db_sql:
+                    cursor.execute(f"USE {db_sql}")
+            except Exception:
+                try:
+                    cursor.close()
+                except Exception:
+                    pass
+                raise
 
         return init
 

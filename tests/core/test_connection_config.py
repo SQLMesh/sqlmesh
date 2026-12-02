@@ -2690,3 +2690,9 @@ def test_doris_catalog(make_config):
     cursor = MagicMock()
     cat_and_db_cfg._cursor_init(cursor)
     assert cursor.execute.call_args_list == [call("SWITCH `iceberg`"), call("USE `analytics`")]
+
+    failing_cursor = MagicMock()
+    failing_cursor.execute.side_effect = [None, RuntimeError("Unknown database")]
+    with pytest.raises(RuntimeError, match="Unknown database"):
+        cat_and_db_cfg._cursor_init(failing_cursor)
+    failing_cursor.close.assert_called_once()

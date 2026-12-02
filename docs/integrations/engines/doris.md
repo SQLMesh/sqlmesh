@@ -130,7 +130,7 @@ WHERE event_date BETWEEN @start_ds AND @end_ds;
 
 SQLMesh supports three-part `catalog.database.table` identifiers on Apache Doris across both the built-in `internal` catalog and configured Doris external catalogs (such as Iceberg or Hive).
 
-- Set the optional `catalog` field on the Doris connection configuration to select the default catalog on connect (`SWITCH <catalog>`, followed by `USE <database>` if `database` is also configured). When `catalog` is omitted, Doris defaults to `internal`.
+- Set the optional `catalog` field on the Doris connection configuration to select the default catalog on connect (`SWITCH <catalog>`, followed by `USE <database>` if `database` is also configured). When `catalog` is omitted, Doris uses the server-selected default catalog (normally `internal`, or the user's `default_init_catalog` if configured in Doris 3.1+).
 - Reference external catalog tables directly in model queries (for example, `SELECT * FROM iceberg_catalog.raw.events`), or declare models targeting writable catalogs using a three-part `MODEL (name my_catalog.my_db.my_model, ...)`.
 - Write and DDL support in external catalogs depends on the underlying Doris catalog connector (for example, Iceberg/Hive catalogs vs. read-only JDBC/external catalogs).
 

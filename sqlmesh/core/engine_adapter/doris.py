@@ -477,48 +477,60 @@ class DorisEngineAdapter(MySQLEngineAdapter):
     ) -> None:
         if table.catalog and table.catalog.lower() != "internal":
             return
-        db_clause = (
-            f" FROM {exp.to_identifier(table.db).sql(dialect=self.dialect, identify=True)}"
-            if table.db
-            else ""
-        )
-        table_literal = exp.Literal.string(table.name).sql(dialect=self.dialect)
-        status_sql = (
-            f"SHOW ALTER TABLE COLUMN{db_clause} "
-            f"WHERE TableName = {table_literal} ORDER BY CreateTime DESC LIMIT 1"
-        )
-        deadline = time.monotonic() + timeout_seconds
 
-        while True:
-            self.execute(status_sql)
-            row = self.cursor.fetchone()
-            if not row:
-                return
+        restore_catalog: t.Optional[str] = None
+        if table.catalog:
+            current_catalog = self.get_current_catalog()
+            if current_catalog and current_catalog.lower() != "internal":
+                self.set_current_catalog("internal")
+                restore_catalog = current_catalog
 
-            columns = [d[0].lower() for d in (self.cursor.description or []) if d]
-            if "state" in columns:
-                state_idx = columns.index("state")
-                msg_idx = columns.index("msg") if "msg" in columns else None
-            elif len(row) > 9:
-                state_idx = 9
-                msg_idx = 10 if len(row) > 10 else None
-            else:
-                return
+        try:
+            db_clause = (
+                f" FROM {exp.to_identifier(table.db).sql(dialect=self.dialect, identify=True)}"
+                if table.db
+                else ""
+            )
+            table_literal = exp.Literal.string(table.name).sql(dialect=self.dialect)
+            status_sql = (
+                f"SHOW ALTER TABLE COLUMN{db_clause} "
+                f"WHERE TableName = {table_literal} ORDER BY CreateTime DESC LIMIT 1"
+            )
+            deadline = time.monotonic() + timeout_seconds
 
-            state = str(row[state_idx]).upper()
-            if state == "FINISHED":
-                return
-            if state == "CANCELLED":
-                msg = row[msg_idx] if msg_idx is not None else ""
-                raise SQLMeshError(
-                    f"Doris schema change on table '{table.sql(dialect=self.dialect)}' was cancelled: {msg}"
-                )
-            if time.monotonic() >= deadline:
-                raise SQLMeshError(
-                    f"Timed out waiting for Doris schema change on table '{table.sql(dialect=self.dialect)}' "
-                    f"(last state: {state})."
-                )
-            time.sleep(poll_interval)
+            while True:
+                self.execute(status_sql)
+                row = self.cursor.fetchone()
+                if not row:
+                    return
+
+                columns = [d[0].lower() for d in (self.cursor.description or []) if d]
+                if "state" in columns:
+                    state_idx = columns.index("state")
+                    msg_idx = columns.index("msg") if "msg" in columns else None
+                elif len(row) > 9:
+                    state_idx = 9
+                    msg_idx = 10 if len(row) > 10 else None
+                else:
+                    return
+
+                state = str(row[state_idx]).upper()
+                if state == "FINISHED":
+                    return
+                if state == "CANCELLED":
+                    msg = row[msg_idx] if msg_idx is not None else ""
+                    raise SQLMeshError(
+                        f"Doris schema change on table '{table.sql(dialect=self.dialect)}' was cancelled: {msg}"
+                    )
+                if time.monotonic() >= deadline:
+                    raise SQLMeshError(
+                        f"Timed out waiting for Doris schema change on table '{table.sql(dialect=self.dialect)}' "
+                        f"(last state: {state})."
+                    )
+                time.sleep(poll_interval)
+        finally:
+            if restore_catalog is not None:
+                self.set_current_catalog(restore_catalog)
 
     def _extract_key_spec(
         self, table_properties: t.Mapping[str, t.Any]

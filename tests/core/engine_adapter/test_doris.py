@@ -479,7 +479,7 @@ def test_catalog_qualified_ddl_and_schema_change_wait(
     adapter.alter_table(ext_ops)
 
     adapter.cursor.description = [("JobId",), ("State",), ("Msg",)]
-    adapter.cursor.fetchone.return_value = ("1", "FINISHED", "")
+    adapter.cursor.fetchone.side_effect = [("internal",), ("1", "FINISHED", "")]
     mocker.patch("sqlmesh.core.engine_adapter.doris.time.sleep")
     int_ops = adapter.schema_differ.compare_columns(
         "internal.analytics.events", {"id": int_t}, {"id": int_t, "c": int_t}
@@ -491,5 +491,43 @@ def test_catalog_qualified_ddl_and_schema_change_wait(
         "ALTER TABLE `internal`.`analytics`.`old_t` RENAME `new_t`",
         "ALTER TABLE `iceberg`.`analytics`.`events` ADD COLUMN `c` INT",
         "ALTER TABLE `internal`.`analytics`.`events` ADD COLUMN `c` INT",
+        "SELECT CURRENT_CATALOG()",
         "SHOW ALTER TABLE COLUMN FROM `analytics` WHERE TableName = 'events' ORDER BY CreateTime DESC LIMIT 1",
+    ]
+
+
+def test_alter_table_switches_to_internal_and_restores_external_catalog(
+    make_mocked_engine_adapter: t.Callable,
+):
+    adapter = make_mocked_engine_adapter(DorisEngineAdapter)
+    adapter.cursor.description = [("JobId",), ("State",), ("Msg",)]
+    adapter.cursor.fetchone.side_effect = [("iceberg",), ("1", "FINISHED", "")]
+
+    int_t = exp.DataType.build("INT")
+    ops = adapter.schema_differ.compare_columns(
+        "internal.analytics.events", {"id": int_t}, {"id": int_t, "c": int_t}
+    )
+    adapter.alter_table(ops)
+
+    assert to_sql_calls(adapter) == [
+        "ALTER TABLE `internal`.`analytics`.`events` ADD COLUMN `c` INT",
+        "SELECT CURRENT_CATALOG()",
+        "SWITCH `internal`",
+        "SHOW ALTER TABLE COLUMN FROM `analytics` WHERE TableName = 'events' ORDER BY CreateTime DESC LIMIT 1",
+        "SWITCH `iceberg`",
+    ]
+
+    failing_adapter = make_mocked_engine_adapter(DorisEngineAdapter)
+    failing_adapter.cursor.description = [("JobId",), ("State",), ("Msg",)]
+    failing_adapter.cursor.fetchone.side_effect = [("iceberg",), ("1", "CANCELLED", "incompatible")]
+
+    with pytest.raises(SQLMeshError, match="cancelled"):
+        failing_adapter.alter_table(ops)
+
+    assert to_sql_calls(failing_adapter) == [
+        "ALTER TABLE `internal`.`analytics`.`events` ADD COLUMN `c` INT",
+        "SELECT CURRENT_CATALOG()",
+        "SWITCH `internal`",
+        "SHOW ALTER TABLE COLUMN FROM `analytics` WHERE TableName = 'events' ORDER BY CreateTime DESC LIMIT 1",
+        "SWITCH `iceberg`",
     ]
