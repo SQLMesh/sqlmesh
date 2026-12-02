@@ -320,7 +320,11 @@ class TableAlterChangeClusterKeyOperation(TableAlterClusterByOperation):
 
     @property
     def _alter_actions(self) -> t.List[exp.Expr]:
-        return [exp.Cluster(expressions=self.cluster_key_expressions)]
+        # Use ClusterProperty rather than Cluster so that the ALTER TABLE action
+        # (a) always adds the required parentheses around the key columns, and
+        # (b) does not emit a spurious leading space that would result in double
+        #     spaces when concatenated with the ALTER TABLE prefix in SQLGlot >=30.14.
+        return [exp.ClusterProperty(expressions=self.cluster_key_expressions)]
 
     @property
     def cluster_key_expressions(self) -> t.List[exp.Expr]:
