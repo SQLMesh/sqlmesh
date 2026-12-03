@@ -1,5 +1,6 @@
 # type: ignore
 
+import threading
 import typing as t
 
 import pandas as pd  # noqa: TID253
@@ -732,3 +733,165 @@ def test_drop_data_object_default_catalog_reconnects_when_connected_elsewhere(
     assert adapter.get_current_catalog() == "planning"
     assert close.call_count == 2
     assert "DROP VIEW IF EXISTS [dbo].[v];" in to_sql_calls(adapter)
+
+
+@pytest.mark.parametrize("restore_to_default", [False, True])
+def test_drop_catalog_closes_connections_held_by_other_threads(
+    make_mocked_engine_adapter: t.Callable,
+    mocker: MockerFixture,
+    restore_to_default: bool,
+):
+    """Another thread's connection or target on the dropped warehouse must not survive."""
+    adapter = make_mocked_engine_adapter(
+        FabricEngineAdapter,
+        default_catalog="core",
+        database="core",
+        multithreaded=True,
+    )
+    pool = adapter._connection_pool
+
+    def worker() -> None:
+        pool.get()
+        adapter.set_current_catalog("core__dev")
+        if restore_to_default:
+            # Lazy restore: target goes back to default, connection stays on core__dev.
+            adapter.set_current_catalog(None)
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+    assert "core__dev" in pool.get_all_attributes("connected_catalog")
+
+    # The calling thread is on the default catalog and does not reference core__dev.
+    assert adapter._connected_catalog is None
+    assert adapter.get_current_catalog() == "core"
+
+    api_client = mocker.MagicMock()
+    pool.set_attribute("api_client", api_client)
+    adapter._drop_catalog(exp.to_identifier("core__dev"))
+
+    api_client.delete_warehouse.assert_called_once_with("core__dev")
+    assert "core__dev" not in pool.get_all_attributes("connected_catalog")
+    assert "core__dev" not in pool.get_all_attributes("target_catalog")
+
+
+def test_drop_catalog_keeps_connections_when_unreferenced(
+    make_mocked_engine_adapter: t.Callable,
+    mocker: MockerFixture,
+):
+    adapter = make_mocked_engine_adapter(
+        FabricEngineAdapter,
+        default_catalog="core",
+        database="core",
+        multithreaded=True,
+    )
+    pool = adapter._connection_pool
+
+    def worker() -> None:
+        pool.get()
+        adapter.set_current_catalog("planning")
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+
+    pool.set_attribute("api_client", mocker.MagicMock())
+    close_all_spy = mocker.spy(pool, "close_all")
+
+    adapter._drop_catalog(exp.to_identifier("core__dev"))
+
+    close_all_spy.assert_not_called()
+    assert "planning" in pool.get_all_attributes("connected_catalog")
+
+
+def test_drop_catalog_clears_target_only_state_of_other_threads(mocker: MockerFixture):
+    """A dead thread whose target names the dropped warehouse must not leak into new connections."""
+    targets: t.List[t.Optional[str]] = []
+
+    def factory(*args: t.Any, **kwargs: t.Any) -> t.Any:
+        targets.append(kwargs.get("target_catalog"))
+        return mocker.NonCallableMock()
+
+    adapter = FabricEngineAdapter(
+        factory,
+        dialect="fabric",
+        default_catalog="core",
+        database="core",
+        multithreaded=True,
+    )
+    pool = adapter._connection_pool
+
+    def worker() -> None:
+        # Switching closes this thread's connection and leaves only the target set.
+        adapter.set_current_catalog("core__dev")
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+    assert "core__dev" in pool.get_all_attributes("target_catalog")
+
+    pool.set_attribute("api_client", mocker.MagicMock())
+    adapter._drop_catalog(exp.to_identifier("core__dev"))
+
+    assert "core__dev" not in pool.get_all_attributes("target_catalog")
+    assert "core__dev" not in pool.get_all_attributes("connected_catalog")
+
+    targets.clear()
+    pool.get()
+    assert targets == [None]
+
+
+def test_drop_catalog_of_default_warehouse_closes_for_fresh_thread(
+    make_mocked_engine_adapter: t.Callable,
+    mocker: MockerFixture,
+):
+    adapter = make_mocked_engine_adapter(
+        FabricEngineAdapter,
+        default_catalog="core",
+        database="core",
+        multithreaded=True,
+    )
+    pool = adapter._connection_pool
+    pool.set_attribute("api_client", mocker.MagicMock())
+    close_all_spy = mocker.spy(pool, "close_all")
+
+    adapter._drop_catalog(exp.to_identifier("core"))
+
+    assert close_all_spy.call_count == 1
+
+
+def test_drop_catalog_closes_when_thread_state_cannot_be_inspected(
+    make_mocked_engine_adapter: t.Callable,
+    mocker: MockerFixture,
+):
+    adapter = make_mocked_engine_adapter(
+        FabricEngineAdapter,
+        default_catalog="core",
+        database="core",
+        multithreaded=True,
+    )
+    pool = adapter._connection_pool
+    pool.set_attribute("api_client", mocker.MagicMock())
+    mocker.patch.object(
+        pool, "get_all_attributes", side_effect=RuntimeError("dictionary changed size")
+    )
+    close_all_spy = mocker.spy(pool, "close_all")
+
+    adapter._drop_catalog(exp.to_identifier("core__dev"))
+
+    assert close_all_spy.call_count == 1
+
+
+def test_connection_factory_failure_logs_target_warehouse(caplog: pytest.LogCaptureFixture):
+    def factory(*args: t.Any, **kwargs: t.Any) -> t.Any:
+        raise RuntimeError("boom")
+
+    adapter = FabricEngineAdapter(
+        factory, dialect="fabric", default_catalog="core", database="core"
+    )
+    adapter._target_catalog = "core__dev"
+
+    with caplog.at_level("WARNING"), pytest.raises(RuntimeError, match="boom"):
+        adapter._connection_pool.get()
+
+    assert "core__dev" in caplog.text
