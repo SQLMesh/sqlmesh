@@ -23,6 +23,10 @@ from sqlmesh.utils import random_id
 
 logger = logging.getLogger(__name__)
 
+if t.TYPE_CHECKING:
+    from sqlmesh.core._typing import TableName
+    from sqlmesh.core.engine_adapter._typing import QueryOrDF
+
 
 class FabricEngineAdapter(MSSQLEngineAdapter):
     """
@@ -304,6 +308,42 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
         if catalog is not None:
             # Closing the pool clears the catalog attributes used to open the next connection.
             self._target_catalog = self._connected_catalog = self._normalize_catalog(catalog)
+
+    @contextlib.contextmanager
+    def temp_table(
+        self,
+        query_or_df: QueryOrDF,
+        name: TableName = "diff",
+        target_columns_to_types: t.Optional[t.Dict[str, exp.DataType]] = None,
+        source_columns: t.Optional[t.List[str]] = None,
+        **kwargs: t.Any,
+    ) -> t.Iterator[exp.Table]:
+        # @set_catalog strips the warehouse from names before calling methods such as
+        # replace_query(), which copies a self-referencing SCD2 target into a temp table.
+        # The base method would qualify that name with the default warehouse instead of the
+        # one the caller selected, reading the wrong table and reconnecting mid-transaction.
+        table = exp.to_table(name)
+        selected_catalog = self._normalize_catalog(self._target_catalog)
+        if table.db and not table.catalog and selected_catalog:
+            # Copy: the base method sets the catalog in place on the caller's expression.
+            table = table.copy()
+            table.set("catalog", exp.to_identifier(selected_catalog))
+            name = table
+
+        # Open the base method's transaction on the scratch table's warehouse, so a
+        # pre-ping reconnect lands there rather than on the default warehouse.
+        scratch_catalog = (table.catalog or self.default_catalog) if table.db else None
+        with (
+            self.transaction(catalog=scratch_catalog),
+            super().temp_table(
+                query_or_df,
+                name=name,
+                target_columns_to_types=target_columns_to_types,
+                source_columns=source_columns,
+                **kwargs,
+            ) as temp_table,
+        ):
+            yield temp_table
 
     def _get_data_objects(
         self, schema_name: t.Union[str, exp.Table], object_names: t.Optional[t.Set[str]] = None
