@@ -1,9 +1,15 @@
+import re
+import typing as t
+
 import pytest
 from pathlib import Path
+from sqlglot.errors import TokenError
 from sqlmesh.cli.project_init import init_example_project
 from sqlmesh.core.config import Config, ModelDefaultsConfig
 from sqlmesh.core.context import Context
+from sqlmesh.core.macros import macro
 from sqlmesh.utils.errors import ConfigError
+from sqlmesh.utils.jinja import MacroExtractor
 
 
 @pytest.fixture
@@ -201,3 +207,55 @@ def my_model(context, **kwargs):
     assert model.description == "model_payload_a"
     path_b.write_text(model_payload_b)
     context.load()  # raise no error to duplicate key if the functions are identical (by registry class_method)
+
+
+def _write_macro_project(path: Path, macro_files: t.Dict[str, str]) -> Path:
+    (path / "models").mkdir(parents=True)
+    (path / "macros").mkdir()
+    (path / "models" / "m.sql").write_text("MODEL (name s.m, kind FULL);\nSELECT 1 AS v")
+    for name, contents in macro_files.items():
+        (path / "macros" / name).write_text(contents)
+    return path
+
+
+@pytest.mark.registry_isolation
+def test_failed_macro_load_restores_registry(tmp_path: Path) -> None:
+    config = Config(model_defaults=ModelDefaultsConfig(dialect="duckdb"))
+    macro_def = "from sqlmesh import macro\n\n@macro()\ndef leaked(evaluator):\n    {}\n"
+    registry_before = macro.get_registry()
+    try:
+        project_1 = _write_macro_project(
+            tmp_path / "p1",
+            {"a.py": macro_def.format("return 1"), "b.py": "raise RuntimeError('boom')\n"},
+        )
+        with pytest.raises(RuntimeError, match="boom"):
+            Context(paths=project_1, config=config)
+        assert "leaked" not in macro.get_registry()
+
+        # Different bytecode, so a leaked registration would raise a duplicate name error.
+        project_2 = _write_macro_project(
+            tmp_path / "p2", {"a.py": macro_def.format("x = evaluator\n    return str(x)")}
+        )
+        Context(paths=project_2, config=config)
+    finally:
+        macro.set_registry(registry_before)
+
+
+def test_untokenizable_macro_file_raises_config_error(tmp_path: Path) -> None:
+    contents = "SELECT 'unterminated"
+    registry_before = macro.get_registry()
+    project = _write_macro_project(tmp_path / "p", {"x.sql": contents})
+    config = Config(model_defaults=ModelDefaultsConfig(dialect="duckdb"))
+
+    try:
+        rel = re.escape(str(Path("macros") / "x.sql"))
+        with pytest.raises(ConfigError, match=f"Failed to load macro file {rel}") as exc:
+            Context(paths=project, config=config)
+        assert exc.value.location == project / "macros" / "x.sql"
+        assert set(macro.get_registry()) == set(registry_before)
+    finally:
+        macro.set_registry(registry_before)
+
+    # The extractor itself is intentionally unchanged.
+    with pytest.raises(TokenError):
+        MacroExtractor().extract(contents)
