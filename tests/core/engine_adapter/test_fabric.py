@@ -26,11 +26,9 @@ def adapter(make_mocked_engine_adapter: t.Callable) -> FabricEngineAdapter:
 
 
 @pytest.fixture(autouse=True)
-def _reset_dropped_warehouses() -> t.Iterator[None]:
-    # The drop timestamps are process-wide, so keep them from leaking between tests.
-    fabric_module._dropped_warehouses.clear()
-    yield
-    fabric_module._dropped_warehouses.clear()
+def _reset_last_warehouse_drop(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The timestamp is process-wide, so keep it from leaking between tests.
+    monkeypatch.setattr(fabric_module, "_last_warehouse_drop", None)
 
 
 @pytest.fixture
@@ -918,17 +916,18 @@ def _adapter_with_factory(factory: t.Callable) -> FabricEngineAdapter:
     return FabricEngineAdapter(factory, dialect="fabric", default_catalog="core", database="core")
 
 
-def _drop_warehouse(name: str, mocker: MockerFixture) -> None:
-    dropper = _adapter_with_factory(mocker.MagicMock())
-    dropper._connection_pool.set_attribute("api_client", mocker.MagicMock())
-    dropper._drop_catalog(exp.to_identifier(name))
+def _drop_warehouse(client: FabricHttpClient, mocker: MockerFixture) -> None:
+    client.session.get.return_value = _warehouses_response(mocker, ("core__dev", "id"))
+    client.session.delete.return_value = _delete_response(mocker, 200)
+    client.delete_warehouse("core__dev")
 
 
 def test_login_rejection_is_retried_after_recent_drop_from_another_adapter(
+    fabric_http_client: FabricHttpClient,
     mocker: MockerFixture,
 ):
     sleep = mocker.patch("time.sleep")
-    _drop_warehouse("core__dev", mocker)
+    _drop_warehouse(fabric_http_client, mocker)
     factory = mocker.MagicMock(side_effect=[LOGIN_REJECTED, LOGIN_REJECTED, "connection"])
     adapter = _adapter_with_factory(factory)
 
@@ -949,9 +948,11 @@ def test_login_rejection_is_not_retried_without_recent_drop(mocker: MockerFixtur
     sleep.assert_not_called()
 
 
-def test_login_rejection_is_not_retried_after_drop_expires(mocker: MockerFixture):
+def test_login_rejection_is_not_retried_after_drop_expires(
+    fabric_http_client: FabricHttpClient, mocker: MockerFixture
+):
     mocker.patch("time.sleep")
-    _drop_warehouse("core__dev", mocker)
+    _drop_warehouse(fabric_http_client, mocker)
     mocker.patch("time.monotonic", return_value=time.monotonic() + 3600)
     factory = mocker.MagicMock(side_effect=LOGIN_REJECTED)
     adapter = _adapter_with_factory(factory)
@@ -962,9 +963,11 @@ def test_login_rejection_is_not_retried_after_drop_expires(mocker: MockerFixture
     assert factory.call_count == 1
 
 
-def test_other_connection_errors_are_not_retried_after_drop(mocker: MockerFixture):
+def test_other_connection_errors_are_not_retried_after_drop(
+    fabric_http_client: FabricHttpClient, mocker: MockerFixture
+):
     sleep = mocker.patch("time.sleep")
-    _drop_warehouse("core__dev", mocker)
+    _drop_warehouse(fabric_http_client, mocker)
     factory = mocker.MagicMock(side_effect=RuntimeError("network unreachable"))
     adapter = _adapter_with_factory(factory)
 
@@ -975,17 +978,13 @@ def test_other_connection_errors_are_not_retried_after_drop(mocker: MockerFixtur
     sleep.assert_not_called()
 
 
-def test_login_to_dropped_warehouse_is_not_retried_but_recreated_one_is(mocker: MockerFixture):
+def test_login_rejection_is_retried_after_dropped_warehouse_is_recreated(
+    fabric_http_client: FabricHttpClient, mocker: MockerFixture
+):
     mocker.patch("time.sleep")
-    _drop_warehouse("core__dev", mocker)
+    _drop_warehouse(fabric_http_client, mocker)
     factory = mocker.MagicMock(side_effect=[LOGIN_REJECTED, "connection"])
     adapter = _adapter_with_factory(factory)
-    adapter._target_catalog = "core__dev"
-
-    with pytest.raises(RuntimeError, match="18456"):
-        adapter._connection_pool.get()
-    assert factory.call_count == 1
-
     adapter._connection_pool.set_attribute("api_client", mocker.MagicMock())
     adapter._create_catalog(exp.to_identifier("core__dev"))
 
@@ -993,28 +992,25 @@ def test_login_to_dropped_warehouse_is_not_retried_but_recreated_one_is(mocker: 
     assert factory.call_count == 2
 
 
-def test_default_warehouse_login_is_retried_after_other_drop_but_not_its_own(
-    mocker: MockerFixture,
+def test_login_rejection_is_not_retried_when_there_was_no_warehouse_to_drop(
+    fabric_http_client: FabricHttpClient, mocker: MockerFixture
 ):
-    mocker.patch("time.sleep")
-    _drop_warehouse("core__dev", mocker)
-    factory = mocker.MagicMock(side_effect=[LOGIN_REJECTED, "connection"])
-    adapter = _adapter_with_factory(factory)
-    assert adapter._connection_pool.get() == "connection"
-
-    _drop_warehouse("core", mocker)
+    fabric_http_client.session.get.return_value = _warehouses_response(mocker)
+    fabric_http_client.delete_warehouse("core__dev")
     factory = mocker.MagicMock(side_effect=LOGIN_REJECTED)
     adapter = _adapter_with_factory(factory)
+
     with pytest.raises(RuntimeError, match="18456"):
         adapter._connection_pool.get()
+
     assert factory.call_count == 1
 
 
 def test_login_rejection_is_raised_when_retries_run_out(
-    mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+    fabric_http_client: FabricHttpClient, mocker: MockerFixture, caplog: pytest.LogCaptureFixture
 ):
     mocker.patch("time.sleep")
-    _drop_warehouse("core__dev", mocker)
+    _drop_warehouse(fabric_http_client, mocker)
     factory = mocker.MagicMock(side_effect=LOGIN_REJECTED)
     adapter = _adapter_with_factory(factory)
     adapter._target_catalog = "other"

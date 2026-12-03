@@ -30,22 +30,20 @@ from sqlmesh.utils import random_id
 logger = logging.getLogger(__name__)
 
 
-# Warehouse name -> time.monotonic() of its deletion, shared by all adapters in the process.
-_dropped_warehouses: t.Dict[str, float] = {}
+# time.monotonic() of the last warehouse deletion by any adapter in this process.
+_last_warehouse_drop: t.Optional[float] = None
 # Fabric rejects new logins to other warehouses for a short while after a delete.
 _LOGIN_RETRY_WINDOW_SECONDS = 120
 _DELETE_ATTEMPTS = 5
 _DELETE_RETRY_WAIT_SECONDS = 5
 
 
-def _login_retryable(error: BaseException, warehouse: str) -> bool:
+def _login_retryable(error: BaseException) -> bool:
     # Match on text, since pyodbc and mssql-python raise different exception classes.
-    if "18456" not in str(error) or warehouse in _dropped_warehouses:
-        return False
-    now = time.monotonic()
-    return any(
-        now - dropped_at < _LOGIN_RETRY_WINDOW_SECONDS
-        for dropped_at in list(_dropped_warehouses.values())
+    return (
+        "18456" in str(error)
+        and _last_warehouse_drop is not None
+        and time.monotonic() - _last_warehouse_drop < _LOGIN_RETRY_WINDOW_SECONDS
     )
 
 
@@ -73,13 +71,12 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
 
             def connection_factory(*args: t.Any, **kwargs: t.Any) -> t.Any:
                 target_catalog = self._target_catalog
-                warehouse = self._catalog_state_label(target_catalog)
                 try:
                     # Retries only apply right after this process dropped a warehouse,
                     # so bad credentials still fail on the first attempt. Keep the total wait
                     # short (about 30 seconds), because the pool holds its lock meanwhile.
                     for attempt in Retrying(
-                        retry=retry_if_exception(lambda e: _login_retryable(e, warehouse)),
+                        retry=retry_if_exception(_login_retryable),
                         wait=wait_exponential(multiplier=2, max=15),
                         stop=stop_after_attempt(5),
                         reraise=True,
@@ -90,7 +87,8 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
                             )
                 except Exception:
                     logger.warning(
-                        "Failed to create Fabric connection to warehouse '%s'", warehouse
+                        "Failed to create Fabric connection to warehouse '%s'",
+                        self._catalog_state_label(target_catalog),
                     )
                     raise
 
@@ -181,7 +179,6 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
         logger.info(f"Creating Fabric warehouse: {warehouse_name}")
 
         self.api_client.create_warehouse(warehouse_name)
-        _dropped_warehouses.pop(warehouse_name, None)
 
     def _drop_catalog(self, catalog_name: exp.Identifier) -> None:
         """Drop a catalog (warehouse) in Microsoft Fabric via REST API."""
@@ -189,7 +186,6 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
 
         logger.info(f"Deleting Fabric warehouse: {warehouse_name}")
         self.api_client.delete_warehouse(warehouse_name)
-        _dropped_warehouses[warehouse_name] = time.monotonic()
 
         # Close all connections if any thread may be using the dropped warehouse.
         # Fabric validates the DATABASE= connection argument and raises
@@ -559,6 +555,8 @@ class FabricHttpClient:
 
     def delete_warehouse(self, warehouse_name: str, if_exists: bool = True) -> None:
         """Drop a catalog (warehouse) in Microsoft Fabric via REST API."""
+        global _last_warehouse_drop
+
         logger.info(f"Deleting Fabric warehouse: {warehouse_name}")
 
         # TODO: handle continuationUri for pagination, ref: https://learn.microsoft.com/en-us/rest/api/fabric/warehouse/items/list-warehouses?tabs=HTTP#warehouses
@@ -594,6 +592,7 @@ class FabricHttpClient:
                 if response.status_code == 404:
                     continue
                 response.raise_for_status()
+                _last_warehouse_drop = time.monotonic()
                 logger.info(
                     f"Successfully deleted Fabric warehouse: {warehouse_name} (status: {response.status_code})"
                 )
