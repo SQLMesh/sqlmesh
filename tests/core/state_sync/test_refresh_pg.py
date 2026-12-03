@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
+import time
+import os
 import pytest
 from sqlmesh.core.config import Config, load_config_from_paths
 from sqlmesh.core.dialect import parse_one
@@ -28,7 +30,10 @@ def refresh_state(tmp_path):
         personal_paths=[],
         variables={"tmp_path": str(tmp_path)},
     )
-    adapter = config.gateways["inttest_postgres"].connection.create_engine_adapter()
+    connection = config.gateways["inttest_postgres"].connection
+    connection.port = int(os.getenv("SQLMESH_TEST_POSTGRES_PORT", connection.port))
+    connection.host = os.getenv("SQLMESH_TEST_POSTGRES_HOST", connection.host)
+    adapter = connection.create_engine_adapter()
     schema = "refresh_" + random_id()
     state = EngineAdapterStateSync(adapter, schema=schema, cache_dir=tmp_path)
     state.migrate()
@@ -95,9 +100,13 @@ def test_pending_backward_repair(refresh_state, mocker):
 def test_owner_refusal(refresh_state):
     state, snapshot = refresh_state
     state.add_interval(snapshot, "2026-11-05", "2026-11-05")
+    connection = state.engine_adapter._connection_pool.get()
     with state.engine_adapter.transaction():
         with pytest.raises(SQLMeshError, match="caller-owned"):
             state.invalidate_interval_for_refresh(snapshot, DAY)
+        assert state.engine_adapter._connection_pool.get() is connection
+        assert state.engine_adapter._connection_pool.is_transaction_active
+        assert not connection.closed
     connection = state.engine_adapter._connection_pool.get()
     connection.autocommit = False
     connection.cursor().execute("SELECT 1")
@@ -106,24 +115,62 @@ def test_owner_refusal(refresh_state):
     assert connection.get_transaction_status() == 2
     connection.rollback()
     connection.autocommit = True
+    connection.cursor().execute("BEGIN; SELECT 1")
+    with pytest.raises(SQLMeshError, match="caller-owned"):
+        state.invalidate_interval_for_refresh(snapshot, DAY)
+    assert state.engine_adapter._connection_pool.get() is connection
+    assert not connection.closed and connection.get_transaction_status() == 2
+    connection.rollback()
     assert read(state, snapshot).intervals == [DAY]
 
 
-def test_commit_failure(refresh_state, mocker):
+@pytest.mark.parametrize("lost_ack", [False, True])
+def test_commit_failure(refresh_state, mocker, lost_ack):
     state, snapshot = refresh_state
     state.add_interval(snapshot, "2026-11-05", "2026-11-05")
     pool = state.engine_adapter._connection_pool
-    original = pool.commit
+    connection = pool.get()
+    commit = pool._do_commit
+    error = RuntimeError("commit failed")
 
     def fail():
-        pool.rollback()
-        raise RuntimeError("commit failed")
+        if lost_ack:
+            commit()
+        raise error
 
-    mocker.patch.object(pool, "commit", side_effect=fail)
-    with pytest.raises(RuntimeError, match="commit failed"):
+    patch = mocker.patch.object(pool, "_do_commit", side_effect=fail)
+    with pytest.raises(RuntimeError) as raised:
         state.invalidate_interval_for_refresh(snapshot, DAY)
-    mocker.patch.object(pool, "commit", side_effect=original)
-    assert read(state, snapshot).intervals == [DAY]
+    assert raised.value is error
+    mocker.stop(patch)
+    # This independent session must acquire the exact writer lock without waiting.
+    observer = state.engine_adapter._connection_pool._connection_factory()
+    try:
+        observer.cursor().execute("SET lock_timeout = '500ms'")
+        observer.cursor().execute("BEGIN")
+        observer.cursor().execute(
+            f"LOCK TABLE {state.interval_state.intervals_table.sql(dialect='postgres')} "
+            "IN SHARE ROW EXCLUSIVE MODE"
+        )
+        observer.rollback()
+    finally:
+        observer.close()
+    assert connection.closed
+    assert pool.get() is not connection
+    assert read(state, snapshot).intervals == ([] if lost_ack else [DAY])
+    state.invalidate_interval_for_refresh(snapshot, DAY)
+    assert read(state, snapshot).intervals == []
+
+
+def test_closed_cached_connection(refresh_state):
+    state, snapshot = refresh_state
+    state.add_interval(snapshot, "2026-11-05", "2026-11-05")
+    pool = state.engine_adapter._connection_pool
+    connection = pool.get()
+    connection.close()
+    state.invalidate_interval_for_refresh(snapshot, DAY)
+    assert pool.get() is not connection
+    assert read(state, snapshot).intervals == []
 
 
 def test_shared_cache(refresh_state):
@@ -149,26 +196,58 @@ def test_shared_cache(refresh_state):
 def test_compaction_lock_before_read(refresh_state, mocker):
     state, snapshot = refresh_state
     state.add_interval(snapshot, "2026-11-05", "2026-11-05")
-    captured, release = Event(), Event()
+    captured, release, candidate_ready = Event(), Event(), Event()
+    pids = {}
     push = state.interval_state._push_snapshot_intervals
 
     def paused(*args, **kwargs):
+        pids["compactor"] = state.engine_adapter._connection_pool.get().get_backend_pid()
         captured.set()
         assert release.wait(10)
         return push(*args, **kwargs)
 
+    def invalidate():
+        pids["candidate"] = state.engine_adapter._connection_pool.get().get_backend_pid()
+        candidate_ready.set()
+        state.invalidate_interval_for_refresh(snapshot, DAY)
+
     mocker.patch.object(state.interval_state, "_push_snapshot_intervals", side_effect=paused)
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        compact = executor.submit(state.compact_intervals)
-        assert captured.wait(10)
-        invalidation = executor.submit(state.invalidate_interval_for_refresh, snapshot, DAY)
-        try:
-            with pytest.raises(TimeoutError):
-                invalidation.result(timeout=0.1)
-        finally:
-            release.set()
-        compact.result(timeout=10)
-        invalidation.result(timeout=10)
+    observer = state.engine_adapter._connection_pool._connection_factory()
+    observer.autocommit = True
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            compact = executor.submit(state.compact_intervals)
+            try:
+                assert captured.wait(5)
+                invalidation = executor.submit(invalidate)
+                assert candidate_ready.wait(5)
+                deadline = time.monotonic() + 3
+                waiting = False
+                with observer.cursor() as cursor:
+                    while time.monotonic() < deadline:
+                        cursor.execute(
+                            "SELECT EXISTS (SELECT 1 FROM pg_locks "
+                            "WHERE pid = %s AND relation = %s::regclass "
+                            "AND mode = 'ShareRowExclusiveLock' AND NOT granted "
+                            "AND %s = ANY(pg_blocking_pids(pid)))",
+                            (
+                                pids["candidate"],
+                                state.interval_state.intervals_table.sql(dialect="postgres"),
+                                pids["compactor"],
+                            ),
+                        )
+                        waiting = cursor.fetchone()[0]
+                        if waiting:
+                            break
+                        time.sleep(0.01)
+                assert waiting, "candidate never waited for the compactor's interval writer lock"
+            finally:
+                release.set()
+            compact.result(timeout=5)
+            invalidation.result(timeout=5)
+    finally:
+        observer.close()
+
     assert read(state, snapshot).intervals == []
 
 
@@ -301,21 +380,22 @@ def test_scheduler_denies_materialization_before_invalidation_ack(refresh_state,
     state.add_interval(snapshot, "2026-11-05", "2026-11-05")
     warehouse = create_engine_adapter(lambda: duckdb.connect(), "duckdb")
     evaluator = SnapshotEvaluator(warehouse)
+    adapter = evaluator.get_adapter(model.gateway)
+    adapter.create_schema("sqlmesh__repro")
+    adapter.create_table(snapshot.table_name(), model.columns_to_types_or_raise)
     materialize = mocker.patch.object(evaluator, "evaluate")
     scheduler = Scheduler([snapshot], evaluator, state, default_catalog=None)
     try:
         if failure in ("commit", "uncertain_ack"):
             pool = state.engine_adapter._connection_pool
-            commit = pool.commit
+            commit = pool._do_commit
 
             def fail_commit():
                 if failure == "uncertain_ack":
                     commit()
-                else:
-                    pool.rollback()
                 raise RuntimeError("failed invalidation commit acknowledgment")
 
-            mocker.patch.object(pool, "commit", side_effect=fail_commit)
+            mocker.patch.object(pool, "_do_commit", side_effect=fail_commit)
             with pytest.raises(RuntimeError, match="commit"):
                 scheduler.evaluate(
                     snapshot,
@@ -347,8 +427,9 @@ def test_scheduler_denies_materialization_before_invalidation_ack(refresh_state,
         evaluator.close()
 
 
+@pytest.mark.parametrize("restatement", ["none", "unrelated", "same_model"])
 def test_ordinary_run_repairs_failed_refresh_with_simulated_insert_failure(
-    refresh_state, tmp_path, mocker
+    refresh_state, tmp_path, mocker, restatement
 ):
     """Real PG state and native scheduler/evaluator; injected DuckDB INSERT failure."""
     import duckdb
@@ -406,12 +487,16 @@ def test_ordinary_run_repairs_failed_refresh_with_simulated_insert_failure(
     def rows(snapshot):
         return warehouse.fetchall(f"SELECT id FROM {snapshot.table_name()} ORDER BY id")
 
+    restatements = {}
+
     def run(cutoff):
         return scheduler.run(
             EnvironmentNamingInfo(name="prod"),
             start=to_timestamp("2026-11-01"),
             end=to_timestamp(cutoff),
             execution_time=to_timestamp(cutoff),
+            restatements=restatements,
+            selected_snapshots={upstream.name} if restatements else None,
         )
 
     try:
@@ -429,20 +514,25 @@ def test_ordinary_run_repairs_failed_refresh_with_simulated_insert_failure(
                     raise RuntimeError("simulated replacement INSERT failure after DELETE")
             return insert(adapter, table, query, *args, **kwargs)
 
+        if restatement == "unrelated":
+            restatements[downstream.snapshot_id] = DAY
+        elif restatement == "same_model":
+            # Even this same-model removal is only in memory until invalidation commits.
+            restatements[upstream.snapshot_id] = DAY
         failure = mocker.patch.object(type(warehouse), "_insert_append_query", new=fail_insert)
         assert run("2026-11-07") == CompletionStatus.FAILURE
         mocker.stop(failure)
+        restatements.clear()
         # A later batch succeeded, but must not certify the failed, previously covered date.
-        assert rows(upstream) == [(i,) for i in (1, 2, 3, 4, 6)]
-        assert read(state, upstream).intervals == [
-            (to_timestamp("2026-11-01"), DAY[0]),
-            (DAY[1], to_timestamp("2026-11-07")),
+        assert rows(upstream) == [
+            (i,) for i in ((1, 2, 3, 4) if restatement == "same_model" else (1, 2, 3, 4, 6))
         ]
+        expected = [(to_timestamp("2026-11-01"), DAY[0])]
+        if restatement != "same_model":
+            expected.append((DAY[1], to_timestamp("2026-11-07")))
+        assert read(state, upstream).intervals == expected
         state.compact_intervals()
-        assert read(state, upstream).intervals == [
-            (to_timestamp("2026-11-01"), DAY[0]),
-            (DAY[1], to_timestamp("2026-11-07")),
-        ]
+        assert read(state, upstream).intervals == expected
         mocker.patch.object(scheduler, "evaluate", side_effect=observe_evaluate)
         assert run("2026-11-07") == CompletionStatus.SUCCESS
         assert events[0] == upstream.snapshot_id
@@ -648,3 +738,326 @@ def test_allocator_cross_batch_shared_histories(refresh_state, mocker):
     hydrated = state.interval_state.get_snapshot_intervals(selected)
     assert all(not row.pending_restatement_intervals for row in hydrated)
     assert any(row.intervals == [DAY] for row in hydrated)
+
+
+@pytest.mark.parametrize(
+    "data_type,time_format,safe,physical_type",
+    [
+        ("DATE", None, False, None),
+        ("TIMESTAMP", None, True, None),
+        ("TEXT", "%Y-%m-%d", False, None),
+        ("BIGINT", "%Y%m%d", False, None),
+        ("DATE", None, False, "TIMESTAMP"),
+    ],
+)
+def test_hourly_physical_precision_preserves_morning(
+    refresh_state, tmp_path, mocker, data_type, time_format, safe, physical_type
+):
+    import duckdb
+    from sqlglot import exp
+    from sqlmesh.core.dialect import parse
+    from sqlmesh.core.model import load_sql_based_model
+    from sqlmesh.core.environment import EnvironmentNamingInfo
+    from sqlmesh.core.scheduler import Scheduler
+    from sqlmesh.core.snapshot.evaluator import SnapshotEvaluator
+    from sqlmesh.utils import CompletionStatus
+
+    state, _ = refresh_state
+    time_column = f"(ds, '{time_format}')" if time_format else "ds"
+    model = load_sql_based_model(
+        parse(
+            f"MODEL(name recovery.hourly, dialect duckdb, cron '@hourly', start '2026-11-07', "
+            f"kind INCREMENTAL_BY_TIME_RANGE(time_column {time_column}), "
+            f"columns(ds {data_type}, id INT)); SELECT ds, id FROM hourly_source"
+        )
+    )
+    snapshot = Snapshot.from_node(model, nodes={model.fqn: model}, version="hourly")
+    snapshot.change_category = SnapshotChangeCategory.BREAKING
+    state.push_snapshots([snapshot])
+    morning = (to_timestamp("2026-11-07"), to_timestamp("2026-11-07 12:00:00"))
+    state.add_interval(snapshot, *morning)
+    warehouse = create_engine_adapter(
+        lambda: duckdb.connect(str(tmp_path / "precision.db")), "duckdb"
+    )
+    evaluator = SnapshotEvaluator(warehouse)
+    scheduler = Scheduler([snapshot], evaluator, state, default_catalog=None)
+    try:
+        warehouse.create_schema("sqlmesh__recovery")
+        warehouse.create_table("hourly_source", model.columns_to_types_or_raise)
+        physical_columns = model.columns_to_types_or_raise.copy()
+        if physical_type:
+            physical_columns["ds"] = exp.DataType.build(physical_type)
+        warehouse.create_table(snapshot.table_name(), physical_columns)
+        ds = model.convert_to_time_column("2026-11-07 06:00:00").sql(dialect="duckdb")
+        for table in ("hourly_source", snapshot.table_name()):
+            warehouse.execute(f"INSERT INTO {table} VALUES ({ds}, 5)")
+        insert = mocker.patch.object(
+            type(warehouse), "_insert_append_query", side_effect=RuntimeError("replacement failed")
+        )
+        result = scheduler.run(
+            EnvironmentNamingInfo(name="prod"),
+            start=morning[0],
+            end=to_timestamp("2026-11-07 18:00:00"),
+            execution_time=to_timestamp("2026-11-08"),
+            ignore_cron=True,
+            end_bounded=True,
+        )
+        assert result == CompletionStatus.FAILURE
+        assert warehouse.fetchall(f"SELECT id FROM {snapshot.table_name()}") == [(5,)]
+        assert read(state, snapshot).intervals == [morning]
+        assert insert.call_count == (1 if safe else 0)
+    finally:
+        evaluator.close()
+
+
+@pytest.mark.parametrize("max_workers", [1, 2])
+def test_scheduler_owned_commit_failure_does_not_obstruct_other_batches(
+    refresh_state, tmp_path, mocker, max_workers
+):
+    import duckdb
+    from threading import local, Lock
+    from sqlmesh.core.model import IncrementalByTimeRangeKind
+    from sqlmesh.core.environment import EnvironmentNamingInfo
+    from sqlmesh.core.scheduler import Scheduler
+    from sqlmesh.core.snapshot.evaluator import SnapshotEvaluator
+    from sqlmesh.utils import CompletionStatus
+
+    state, _ = refresh_state
+    model = SqlModel(
+        name="recovery.commit_batches",
+        start="2026-11-05",
+        kind=IncrementalByTimeRangeKind(time_column="ds", batch_size=1),
+        query=parse_one("SELECT CAST(@start_ds AS DATE) AS ds, 1 AS id"),
+    )
+    snapshot = Snapshot.from_node(model, nodes={model.fqn: model}, version="commit_batches")
+    snapshot.change_category = SnapshotChangeCategory.BREAKING
+    state.push_snapshots([snapshot])
+    warehouse = create_engine_adapter(
+        lambda: duckdb.connect(str(tmp_path / "batches.db")), "duckdb", multithreaded=True
+    )
+    evaluator = SnapshotEvaluator(warehouse)
+    adapter = evaluator.get_adapter(model.gateway)
+    adapter.create_schema("sqlmesh__recovery")
+    adapter.create_table(snapshot.table_name(), model.columns_to_types_or_raise)
+    scheduler = Scheduler(
+        [snapshot], evaluator, state, default_catalog=None, max_workers=max_workers
+    )
+    pool = state.engine_adapter._connection_pool
+    factory = pool._connection_factory
+
+    def bounded_connection():
+        connection = factory()
+        with connection.cursor() as cursor:
+            cursor.execute("SET lock_timeout = '1000ms'")
+            cursor.execute("SET statement_timeout = '5000ms'")
+        connection.commit()
+        return connection
+
+    pool.close()
+    mocker.patch.object(pool, "_connection_factory", side_effect=bounded_connection)
+    thread = local()
+    failed = []
+    mutex = Lock()
+    invalidate = state.invalidate_interval_for_refresh
+    commit = pool._do_commit
+    materialize = mocker.patch.object(evaluator, "evaluate", return_value=None)
+    mocker.patch.object(scheduler, "_audit_snapshot", return_value=[])
+
+    def mark_invalidation(*args, **kwargs):
+        thread.invalidating = True
+        try:
+            return invalidate(*args, **kwargs)
+        finally:
+            thread.invalidating = False
+
+    def fail_first_commit():
+        with mutex:
+            if getattr(thread, "invalidating", False) and not failed:
+                failed.append(pool.get())
+                raise RuntimeError("unacknowledged owned invalidation")
+        commit()
+
+    mocker.patch.object(state, "invalidate_interval_for_refresh", side_effect=mark_invalidation)
+    patch = mocker.patch.object(pool, "_do_commit", side_effect=fail_first_commit)
+    try:
+        result = scheduler.run(
+            EnvironmentNamingInfo(name="prod"),
+            start="2026-11-05",
+            end="2026-11-06",
+            execution_time="2026-11-08",
+        )
+        assert result == CompletionStatus.FAILURE
+        assert len(failed) == 1 and failed[0].closed
+        # Acknowledged second batch can evaluate; the first never reaches the warehouse.
+        assert materialize.call_count == 1
+        assert len(read(state, snapshot).intervals) == 1
+        mocker.stop(patch)
+        result = scheduler.run(
+            EnvironmentNamingInfo(name="prod"),
+            start="2026-11-05",
+            end="2026-11-06",
+            execution_time="2026-11-08",
+        )
+        assert result == CompletionStatus.SUCCESS
+        assert read(state, snapshot).intervals == [(DAY[0], to_timestamp("2026-11-07"))]
+    finally:
+        evaluator.close()
+
+
+@pytest.mark.parametrize(
+    "formatter_type,physical_type,time_format,timezone,outside_day,outside_value,safe",
+    [
+        (
+            "TIMESTAMP",
+            "TIMESTAMPTZ",
+            None,
+            "America/New_York",
+            "2026-11-06",
+            "2026-11-06 02:00:00+00",
+            False,
+        ),
+        (
+            "TIMESTAMPTZ",
+            "TIMESTAMPTZ",
+            None,
+            "America/New_York",
+            "2026-11-06",
+            "2026-11-06 02:00:00+00",
+            True,
+        ),
+        (
+            "TIMESTAMP",
+            "TIMESTAMP",
+            None,
+            "America/New_York",
+            "2026-11-06",
+            "2026-11-06 02:00:00",
+            True,
+        ),
+        (
+            "TIMESTAMPTZ",
+            "TIMESTAMP",
+            None,
+            "America/New_York",
+            "2026-11-04",
+            "2026-11-04 21:00:00",
+            False,
+        ),
+        (
+            "DATE",
+            "TIMESTAMPTZ",
+            None,
+            "Pacific/Auckland",
+            "2026-11-04",
+            "2026-11-04 11:00:00+00",
+            False,
+        ),
+        ("TIMESTAMPTZ", "DATE", None, "Pacific/Auckland", "2026-11-06", "2026-11-06", False),
+        (
+            "TEXT",
+            "TIMESTAMPTZ",
+            "%Y-%m-%d",
+            "Pacific/Auckland",
+            "2026-11-04",
+            "2026-11-04 11:00:00+00",
+            False,
+        ),
+    ],
+)
+def test_refresh_timezone_relationship_preserves_outside_coverage(
+    refresh_state,
+    tmp_path,
+    mocker,
+    caplog,
+    formatter_type,
+    physical_type,
+    time_format,
+    timezone,
+    outside_day,
+    outside_value,
+    safe,
+):
+    """Native ordinary refresh must not shift DELETE into a completed outside day."""
+    import duckdb
+    from sqlglot import exp
+    from sqlmesh.core.model import IncrementalByTimeRangeKind, TimeColumn
+    from sqlmesh.core.environment import EnvironmentNamingInfo
+    from sqlmesh.core.scheduler import Scheduler
+    from sqlmesh.core.snapshot.evaluator import SnapshotEvaluator
+    from sqlmesh.utils import CompletionStatus
+    from sqlmesh.utils.date import make_exclusive
+
+    state, _ = refresh_state
+    model = SqlModel(
+        name="recovery.timezone",
+        dialect="duckdb",
+        start="2026-11-04",
+        kind=IncrementalByTimeRangeKind(time_column=TimeColumn(column="ds", format=time_format)),
+        columns={"ds": exp.DataType.build(formatter_type), "id": exp.DataType.build("INT")},
+        query=parse_one("SELECT ds, id FROM timezone_source"),
+    )
+    snapshot = Snapshot.from_node(model, nodes={model.fqn: model}, version="timezone")
+    snapshot.change_category = SnapshotChangeCategory.BREAKING
+    state.push_snapshots([snapshot])
+    state.add_interval(snapshot, outside_day, outside_day)
+    outside = (to_timestamp(outside_day), to_timestamp(make_exclusive(outside_day)))
+    warehouse = create_engine_adapter(
+        lambda: duckdb.connect(str(tmp_path / "timezone.db")), "duckdb"
+    )
+    evaluator = SnapshotEvaluator(warehouse)
+    adapter = evaluator.get_adapter(model.gateway)
+    scheduler = Scheduler([snapshot], evaluator, state, default_catalog=None, max_workers=1)
+    try:
+        adapter.execute(f"SET TimeZone='{timezone}'")
+        assert adapter.fetchone("SELECT current_setting('TimeZone')")[0] == timezone
+        adapter.create_schema("sqlmesh__recovery")
+        adapter.create_table("timezone_source", model.columns_to_types_or_raise)
+        physical_columns = {
+            "ds": exp.DataType.build(physical_type),
+            "id": exp.DataType.build("INT"),
+        }
+        adapter.create_table(snapshot.table_name(), physical_columns)
+        inside_sql = exp.cast(
+            exp.Literal.string("2026-11-05 12:00:00+00"), physical_columns["ds"]
+        ).sql(dialect="duckdb")
+        outside_sql = exp.cast(exp.Literal.string(outside_value), physical_columns["ds"]).sql(
+            dialect="duckdb"
+        )
+        adapter.execute(
+            f"INSERT INTO {snapshot.table_name()} VALUES ({inside_sql}, 5), ({outside_sql}, 6)"
+        )
+        before = adapter.fetchall(f"SELECT id FROM {snapshot.table_name()} ORDER BY id")
+        assert before == [(5,), (6,)]
+        invalidate = mocker.spy(state, "invalidate_interval_for_refresh")
+        delete = mocker.spy(adapter, "delete_from")
+        insert = mocker.patch.object(
+            adapter,
+            "_insert_append_query",
+            side_effect=RuntimeError("replacement failed after native DELETE"),
+        )
+        result = scheduler.run(
+            EnvironmentNamingInfo(name="prod"),
+            start="2026-11-05",
+            end="2026-11-05",
+            execution_time="2026-11-07",
+            ignore_cron=True,
+            end_bounded=True,
+        )
+        assert result == CompletionStatus.FAILURE
+        assert adapter.fetchone("SELECT current_setting('TimeZone')")[0] == timezone
+        after = adapter.fetchall(f"SELECT id FROM {snapshot.table_name()} ORDER BY id")
+        hydrated = read(state, snapshot)
+        state.refresh_snapshot_intervals([hydrated])
+        assert hydrated.intervals == [outside]
+        if safe:
+            assert after == [(6,)]
+            assert invalidate.call_count == delete.call_count == insert.call_count == 1
+            assert invalidate.call_args.args[1] == DAY
+        else:
+            assert after == before
+            invalidate.assert_not_called()
+            delete.assert_not_called()
+            insert.assert_not_called()
+            assert "matching physical and formatter timezone semantics" in caplog.text
+    finally:
+        evaluator.close()

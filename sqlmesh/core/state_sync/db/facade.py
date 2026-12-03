@@ -423,7 +423,12 @@ class EngineAdapterStateSync(StateSync):
 
     @property
     def supports_refresh_invalidation(self) -> bool:
-        return self.engine_adapter.dialect == "postgres"
+        if self.engine_adapter.dialect != "postgres":
+            return False
+        connection = self.engine_adapter._connection_pool.get()
+        return callable(getattr(connection, "get_transaction_status", None)) or (
+            hasattr(connection, "info") and hasattr(connection.info, "transaction_status")
+        )
 
     def invalidate_interval_for_refresh(
         self, snapshot: Snapshot, interval: Interval, is_dev: bool = False
@@ -431,8 +436,15 @@ class EngineAdapterStateSync(StateSync):
         if self.engine_adapter.dialect != "postgres":
             raise SQLMeshError("Durable refresh invalidation requires PostgreSQL state")
         pool = self.engine_adapter._connection_pool
+        if pool.is_transaction_active:
+            raise SQLMeshError("Refresh invalidation cannot join a caller-owned state transaction")
         connection = pool.get()
-        if hasattr(connection, "get_transaction_status"):
+        # A genuinely closed cached connection has no caller transaction to join.
+        # Use the pool's normal discard/reconnect path before asking for status.
+        if getattr(connection, "closed", False):
+            pool.close()
+            connection = pool.get()
+        if callable(getattr(connection, "get_transaction_status", None)):
             status = connection.get_transaction_status()
         elif hasattr(connection, "info"):
             status = connection.info.transaction_status

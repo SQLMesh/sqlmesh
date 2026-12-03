@@ -22,6 +22,30 @@ The state database is how SQLMesh "remembers" what it's done before so it can co
 
     For more information on engines suitable for the SQLMesh state database, see the [configuration guide](../guides/configuration.md#state-connection).
 
+## Failed refresh coverage
+
+For isolated eligible incremental time-range refreshes, SQLMesh marks the destructive
+range incomplete before evaluation and records completion after materialization and
+blocking audits succeed. This protection requires PostgreSQL state with a connection
+exposing public transaction status (psycopg2 or psycopg3). GCP PostgreSQL's pg8000
+connection does not expose that contract and retains the previous refresh behavior.
+
+Protected refreshes require aligned model bounds and a time-column type and format
+that preserve the destructive range. SQLMesh rejects unprovable precision before
+warehouse writes, including hourly DATE ranges and date-truncated hourly formats.
+Unproven timestamp defaults are also rejected. Daily DATE/full-precision TIMESTAMP
+and supported ordered date formats remain supported. Physical time columns and the
+DELETE formatter must have matching timezone semantics; mixed zoned/unzoned
+comparisons are rejected without assuming the warehouse session timezone.
+For eligible Trino refreshes, use DATE or full-precision TIMESTAMP(6) with matching
+physical/formatter timezone semantics.
+
+Active overlapping warehouse evaluations, queries still running remotely, and Athena
+Hive refreshes are outside this guarantee. Writers must use compatible runtimes;
+HTTP state clients require the separate companion change. The interval-table lock
+orders metadata writes, can delay unrelated updates, and is released before warehouse
+evaluation.
+
 ## Exporting / Importing State
 
 SQLMesh supports exporting the state database to a `.json` file. From there, you can inspect the file with any tool that can read text files. You can also pass the file around and import it back in to a SQLMesh project running elsewhere.

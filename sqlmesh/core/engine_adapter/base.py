@@ -2618,7 +2618,16 @@ class EngineAdapter:
             self._connection_pool.rollback()
             raise e
         else:
-            self._connection_pool.commit()
+            try:
+                self._connection_pool.commit()
+            except Exception:
+                # This branch owns the transaction. COMMIT may have succeeded
+                # without an acknowledgement, so discard its connection, not its outcome.
+                try:
+                    self._connection_pool.close()
+                except Exception:
+                    logger.exception("Failed to close connection after COMMIT failure")
+                raise
 
     @contextlib.contextmanager
     def session(self, properties: SessionProperties) -> t.Iterator[None]:

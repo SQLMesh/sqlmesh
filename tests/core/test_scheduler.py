@@ -1213,3 +1213,119 @@ def test_dag_upstream_dependency_caching_with_complex_diamond(mocker: MockerFixt
         expected_g_node: {expected_a_node},
         expected_h_node: {expected_a_node},
     }
+
+
+@pytest.mark.parametrize(
+    "data_type,cron,time_format,start,end,allow_partials,safe",
+    [
+        ("DATE", "@daily", None, "2026-11-05", "2026-11-05", False, True),
+        ("TIMESTAMP", "@daily", None, "2026-11-05", "2026-11-05", False, True),
+        ("TEXT", "@daily", "%Y-%m-%d", "2026-11-05", "2026-11-05", False, True),
+        ("INT", "@daily", "%Y%m%d", "2026-11-05", "2026-11-05", False, True),
+        ("TIMESTAMP", "@hourly", None, "2026-11-05 12:00:00", "2026-11-05 18:00:00", False, True),
+        (
+            "TEXT",
+            "@hourly",
+            "%Y-%m-%d %H:%M:%S",
+            "2026-11-05 12:00:00",
+            "2026-11-05 18:00:00",
+            False,
+            True,
+        ),
+        (
+            "BIGINT",
+            "@hourly",
+            "%Y%m%d%H",
+            "2026-11-05 12:00:00",
+            "2026-11-05 18:00:00",
+            False,
+            True,
+        ),
+        (
+            "TIMESTAMP",
+            "@hourly",
+            None,
+            "2026-11-05 12:00:00",
+            "2026-11-05 18:00:00.000001",
+            False,
+            False,
+        ),
+        ("DATE", "@hourly", None, "2026-11-05 12:00:00", "2026-11-05 18:00:00", False, False),
+        ("TEXT", "@hourly", "%Y-%m-%d", "2026-11-05 12:00:00", "2026-11-05 18:00:00", False, False),
+        ("INT", "@hourly", "%Y%m%d", "2026-11-05 12:00:00", "2026-11-05 18:00:00", False, False),
+        ("DATE", "@daily", None, "2026-11-05 12:00:00", "2026-11-07 12:00:00", False, False),
+        ("TIMESTAMP", "@daily", None, "2026-11-05 12:00:00", "2026-11-07 12:00:00", False, False),
+        ("DATE", "@daily", None, "2026-11-05 00:00:00", "2026-11-05 12:00:00", True, False),
+        ("TEXT", "@daily", "%Y-%m", "2026-11-05", "2026-11-05", False, False),
+        (
+            "TIMESTAMP(0)",
+            "@hourly",
+            None,
+            "2026-11-05 12:00:00",
+            "2026-11-05 18:00:00",
+            False,
+            False,
+        ),
+    ],
+)
+def test_protected_refresh_time_bounds(
+    mocker, data_type, cron, time_format, start, end, allow_partials, safe, dialect="duckdb"
+):
+    from sqlglot import exp
+    from sqlmesh.utils.errors import SQLMeshError
+
+    model = SqlModel(
+        name="repro.bounds",
+        dialect="duckdb",
+        cron=cron,
+        allow_partials=allow_partials,
+        kind=IncrementalByTimeRangeKind(time_column=TimeColumn(column="ds", format=time_format)),
+        columns={"ds": exp.DataType.build(data_type, dialect=dialect)},
+        query=parse_one("SELECT ds FROM source"),
+    )
+    snapshot = Snapshot.from_node(model, nodes={model.fqn: model}, version="v")
+    snapshot.change_category = SnapshotChangeCategory.BREAKING
+    adapter = mocker.Mock()
+    adapter.wap_enabled = False
+    adapter.dialect = dialect
+    adapter.requires_refresh_invalidation.return_value = True
+    adapter.columns.return_value = model.columns_to_types
+    evaluator = mocker.Mock()
+    evaluator.get_adapter.return_value = adapter
+    state = mocker.Mock()
+    state.supports_refresh_invalidation = True
+    scheduler = Scheduler([snapshot], evaluator, state, default_catalog=None)
+    mocker.patch.object(scheduler, "_audit_snapshot", return_value=[])
+    args = (snapshot, start, end, end, DeployabilityIndex.all_deployable(), 0)
+    if safe:
+        scheduler.evaluate(*args, target_table_exists=True, invalidate_refresh=True)
+        state.invalidate_interval_for_refresh.assert_called_once()
+        evaluator.evaluate.assert_called_once()
+    else:
+        with pytest.raises(SQLMeshError, match="[Rr]efresh"):
+            scheduler.evaluate(*args, target_table_exists=True, invalidate_refresh=True)
+        evaluator.evaluate.assert_not_called()
+        state.invalidate_interval_for_refresh.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "dialect,data_type,safe",
+    [
+        ("trino", "TIMESTAMP", False),
+        ("fabric", "DATETIME", False),
+        ("trino", "TIMESTAMP(6)", True),
+        ("fabric", "DATETIME2", True),
+    ],
+)
+def test_protected_refresh_timestamp_default_precision(mocker, dialect, data_type, safe):
+    test_protected_refresh_time_bounds(
+        mocker,
+        data_type,
+        "@hourly",
+        None,
+        "2026-11-05 12:00:00",
+        "2026-11-05 18:00:00",
+        False,
+        safe,
+        dialect=dialect,
+    )
