@@ -421,6 +421,31 @@ class EngineAdapterStateSync(StateSync):
         if intervals_to_insert:
             self.interval_state.add_snapshots_intervals(intervals_to_insert)
 
+    @property
+    def supports_refresh_invalidation(self) -> bool:
+        return self.engine_adapter.dialect == "postgres"
+
+    def invalidate_interval_for_refresh(
+        self, snapshot: Snapshot, interval: Interval, is_dev: bool = False
+    ) -> None:
+        if self.engine_adapter.dialect != "postgres":
+            raise SQLMeshError("Durable refresh invalidation requires PostgreSQL state")
+        pool = self.engine_adapter._connection_pool
+        connection = pool.get()
+        if hasattr(connection, "get_transaction_status"):
+            status = connection.get_transaction_status()
+        elif hasattr(connection, "info"):
+            status = connection.info.transaction_status
+        else:
+            raise SQLMeshError("Cannot establish state transaction ownership")
+        if pool.is_transaction_active or status != 0:
+            raise SQLMeshError("Refresh invalidation cannot join a caller-owned state transaction")
+        if interval[0] >= interval[1]:
+            raise SQLMeshError("Refresh invalidation requires a nonempty half-open interval")
+        if snapshot.inclusive_exclusive(*interval, strict=False, expand=False) != interval:
+            raise SQLMeshError("Refresh invalidation requires normalized model interval bounds")
+        self.interval_state.invalidate_interval_for_refresh(snapshot, interval, is_dev)
+
     @transactional()
     def remove_intervals(
         self,

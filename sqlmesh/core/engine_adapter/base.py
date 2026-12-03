@@ -1677,6 +1677,13 @@ class EngineAdapter:
             table_name, source_queries, target_columns_to_types, where, **kwargs
         )
 
+    def requires_refresh_invalidation(self, table_name: TableName) -> bool:
+        """Whether time-range replacement can commit a DELETE before INSERT fails."""
+        return (
+            not self.SUPPORTS_TRANSACTIONS
+            and self.INSERT_OVERWRITE_STRATEGY == InsertOverwriteStrategy.DELETE_INSERT
+        )
+
     def _insert_overwrite_by_time_partition(
         self,
         table_name: TableName,

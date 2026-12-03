@@ -205,6 +205,7 @@ class Scheduler:
         allow_destructive_snapshots: t.Optional[t.Set[str]] = None,
         allow_additive_snapshots: t.Optional[t.Set[str]] = None,
         target_table_exists: t.Optional[bool] = None,
+        invalidate_refresh: bool = False,
         **kwargs: t.Any,
     ) -> t.List[AuditResult]:
         """Evaluate a snapshot and add the processed interval to the state sync.
@@ -230,6 +231,25 @@ class Scheduler:
         snapshots = parent_snapshots_by_name(snapshot, self.snapshots)
 
         is_deployable = deployability_index.is_deployable(snapshot)
+
+        if (
+            invalidate_refresh
+            and snapshot.is_incremental_by_time_range
+            and self.state_sync.supports_refresh_invalidation is True
+        ):
+            adapter = self.snapshot_evaluator.get_adapter(snapshot.model.gateway)
+            table_name = snapshot.table_name(is_deployable)
+            uses_wap = (
+                target_table_exists
+                and adapter.wap_enabled
+                and (snapshot.model.wap_supported or adapter.wap_supported(table_name))
+            )
+            if not uses_wap and adapter.requires_refresh_invalidation(table_name):
+                self.state_sync.invalidate_interval_for_refresh(
+                    snapshot,
+                    snapshot.inclusive_exclusive(start, end, strict=False, expand=False),
+                    is_dev=not is_deployable,
+                )
 
         wap_id = self.snapshot_evaluator.evaluate(
             snapshot,
@@ -441,6 +461,7 @@ class Scheduler:
         audit_only: bool = False,
         auto_restatement_triggers: t.Dict[SnapshotId, t.List[SnapshotId]] = {},
         is_restatement: bool = False,
+        invalidate_refresh: bool = False,
     ) -> t.Tuple[t.List[NodeExecutionFailedError[SchedulingUnit]], t.List[SchedulingUnit]]:
         """Runs precomputed batches of missing intervals.
 
@@ -586,6 +607,7 @@ class Scheduler:
                                 allow_destructive_snapshots=allow_destructive_snapshots,
                                 allow_additive_snapshots=allow_additive_snapshots,
                                 target_table_exists=target_table_exists,
+                                invalidate_refresh=invalidate_refresh,
                                 selected_models=selected_models,
                             )
 
@@ -906,6 +928,7 @@ class Scheduler:
             run_environment_statements=run_environment_statements,
             audit_only=audit_only,
             auto_restatement_triggers=auto_restatement_triggers,
+            invalidate_refresh=not bool(remove_intervals),
             selected_models={
                 s.node.dbt_unique_id for s in merged_intervals if s.node.dbt_unique_id
             },

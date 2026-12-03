@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import typing as t
 import logging
+import contextlib
+import functools
 
 from sqlglot import exp
 
@@ -31,6 +33,15 @@ if t.TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+
+def interval_writer(func: t.Callable[..., t.Any]) -> t.Callable[..., t.Any]:
+    @functools.wraps(func)
+    def wrapped(self: IntervalState, *args: t.Any, **kwargs: t.Any) -> t.Any:
+        with self._write_transaction():
+            return func(self, *args, **kwargs)
+
+    return wrapped
 
 
 class IntervalState:
@@ -63,10 +74,82 @@ class IntervalState:
             "last_altered_ts": exp.DataType.build("bigint"),
         }
 
+    @contextlib.contextmanager
+    def _write_transaction(self) -> t.Iterator[None]:
+        if self.engine_adapter.dialect != "postgres":
+            yield
+            return
+        with self.engine_adapter.transaction():
+            # Lock before reading history, including compaction's input. The lock is
+            # released at state commit and never spans warehouse evaluation.
+            table = self.intervals_table.sql(dialect="postgres", identify=True)
+            self.engine_adapter.execute(f"LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE")
+            yield
+
+    def _append_intervals(self, rows: t.List[t.Dict[str, t.Any]]) -> None:
+        import pandas as pd
+
+        if not rows:
+            return
+        if self.engine_adapter.dialect == "postgres":
+            # Allocation is local to the production and shared-development histories
+            # touched by these rows, rather than a clock for the entire state store.
+            version_targets = {(row["name"], row["version"]) for row in rows}
+            dev_targets = {(row["name"], row["dev_version"]) for row in rows if row["dev_version"]}
+            version_clocks: t.Dict[t.Tuple[str, str], int] = {}
+            dev_clocks: t.Dict[t.Tuple[str, str], int] = {}
+            for column, targets in (("version", version_targets), ("dev_version", dev_targets)):
+                if not targets:
+                    continue
+                for predicate in snapshot_name_version_filter(
+                    self.engine_adapter,
+                    [SnapshotNameVersion(name=name, version=version) for name, version in targets],
+                    batch_size=self.SNAPSHOT_BATCH_SIZE,
+                    version_column_name=column,
+                    alias=None,
+                ):
+                    for name, version, dev_version, clock in fetchall(
+                        self.engine_adapter,
+                        exp.select(
+                            "name",
+                            "version",
+                            "dev_version",
+                            exp.func("MAX", exp.column("created_ts")),
+                        )
+                        .from_(self.intervals_table)
+                        .where(predicate)
+                        .group_by("name", "version", "dev_version"),
+                    ):
+                        key = (name, version)
+                        version_clocks[key] = max(version_clocks.get(key, 0), clock)
+                        if dev_version:
+                            key = (name, dev_version)
+                            dev_clocks[key] = max(dev_clocks.get(key, 0), clock)
+            for row in rows:
+                version_key = (row["name"], row["version"])
+                dev_key = (row["name"], row["dev_version"])
+                clock = max(
+                    row["created_ts"],
+                    version_clocks.get(version_key, 0) + 1,
+                    dev_clocks.get(dev_key, 0) + 1,
+                )
+                row["created_ts"] = clock
+                version_clocks[version_key] = clock
+                if row["dev_version"]:
+                    dev_clocks[dev_key] = clock
+        self.engine_adapter.insert_append(
+            self.intervals_table,
+            pd.DataFrame(rows),
+            target_columns_to_types=self._interval_columns_to_types,
+            track_rows_processed=False,
+        )
+
+    @interval_writer
     def add_snapshots_intervals(self, snapshots_intervals: t.Sequence[SnapshotIntervals]) -> None:
         if snapshots_intervals:
             self._push_snapshot_intervals(snapshots_intervals)
 
+    @interval_writer
     def remove_intervals(
         self,
         snapshot_intervals: t.Sequence[t.Tuple[SnapshotIdAndVersionLike, Interval]],
@@ -115,11 +198,43 @@ class IntervalState:
             snapshot_ids = ", ".join(str(s.snapshot_id) for s, _ in intervals_to_remove)
             logger.info("Removing interval for snapshots: %s", snapshot_ids)
 
-        self.engine_adapter.insert_append(
-            self.intervals_table,
-            _intervals_to_df(intervals_to_remove, is_dev=False, is_removed=True),
-            target_columns_to_types=self._interval_columns_to_types,
-            track_rows_processed=False,
+        self._append_intervals(
+            [
+                _interval_to_df(snapshot, *interval, is_removed=True)
+                for snapshot, interval in intervals_to_remove
+            ]
+        )
+
+    @interval_writer
+    def invalidate_interval_for_refresh(
+        self, snapshot: Snapshot, interval: Interval, is_dev: bool = False
+    ) -> None:
+        version_column = "dev_version" if is_dev else "version"
+        version = snapshot.dev_version if is_dev else snapshot.version
+        rows = fetchall(
+            self.engine_adapter,
+            exp.select("name", "identifier", "version", "dev_version")
+            .from_(self.intervals_table)
+            .where(
+                exp.column("name").eq(snapshot.name),
+                exp.column(version_column).eq(version),
+                exp.column("is_dev").eq(is_dev),
+                exp.column("is_pending_restatement").not_(),
+            )
+            .distinct(),
+        )
+        self._append_intervals(
+            [
+                _interval_to_df(
+                    SnapshotIntervals(
+                        name=name, identifier=identifier, version=version, dev_version=dev_version
+                    ),
+                    *interval,
+                    is_dev=is_dev,
+                    is_removed=True,
+                )
+                for name, identifier, version, dev_version in rows
+            ]
         )
 
     def get_snapshot_intervals(
@@ -127,6 +242,7 @@ class IntervalState:
     ) -> t.List[SnapshotIntervals]:
         return self._get_snapshot_intervals(snapshots)[1]
 
+    @interval_writer
     def compact_intervals(self) -> None:
         interval_ids, snapshot_intervals = self._get_snapshot_intervals(uncompacted_only=True)
 
@@ -192,6 +308,7 @@ class IntervalState:
 
         return result
 
+    @interval_writer
     def cleanup_intervals(
         self,
         cleanup_targets: t.List[SnapshotTableCleanupTask],
@@ -206,13 +323,13 @@ class IntervalState:
         # Nullify the snapshot identifiers of interval records for snapshots that have been deleted
         self._update_intervals_for_deleted_snapshots(expired_snapshot_ids)
 
+    @interval_writer
     def _push_snapshot_intervals(
         self,
         snapshots: t.Iterable[t.Union[Snapshot, SnapshotIntervals]],
         is_compacted: bool = False,
     ) -> None:
-        import pandas as pd
-
+        snapshots = list(snapshots)
         new_intervals = []
         for snapshot in snapshots:
             logger.info("Pushing intervals for snapshot %s", snapshot.snapshot_id)
@@ -254,13 +371,7 @@ class IntervalState:
                     )
                 )
 
-        if new_intervals:
-            self.engine_adapter.insert_append(
-                self.intervals_table,
-                pd.DataFrame(new_intervals),
-                target_columns_to_types=self._interval_columns_to_types,
-                track_rows_processed=False,
-            )
+        self._append_intervals(new_intervals)
 
     def _get_snapshot_intervals(
         self,
