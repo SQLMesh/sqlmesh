@@ -1279,10 +1279,18 @@ class GenericContext(BaseContext, t.Generic[C]):
             self.config.render.use_project_index if use_project_index is None else use_project_index
         )
 
-        if not self._loaded:
-            target_fqns = (
-                {self._node_or_snapshot_to_fqn(model_or_snapshot)} if use_project_index else None
+        target_fqns = None
+        scope_missing = False
+        if use_project_index:
+            target_fqn = self._node_or_snapshot_to_fqn(model_or_snapshot)
+            target_fqns = {target_fqn}
+            # A previous scoped load may have left the project loaded without the target
+            # model or some of its upstream dependencies, so reload when anything is missing.
+            scope_missing = target_fqn not in self._models or any(
+                dependency not in self._models for dependency in self.dag.upstream(target_fqn)
             )
+
+        if not self._loaded or scope_missing:
             self.load(model_fqns=target_fqns, use_project_index=use_project_index)
 
         model = self.get_model(model_or_snapshot, raise_if_missing=True)

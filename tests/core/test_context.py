@@ -442,6 +442,43 @@ def test_render_only_loads_upstream_model_files(tmp_path: pathlib.Path) -> None:
     assert len(non_indexed_ctx.models) == 3
 
 
+def test_render_loads_new_target_after_scoped_render(tmp_path: pathlib.Path) -> None:
+    create_temp_file(
+        tmp_path,
+        pathlib.Path("models", "a.sql"),
+        "MODEL(name a, kind FULL); SELECT 1 AS col;",
+    )
+    create_temp_file(
+        tmp_path,
+        pathlib.Path("models", "b.sql"),
+        "MODEL(name b, kind FULL); SELECT col FROM a;",
+    )
+    create_temp_file(
+        tmp_path,
+        pathlib.Path("models", "c.sql"),
+        "MODEL(name c, kind FULL); SELECT col FROM b;",
+    )
+    config = Config(
+        model_defaults=ModelDefaultsConfig(dialect="duckdb"),
+        render=RenderConfig(use_project_index=True),
+    )
+
+    # Populate the persistent model path/dependency index.
+    Context(config=config, paths=tmp_path, load=False).load(use_project_index=True)
+
+    ctx = Context(config=config, paths=tmp_path, load=False)
+    ctx.render("b")
+    assert "c" not in {model.name for model in ctx.models.values()}
+
+    # A target outside of the previously loaded scope must trigger another scoped load.
+    ctx.render("c")
+    assert {model.name for model in ctx.models.values()} == {"a", "b", "c"}
+
+    # A target already within the loaded scope reuses it instead of reloading.
+    with patch.object(ctx, "load", side_effect=AssertionError("unexpected reload")):
+        ctx.render("b")
+
+
 @pytest.mark.slow
 def test_diff(sushi_context: Context, mocker: MockerFixture):
     mock_console = mocker.Mock()
