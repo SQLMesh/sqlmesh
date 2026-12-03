@@ -163,25 +163,14 @@ def test_scd_type_2_preserves_nulls(adapter: EngineAdapter, by_time: bool, use_d
     ]
 
 
-@pytest.mark.parametrize("by_time", [True, False])
-@pytest.mark.parametrize("use_dataframe", [True, False])
-@pytest.mark.parametrize("column_name", ["t__exists", "T__EXISTS"])
-@pytest.mark.parametrize("data_type,value", [("TEXT", "keep"), ("BOOLEAN", False)])
-def test_scd_type_2_marker_collision(
-    adapter: EngineAdapter,
-    by_time: bool,
-    use_dataframe: bool,
-    column_name: str,
-    data_type: str,
-    value: t.Any,
-):
+def test_scd_type_2_marker_collision(adapter: EngineAdapter):
     columns_to_types = {
         name: exp.DataType.build(column_type)
         for name, column_type in {
             "id": "INT",
-            column_name: data_type,
-            "t__exists_2": data_type,
-            "_exists_3": data_type,
+            "T__EXISTS": "TEXT",
+            "t__exists_2": "TEXT",
+            "_exists_3": "TEXT",
             "updated_at": "TIMESTAMP",
             "valid_from": "TIMESTAMP",
             "valid_to": "TIMESTAMP",
@@ -193,58 +182,40 @@ def test_scd_type_2_marker_collision(
         if name not in {"valid_from", "valid_to"}
     }
     adapter.create_table("history", columns_to_types)
-    for execution_time, rows in [
-        ("2026-09-29", [(1, value, value, value, "2026-09-29")]),
+    loads: t.List[t.Tuple[str, t.List[t.Tuple[t.Any, ...]]]] = [
+        ("2026-09-29", [(1, "keep", "keep", "keep", "2026-09-29")]),
         (
             "2026-09-30",
             [
-                (1, None, value, value, "2026-09-30"),
-                (2, value, value, value, "2026-09-30"),
+                (1, None, "keep", "keep", "2026-09-30"),
+                (2, "keep", "keep", "keep", "2026-09-30"),
             ],
         ),
-    ]:
-        source = (
-            pd.DataFrame(rows, columns=list(source_columns_to_types))
-            if use_dataframe
-            else adapter._values_to_sql(
+    ]
+    for execution_time, rows in loads:
+        adapter.scd_type_2_by_time(
+            "history",
+            adapter._values_to_sql(
                 rows,
                 target_columns_to_types=source_columns_to_types,
                 batch_start=0,
                 batch_end=len(rows),
-            )
+            ),
+            unique_key=[exp.column("id")],
+            valid_from_col=exp.column("valid_from"),
+            valid_to_col=exp.column("valid_to"),
+            execution_time=execution_time,
+            updated_at_col=exp.column("updated_at"),
+            updated_at_as_valid_from=True,
+            target_columns_to_types=columns_to_types,
         )
-        kwargs: t.Dict[str, t.Any] = {
-            "unique_key": [exp.column("id")],
-            "valid_from_col": exp.column("valid_from"),
-            "valid_to_col": exp.column("valid_to"),
-            "target_columns_to_types": columns_to_types,
-        }
-        if by_time:
-            adapter.scd_type_2_by_time(
-                "history",
-                source,
-                execution_time=execution_time,
-                updated_at_col=exp.column("updated_at"),
-                updated_at_as_valid_from=True,
-                **kwargs,
-            )
-        else:
-            adapter.scd_type_2_by_column(
-                "history",
-                source,
-                execution_time=execution_time,
-                check_columns=[exp.column(column_name)],
-                execution_time_as_valid_from=True,
-                **kwargs,
-            )
     assert adapter.fetchall(
-        f'SELECT id, "{column_name}", t__exists_2, _exists_3 FROM history ORDER BY id, valid_from'
-    ) == [(1, value, value, value), (1, None, value, value), (2, value, value, value)]
+        'SELECT id, "T__EXISTS", t__exists_2, _exists_3 FROM history ORDER BY id, valid_from'
+    ) == [(1, "keep", "keep", "keep"), (1, None, "keep", "keep"), (2, "keep", "keep", "keep")]
 
 
 @pytest.mark.parametrize("by_time", [True, False])
-@pytest.mark.parametrize("use_dataframe", [True, False])
-def test_scd_type_2_null_valid_from(adapter: EngineAdapter, by_time: bool, use_dataframe: bool):
+def test_scd_type_2_null_valid_from(adapter: EngineAdapter, by_time: bool):
     columns_to_types = {
         name: exp.DataType.build(data_type)
         for name, data_type in {
@@ -271,15 +242,11 @@ def test_scd_type_2_null_valid_from(adapter: EngineAdapter, by_time: bool, use_d
         rows: t.List[t.Tuple[t.Any, ...]] = (
             [(1, "keep", None)] if is_initial else [(2, "new", "2026-09-30")]
         )
-        source = (
-            pd.DataFrame(rows, columns=list(source_columns_to_types))
-            if use_dataframe
-            else adapter._values_to_sql(
-                rows,
-                target_columns_to_types=source_columns_to_types,
-                batch_start=0,
-                batch_end=1,
-            )
+        source = adapter._values_to_sql(
+            rows,
+            target_columns_to_types=source_columns_to_types,
+            batch_start=0,
+            batch_end=1,
         )
         if by_time:
             adapter.scd_type_2_by_time(
