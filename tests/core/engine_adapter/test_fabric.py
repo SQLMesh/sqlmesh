@@ -12,6 +12,7 @@ from sqlmesh.core.engine_adapter import FabricEngineAdapter
 from sqlmesh.core.engine_adapter.fabric import FabricHttpClient
 from tests.core.engine_adapter import to_sql_calls
 from sqlmesh.core.engine_adapter.shared import DataObject, DataObjectType
+from sqlmesh.utils.errors import SQLMeshError
 
 pytestmark = [pytest.mark.engine, pytest.mark.fabric]
 
@@ -182,6 +183,164 @@ def test_default_catalog_after_non_default_catalog_reconnects(
     assert adapter.get_current_catalog() == "core"
 
 
+@pytest.mark.parametrize(
+    ("source_catalog", "target_catalog"), [("core", "planning"), ("planning", "core")]
+)
+def test_set_current_catalog_rejects_reconnect_in_active_transaction(
+    make_mocked_engine_adapter: t.Callable,
+    source_catalog: str,
+    target_catalog: str,
+):
+    adapter = make_mocked_engine_adapter(FabricEngineAdapter, default_catalog="core")
+    adapter.set_current_catalog(source_catalog)
+    pool = adapter._connection_pool
+    connection = pool.get()
+    # The fixture reuses the same mock after the setup switch closes it.
+    connection.reset_mock()
+    # Use DB-API connection methods rather than the cursor mock's generated methods.
+    del adapter.cursor.commit
+    del adapter.cursor.rollback
+    connection.autocommit = False
+    catalog_state = (adapter._target_catalog, adapter._connected_catalog)
+
+    with pytest.raises(RuntimeError, match="abort transaction"):
+        with adapter.transaction():
+            adapter.execute("INSERT INTO db.tbl VALUES (1)")
+            with pytest.raises(
+                SQLMeshError, match=f"'{source_catalog}' to '{target_catalog}'.*active transaction"
+            ):
+                adapter.set_current_catalog(target_catalog)
+            assert pool.is_transaction_active
+            assert (adapter._target_catalog, adapter._connected_catalog) == catalog_state
+            raise RuntimeError("abort transaction")
+
+    connection.commit.assert_not_called()
+    connection.close.assert_not_called()
+    connection.rollback.assert_called_once_with()
+
+
+def test_set_current_catalog_switches_in_autocommit_transaction(mocker: MockerFixture):
+    # Each statement has already committed, so a switch cannot split a transaction.
+    connections: t.Dict[t.Optional[str], t.Any] = {}
+
+    def connect(target_catalog: t.Optional[str] = None) -> t.Any:
+        connections[target_catalog] = mocker.Mock(autocommit=True)
+        return connections[target_catalog]
+
+    adapter = FabricEngineAdapter(mocker.Mock(side_effect=connect), default_catalog="core")
+
+    with adapter.transaction(catalog="planning"):
+        adapter.set_current_catalog("analytics")
+        adapter.execute("SELECT 1")
+        assert adapter._resolved_catalog() == "analytics"
+
+    connections["planning"].close.assert_called_once_with()
+    connections["planning"].cursor.return_value.execute.assert_not_called()
+    connections["analytics"].cursor.return_value.execute.assert_called_once_with("SELECT 1")
+
+
+def test_catalog_scoped_transaction_closes_stale_source_without_committing(mocker: MockerFixture):
+    source = mocker.Mock()
+    del source.cursor.return_value.commit
+    source.commit.side_effect = RuntimeError("source connection lost")
+    destination = mocker.Mock()
+    connection_factory = mocker.Mock(side_effect=[source, destination])
+    adapter = FabricEngineAdapter(connection_factory, default_catalog="core", pre_ping=True)
+    assert adapter.cursor is source.cursor.return_value
+
+    with adapter.transaction(catalog="planning"):
+        assert adapter.cursor is destination.cursor.return_value
+        assert adapter._connection_pool.is_transaction_active
+
+    connection_factory.assert_called_with(target_catalog="planning")
+    source.commit.assert_not_called()
+    source.close.assert_called_once_with()
+    destination.cursor.return_value.execute.assert_called_once_with("SELECT 1")
+    destination.cursor.return_value.commit.assert_called_once_with()
+
+
+def test_catalog_scoped_transaction_reconnects_to_target_after_failed_ping(mocker: MockerFixture):
+    connection = mocker.Mock()
+    connection.cursor.return_value.execute.side_effect = RuntimeError("connection lost")
+    connection_factory = mocker.Mock(return_value=connection)
+    adapter = FabricEngineAdapter(connection_factory, default_catalog="core", pre_ping=True)
+
+    with adapter.transaction(catalog="planning"):
+        connection_factory.assert_called_with(target_catalog="planning")
+        assert adapter._target_catalog == adapter._connected_catalog == "planning"
+
+    assert adapter._target_catalog is None
+    assert adapter._connected_catalog == "planning"
+
+
+def test_catalog_scoped_transaction_restores_after_rollback(make_mocked_engine_adapter: t.Callable):
+    adapter = make_mocked_engine_adapter(FabricEngineAdapter, default_catalog="core")
+    adapter.set_current_catalog("planning")
+    cursor = adapter.cursor
+
+    def check_rollback_catalog():
+        assert adapter._resolved_catalog() == "core"
+        assert adapter._connection_pool.is_transaction_active
+
+    cursor.rollback.side_effect = check_rollback_catalog
+    with pytest.raises(RuntimeError, match="abort transaction"):
+        with adapter.transaction(catalog="core"):
+            assert adapter._resolved_catalog() == "core"
+            raise RuntimeError("abort transaction")
+
+    cursor.rollback.assert_called_once_with()
+    assert adapter._target_catalog == adapter._connected_catalog == "planning"
+
+
+@pytest.mark.parametrize("previous_catalog", [None, "planning"])
+def test_catalog_scoped_transaction_discards_connection_after_failed_rollback(
+    mocker: MockerFixture, previous_catalog: t.Optional[str]
+):
+    source = mocker.Mock()
+    destination = mocker.Mock()
+    connection_factory = mocker.Mock(
+        side_effect=lambda target_catalog: destination if target_catalog == "analytics" else source
+    )
+    adapter = FabricEngineAdapter(connection_factory, default_catalog="core")
+    adapter.set_current_catalog(previous_catalog)
+    destination_cursor = destination.cursor.return_value
+    del destination_cursor.commit
+    del destination_cursor.rollback
+    destination.rollback.side_effect = RuntimeError("rollback failed")
+
+    with pytest.raises(RuntimeError, match="rollback failed"):
+        with adapter.transaction(catalog="analytics"):
+            adapter.execute("INSERT INTO db.tbl VALUES (1)")
+            raise RuntimeError("abort transaction")
+
+    destination_cursor.execute.assert_called_once_with("INSERT INTO db.tbl VALUES (1)")
+    destination.rollback.assert_called_once_with()
+    destination.commit.assert_not_called()
+    destination.close.assert_called_once_with()
+    assert adapter._target_catalog == previous_catalog
+    assert adapter._connection_pool.get() is source
+    connection_factory.assert_called_with(target_catalog=previous_catalog)
+
+
+def test_catalog_scoped_transaction_leaves_outer_connection_open_on_nested_error(
+    make_mocked_engine_adapter: t.Callable,
+):
+    adapter = make_mocked_engine_adapter(FabricEngineAdapter, default_catalog="core")
+    connection = adapter._connection_pool.get()
+    cursor = adapter.cursor
+
+    with adapter.transaction(catalog="core"):
+        with pytest.raises(RuntimeError, match="nested error"):
+            with adapter.transaction(catalog="core"):
+                raise RuntimeError("nested error")
+        assert adapter._connection_pool.is_transaction_active
+        connection.close.assert_not_called()
+        cursor.commit.assert_not_called()
+        cursor.rollback.assert_not_called()
+
+    cursor.commit.assert_called_once_with()
+
+
 def test_repeated_same_catalog_reuses_connection(
     make_mocked_engine_adapter: t.Callable,
     mocker: MockerFixture,
@@ -196,7 +355,10 @@ def test_repeated_same_catalog_reuses_connection(
     adapter.cursor.fetchone.return_value = (1,)
 
     adapter.table_exists("planning.db.table")
-    adapter.table_exists("planning.db.table")
+    with adapter.transaction():
+        adapter.table_exists("planning.db.table")
+        assert adapter._connection_pool.is_transaction_active
+        assert adapter._target_catalog is None
 
     # Only the very first switch (None→planning) should close.
     # The restore to neutral keeps the connection alive and the second

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import typing as t
 import logging
 import requests
@@ -198,6 +199,11 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
         See:
             https://learn.microsoft.com/en-us/fabric/data-warehouse/sql-query-editor#limitations
         """
+        self._set_current_catalog(catalog_name, commit_before_close=True)
+
+    def _set_current_catalog(
+        self, catalog_name: t.Optional[str], *, commit_before_close: bool
+    ) -> None:
         target_catalog = self._normalize_catalog(catalog_name)
         explicit_default_catalog = catalog_name is not None and target_catalog is None
         connected_catalog = self._normalize_catalog(self._connected_catalog)
@@ -234,14 +240,26 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
         )
 
         if needs_reconnect:
+            # In autocommit mode each statement has already committed, so switching
+            # warehouses cannot split a transaction. Mocks and unknown drivers count as
+            # transactional unless they report autocommit as exactly True.
+            if (
+                self._connection_pool.is_transaction_active
+                and getattr(self._connection_pool.get(), "autocommit", False) is not True
+            ):
+                raise SQLMeshError(
+                    f"Cannot switch Fabric catalog from '{self._catalog_state_label(connected_catalog)}' "
+                    f"to '{self._catalog_state_label(target_catalog)}' during an active transaction"
+                )
+
             logger.info(
                 "Switching connection from catalog '%s' to '%s'",
                 self._catalog_state_label(connected_catalog),
                 self._catalog_state_label(target_catalog),
             )
-            # Commit before closing to avoid snapshot-isolation errors on
-            # subsequent queries in the new connection.
-            self._connection_pool.commit()
+            if commit_before_close:
+                # Preserve the public switch's workaround for snapshot-isolation errors.
+                self._connection_pool.commit()
             # note: close() on the pool (not self.close()) to only affect this
             # thread's connection rather than all threads.
             self._connection_pool.close()
@@ -254,6 +272,38 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
             )
 
         self._target_catalog = target_catalog
+
+    @contextlib.contextmanager
+    def transaction(
+        self,
+        condition: t.Optional[bool] = None,
+        *,
+        catalog: t.Optional[str] = None,
+    ) -> t.Iterator[None]:
+        if catalog is None:
+            with super().transaction(condition):
+                yield
+            return
+
+        previous_catalog = self._get_current_catalog_for_set_catalog()
+        was_active = self._connection_pool.is_transaction_active
+        self._set_current_catalog(catalog, commit_before_close=False)
+        try:
+            with super().transaction(condition, catalog=catalog):
+                yield
+        except BaseException:
+            if not was_active:
+                # A failed rollback can leave pending writes even after the pool clears its flag.
+                self._reset_connection_for_transaction(previous_catalog)
+            raise
+        finally:
+            self._set_current_catalog(previous_catalog, commit_before_close=False)
+
+    def _reset_connection_for_transaction(self, catalog: t.Optional[str]) -> None:
+        super()._reset_connection_for_transaction(catalog)
+        if catalog is not None:
+            # Closing the pool clears the catalog attributes used to open the next connection.
+            self._target_catalog = self._connected_catalog = self._normalize_catalog(catalog)
 
     def _get_data_objects(
         self, schema_name: t.Union[str, exp.Table], object_names: t.Optional[t.Set[str]] = None
