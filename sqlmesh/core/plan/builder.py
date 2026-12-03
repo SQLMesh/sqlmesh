@@ -213,6 +213,8 @@ class PlanBuilder:
         self._apply = apply
         self._console = console or get_console()
         self._choices: t.Dict[SnapshotId, SnapshotChangeCategory] = {}
+        # Changes already reported by the `dev_only` warning, so that rebuilding the plan doesn't repeat it.
+        self._warned_dev_only_changes: t.Set[str] = set()
         self._user_provided_flags = user_provided_flags
         self._selected_models = selected_models
         self._explain = explain
@@ -619,13 +621,19 @@ class PlanBuilder:
                         new.dev_intervals = new.intervals.copy()
 
     def _warn_dev_only_prod_changes(self, restatements: t.Collection[SnapshotId]) -> None:
-        """Warns that breaking and non-breaking changes to `dev_only` models in prod are not backfilled."""
-        if self._is_dev:
+        """Warns that breaking and non-breaking changes to `dev_only` models in prod are not backfilled.
+
+        The plan is rebuilt after every user choice, so only changes that haven't been reported yet are listed.
+        """
+        # Users who explicitly skip the backfill don't need to be told that there won't be one.
+        if self._is_dev or self._skip_backfill or self._empty_backfill:
             return
-        if affected := self._dev_only_prod_changes(restatements):
+        affected = self._dev_only_prod_changes(restatements) - self._warned_dev_only_changes
+        if affected:
+            self._warned_dev_only_changes |= affected
             self._console.log_warning(*_format_dev_only_warning(sorted(affected)))
 
-    def _dev_only_prod_changes(self, restatements: t.Collection[SnapshotId]) -> t.List[str]:
+    def _dev_only_prod_changes(self, restatements: t.Collection[SnapshotId]) -> t.Set[str]:
         """Returns `name (category)` for models whose changes would be backfilled under `full` mode but not in `dev_only`.
 
         With `virtual_environment_mode: dev_only` each model has a single in-place table in prod and the
@@ -634,7 +642,7 @@ class PlanBuilder:
         physical versions, views, symbolic models, ...) or that are rebuilt anyway (forced rebuilds,
         restatements) are not reported.
         """
-        affected: t.List[str] = []
+        affected: t.Set[str] = set()
         for new, old in self._context_diff.modified_snapshots.values():
             # Note: `new.is_forward_only` can't be used below because in the non-full modes every snapshot is
             # categorized as forward-only, so an explicit `--forward-only` plan is indistinguishable from the
@@ -654,7 +662,7 @@ class PlanBuilder:
             display_name = new.display_name(
                 self.environment_naming_info, self._default_catalog, new.model.dialect
             )
-            affected.append(f"{display_name} ({_DEV_ONLY_WARNED_CATEGORIES[new.change_category]})")
+            affected.add(f"{display_name} ({_DEV_ONLY_WARNED_CATEGORIES[new.change_category]})")
         return affected
 
     def _check_destructive_additive_changes(self, directly_modified: t.Set[SnapshotId]) -> None:

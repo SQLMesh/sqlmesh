@@ -4530,6 +4530,7 @@ def _dev_only_plan_builder(
     # Context always sets forward_only=True when the virtual environment mode is not full.
     forward_only: bool = True,
     default_catalog: t.Optional[str] = None,
+    **builder_kwargs: t.Any,
 ) -> t.Tuple[PlanBuilder, t.Any]:
     """Creates a plan builder for a list of `(old_model, new_model)` changes.
 
@@ -4577,6 +4578,7 @@ def _dev_only_plan_builder(
         console=mock_console,
         forward_only=forward_only,
         default_catalog=default_catalog,
+        **builder_kwargs,
     )
     if choice is not None:
         for name, snapshot in new_snapshots.items():
@@ -4663,7 +4665,10 @@ def test_dev_only_prod_directly_modified_warns(
         None,
     )
 
-    # The warning must not be repeated when the plan is built again.
+    # The warning must not be repeated when the plan is built again, including after the plan is
+    # invalidated by a user choice, which happens in the interactive flow.
+    snapshot = next(iter(plan_builder.build().context_diff.snapshots.values()))
+    plan_builder.set_choice(snapshot, choice)
     plan_builder.build()
     console.log_warning.assert_called_once()
 
@@ -4719,6 +4724,14 @@ def test_dev_only_prod_mixed_modes_only_lists_dev_only_models(make_snapshot, moc
     warning = _dev_only_warning(make_snapshot, mocker, changes)
     assert warning
     assert "Affected models: db.a (breaking)." in warning[0]
+
+
+@pytest.mark.parametrize("option", ["skip_backfill", "empty_backfill"])
+def test_dev_only_prod_explicit_no_backfill_does_not_warn(
+    make_snapshot, mocker: MockerFixture, option: str
+):
+    builder_options: t.Dict[str, t.Any] = {option: True}
+    assert _dev_only_warning(make_snapshot, mocker, [_dev_only_change()], **builder_options) is None
 
 
 def test_dev_only_dev_plan_does_not_warn(make_snapshot, mocker: MockerFixture):

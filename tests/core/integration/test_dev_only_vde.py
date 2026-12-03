@@ -100,9 +100,10 @@ def test_virtual_environment_mode_dev_only(
     assert not plan_prod.requires_backfill
     assert not plan_prod.missing_intervals
     dev_only_warnings = [
-        call.args[0]
+        message
         for call in log_warning_spy.call_args_list
-        if "virtual_environment_mode: dev_only" in call.args[0]
+        if "virtual_environment_mode: dev_only"
+        in (message := call.args[0] if call.args else call.kwargs.get("short_message", ""))
     ]
     assert len(dev_only_warnings) == 1
     assert "without a backfill" in dev_only_warnings[0]

@@ -52,7 +52,7 @@ If any downstream models contain a `select *` from the model, SQLMesh attempts t
 | [Non-breaking](#non-breaking-change) | [Indirect](glossary.md#indirect-modification)                                              | [No Backfill](glossary.md#backfill)                |
 
 !!! note
-    The backfill behavior in the table above does not apply to production environments when the project uses the [`dev_only` virtual environment mode](../guides/configuration.md#virtual-data-environment-modes). In that mode each model has a single in-place table in production, so breaking and non-breaking changes are applied going forward without a backfill, and SQLMesh displays a warning listing the affected models. The warning only appears for changes that would have been rebuilt under the default `full` mode, so models with a model-level `forward_only` kind, plain (non-materialized) views, symbolic models (embedded and external), and models with `disable_restatement` enabled are not affected. Use `sqlmesh plan --restate-model "<model>"` to rebuild the data. Note that `--restate-model` can't rebuild models with `disable_restatement` enabled.
+    The backfill behavior in the table above does not apply to production environments when the project uses the [`dev_only` virtual environment mode](../guides/configuration.md#virtual-data-environment-modes). In that mode, changes to existing models in production are applied going forward without a backfill, and SQLMesh displays a warning listing the affected models. Use `sqlmesh plan --restate-model "<model>"` to rebuild the data.
 
 ## Forward-only change
 In addition to categorizing a change as breaking or non-breaking, it can also be classified as forward-only.
