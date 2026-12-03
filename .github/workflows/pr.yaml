@@ -116,7 +116,7 @@ jobs:
       matrix:
         python-version: ['3.9', '3.10', '3.11', '3.12', '3.13']
     env:
-      PYTEST_XDIST_AUTO_NUM_WORKERS: 2
+      PYTEST_XDIST_AUTO_NUM_WORKERS: 4
       UV: '1'
     steps:
       - uses: actions/checkout@v7
