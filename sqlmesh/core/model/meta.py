@@ -305,6 +305,11 @@ class ModelMeta(_Node):
 
         return v
 
+    @field_validator("description", mode="before")
+    @classmethod
+    def _description_validator(cls, v: t.Any) -> t.Optional[str]:
+        return description_to_str(v)
+
     @field_validator("column_descriptions_", mode="before")
     def _column_descriptions_validator(
         cls, vs: t.Any, info: ValidationInfo

@@ -1438,3 +1438,17 @@ def test_audit_formatting_flag_serde():
 
     deserialized_audit = ModelAudit.parse_raw(audit_json)
     assert deserialized_audit.dict() == audit.dict()
+
+
+def test_standalone_audit_description_is_not_checked():
+    # The check that rejects silently blanked descriptions (#6289) applies to models only, so a
+    # standalone audit keeps the previous conversion.
+    audit = load_audit(
+        parse(
+            "AUDIT (name a, standalone TRUE, dialect bigquery, description 'it''s'); SELECT 1",
+            default_dialect="bigquery",
+        ),
+        dialect="bigquery",
+    )
+    assert isinstance(audit, StandaloneAudit)
+    assert audit.description == ""
