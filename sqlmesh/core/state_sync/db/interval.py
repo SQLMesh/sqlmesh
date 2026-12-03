@@ -28,10 +28,6 @@ from sqlmesh.utils.migration import index_text_type
 from sqlmesh.utils import random_id
 from sqlmesh.utils.date import now_timestamp
 
-if t.TYPE_CHECKING:
-    import pandas as pd
-
-
 logger = logging.getLogger(__name__)
 
 
@@ -558,28 +554,6 @@ class IntervalState:
             batch_size=self.SNAPSHOT_BATCH_SIZE,
         ):
             self.engine_adapter.delete_from(self.intervals_table, where)
-
-
-def _intervals_to_df(
-    snapshot_intervals: t.Sequence[
-        t.Tuple[t.Union[SnapshotIdAndVersionLike, SnapshotIntervals], Interval]
-    ],
-    is_dev: bool,
-    is_removed: bool,
-) -> pd.DataFrame:
-    import pandas as pd
-
-    return pd.DataFrame(
-        [
-            _interval_to_df(
-                s,
-                *interval,
-                is_dev=is_dev,
-                is_removed=is_removed,
-            )
-            for s, interval in snapshot_intervals
-        ]
-    )
 
 
 def _interval_to_df(

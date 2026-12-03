@@ -455,6 +455,88 @@ def test_ordinary_run_repairs_failed_refresh_with_simulated_insert_failure(
         evaluator.close()
 
 
+@pytest.mark.parametrize("blocking", [True, False])
+def test_ordinary_run_refresh_audit_certification(refresh_state, tmp_path, blocking):
+    """Replacement must pass blocking audits before PG coverage can be certified."""
+    import duckdb
+    from sqlmesh.core.audit import ModelAudit
+    from sqlmesh.core.environment import EnvironmentNamingInfo
+    from sqlmesh.core.model import IncrementalByTimeRangeKind
+    from sqlmesh.core.scheduler import Scheduler
+    from sqlmesh.core.snapshot import DeployabilityIndex
+    from sqlmesh.core.snapshot.evaluator import SnapshotEvaluator
+    from sqlmesh.utils import CompletionStatus
+
+    state, _ = refresh_state
+    audit = ModelAudit(
+        name="positive_id",
+        query="SELECT id FROM @this_model WHERE id < 0",
+        blocking=blocking,
+    )
+    model = SqlModel(
+        name="recovery.audited",
+        start="2026-11-04",
+        kind=IncrementalByTimeRangeKind(time_column="ds", batch_size=1, lookback=1),
+        query=parse_one("SELECT ds, id FROM audit_source WHERE ds BETWEEN @start_ds AND @end_ds"),
+        audits=[(audit.name, {})],
+        audit_definitions={audit.name: audit},
+    )
+    snapshot = Snapshot.from_node(model, nodes={model.fqn: model}, version="audit_recovery")
+    snapshot.change_category = SnapshotChangeCategory.BREAKING
+    state.push_snapshots([snapshot])
+    warehouse = create_engine_adapter(
+        lambda: duckdb.connect(str(tmp_path / "warehouse.db")), "duckdb", multithreaded=True
+    )
+    evaluator = SnapshotEvaluator(warehouse)
+    scheduler = Scheduler([snapshot], evaluator, state, default_catalog=None, max_workers=1)
+    start = to_timestamp("2026-11-04")
+    cutoff = to_timestamp("2026-11-07")
+
+    def run(end):
+        return scheduler.run(
+            EnvironmentNamingInfo(name="prod"), start=start, end=end, execution_time=end
+        )
+
+    def rows():
+        return warehouse.fetchall(f"SELECT id FROM {snapshot.table_name()} ORDER BY ds")
+
+    try:
+        warehouse.execute("CREATE TABLE audit_source (ds DATE, id INTEGER)")
+        warehouse.execute(
+            "INSERT INTO audit_source VALUES "
+            "(DATE '2026-11-04', 4), (DATE '2026-11-05', 5), (DATE '2026-11-06', 6)"
+        )
+        warehouse.create_schema("sqlmesh__recovery")
+        evaluator.create(
+            [snapshot], {snapshot.snapshot_id: snapshot}, DeployabilityIndex.all_deployable()
+        )
+        assert warehouse.requires_refresh_invalidation(snapshot.table_name()) is True
+        assert run(DAY[1]) == CompletionStatus.SUCCESS
+        assert rows() == [(4,), (5,)]
+        assert read(state, snapshot).intervals == [(start, DAY[1])]
+
+        # The lookback replaces an already completed day with data that fails a real audit.
+        warehouse.execute("UPDATE audit_source SET id = -5 WHERE ds = DATE '2026-11-05'")
+        assert run(cutoff) == (CompletionStatus.FAILURE if blocking else CompletionStatus.SUCCESS)
+        assert rows() == [(4,), (-5,), (6,)]
+        expected = [(start, DAY[0]), (DAY[1], cutoff)] if blocking else [(start, cutoff)]
+        assert read(state, snapshot).intervals == expected
+        state.compact_intervals()
+        assert read(state, snapshot).intervals == expected
+
+        if blocking:
+            warehouse.execute("UPDATE audit_source SET id = 5 WHERE ds = DATE '2026-11-05'")
+            assert run(cutoff) == CompletionStatus.SUCCESS
+            assert rows() == [(4,), (5,), (6,)]
+            assert read(state, snapshot).intervals == [(start, cutoff)]
+            state.compact_intervals()
+            assert read(state, snapshot).intervals == [(start, cutoff)]
+
+        assert run(cutoff) == CompletionStatus.NOTHING_TO_DO
+    finally:
+        evaluator.close()
+
+
 @pytest.mark.parametrize("count", [1, 10000])
 def test_allocator_query_bound_repeated_target(refresh_state, mocker, count):
     state, snapshot = refresh_state
