@@ -35,6 +35,7 @@ from sqlmesh.core.model.kind import (
 )
 from sqlmesh.core.model.seed import Seed
 from sqlmesh.core.plan import Plan, PlanBuilder, SnapshotIntervals
+from sqlmesh.core.plan.builder import MAX_WARNED_MODELS
 from sqlmesh.core.snapshot import (
     DeployabilityIndex,
     Snapshot,
@@ -4592,10 +4593,51 @@ def _dev_only_sql_model(
     return SqlModel(name=name, query=parse_one(query), dialect="duckdb", **kwargs)
 
 
-def _dev_only_downstream_model(
+def _dev_only_change(
+    name: str = "db.a", extra_columns: str = "", **kwargs: t.Any
+) -> t.Tuple[SqlModel, SqlModel]:
+    """Returns an `(old, new)` pair of `dev_only` models where only the query changes."""
+    return (
+        _dev_only_sql_model(f"select 1 as col{extra_columns}", name=name, **kwargs),
+        _dev_only_sql_model(f"select 2 as col{extra_columns}", name=name, **kwargs),
+    )
+
+
+def _dev_only_downstream_change(
     mode: VirtualEnvironmentMode = VirtualEnvironmentMode.DEV_ONLY,
-) -> SqlModel:
-    return _dev_only_sql_model("select col from db.a", name="db.b", virtual_environment_mode=mode)
+) -> t.Tuple[SqlModel, SqlModel]:
+    """Returns an `(old, new)` pair for an unchanged model that selects from `db.a`."""
+    model = _dev_only_sql_model("select col from db.a", name="db.b", virtual_environment_mode=mode)
+    return model, model
+
+
+def _dev_only_warning(
+    make_snapshot,
+    mocker: MockerFixture,
+    changes: t.Sequence[t.Tuple[t.Optional[t.Any], t.Any]],
+    choice: t.Optional[SnapshotChangeCategory] = SnapshotChangeCategory.BREAKING,
+    **kwargs: t.Any,
+) -> t.Optional[t.Tuple[str, t.Optional[str]]]:
+    """Builds the plan and returns the `(short, long)` warning arguments, or None if nothing was logged."""
+    plan_builder, console = _dev_only_plan_builder(
+        make_snapshot, mocker, changes, choice=choice, **kwargs
+    )
+    plan_builder.build()
+    if not console.log_warning.called:
+        return None
+    console.log_warning.assert_called_once()
+    return console.log_warning.call_args.args
+
+
+def _dev_only_seed(content: str) -> SeedModel:
+    return SeedModel(
+        name="db.a",
+        kind=SeedKind(path="./path/to/seed"),
+        seed=Seed(content=content),
+        column_hashes={"col": content},
+        depends_on=set(),
+        virtual_environment_mode=VirtualEnvironmentMode.DEV_ONLY,
+    )
 
 
 @pytest.mark.parametrize(
@@ -4609,19 +4651,16 @@ def test_dev_only_prod_directly_modified_warns(
     make_snapshot, mocker: MockerFixture, choice, expected_category
 ):
     plan_builder, console = _dev_only_plan_builder(
-        make_snapshot,
-        mocker,
-        [(_dev_only_sql_model("select 1 as col"), _dev_only_sql_model("select 2 as col"))],
-        choice=choice,
+        make_snapshot, mocker, [_dev_only_change()], choice=choice
     )
     plan_builder.build()
 
-    console.log_warning.assert_called_once()
-    assert console.log_warning.call_args.args == (
+    console.log_warning.assert_called_once_with(
         "Models changed in production with `virtual_environment_mode: dev_only` are applied "
         "going forward without a backfill, and existing rows are not updated. "
         f"Affected models: db.a ({expected_category}). "
         'To rebuild the data, run `sqlmesh plan --restate-model "<model>"`.',
+        None,
     )
 
     # The warning must not be repeated when the plan is built again.
@@ -4629,39 +4668,22 @@ def test_dev_only_prod_directly_modified_warns(
     console.log_warning.assert_called_once()
 
 
-def test_dev_only_prod_indirect_breaking_warns_with_aggregated_message(
-    make_snapshot, mocker: MockerFixture
+@pytest.mark.parametrize(
+    "choice, expected_models",
+    [
+        (SnapshotChangeCategory.BREAKING, "db.a (breaking), db.b (indirect breaking)"),
+        # Indirect non-breaking changes would not be backfilled under `full` mode either.
+        (SnapshotChangeCategory.NON_BREAKING, "db.a (non-breaking)"),
+    ],
+)
+def test_dev_only_prod_downstream_models(
+    make_snapshot, mocker: MockerFixture, choice, expected_models
 ):
-    plan_builder, console = _dev_only_plan_builder(
-        make_snapshot,
-        mocker,
-        [
-            (_dev_only_sql_model("select 1 as col"), _dev_only_sql_model("select 2 as col")),
-            (_dev_only_downstream_model(), _dev_only_downstream_model()),
-        ],
-        choice=SnapshotChangeCategory.BREAKING,
+    warning = _dev_only_warning(
+        make_snapshot, mocker, [_dev_only_change(), _dev_only_downstream_change()], choice
     )
-    plan_builder.build()
-
-    console.log_warning.assert_called_once()
-    message = console.log_warning.call_args.args[0]
-    assert "Affected models: db.a (breaking), db.b (indirect breaking)." in message
-
-
-def test_dev_only_prod_indirect_non_breaking_is_not_listed(make_snapshot, mocker: MockerFixture):
-    plan_builder, console = _dev_only_plan_builder(
-        make_snapshot,
-        mocker,
-        [
-            (_dev_only_sql_model("select 1 as col"), _dev_only_sql_model("select 2 as col")),
-            (_dev_only_downstream_model(), _dev_only_downstream_model()),
-        ],
-        choice=SnapshotChangeCategory.NON_BREAKING,
-    )
-    plan_builder.build()
-
-    console.log_warning.assert_called_once()
-    assert "Affected models: db.a (non-breaking)." in console.log_warning.call_args.args[0]
+    assert warning
+    assert f"Affected models: {expected_models}." in warning[0]
 
 
 def test_dev_only_prod_metadata_change_does_not_warn(make_snapshot, mocker: MockerFixture):
@@ -4685,125 +4707,51 @@ def test_dev_only_prod_metadata_change_does_not_warn(make_snapshot, mocker: Mock
 
 def test_dev_only_prod_full_mode_does_not_warn(make_snapshot, mocker: MockerFixture):
     full = VirtualEnvironmentMode.FULL
-    plan_builder, console = _dev_only_plan_builder(
-        make_snapshot,
-        mocker,
-        [
-            (
-                _dev_only_sql_model("select 1 as col", virtual_environment_mode=full),
-                _dev_only_sql_model("select 2 as col", virtual_environment_mode=full),
-            ),
-            (_dev_only_downstream_model(full), _dev_only_downstream_model(full)),
-        ],
-        choice=SnapshotChangeCategory.BREAKING,
-    )
-    plan_builder.build()
-    console.log_warning.assert_not_called()
+    changes = [_dev_only_change(virtual_environment_mode=full), _dev_only_downstream_change(full)]
+    assert _dev_only_warning(make_snapshot, mocker, changes) is None
 
 
 def test_dev_only_prod_mixed_modes_only_lists_dev_only_models(make_snapshot, mocker: MockerFixture):
-    full = VirtualEnvironmentMode.FULL
-    plan_builder, console = _dev_only_plan_builder(
-        make_snapshot,
-        mocker,
-        [
-            (
-                _dev_only_sql_model("select 1 as col", name="db.a"),
-                _dev_only_sql_model("select 2 as col", name="db.a"),
-            ),
-            (
-                _dev_only_sql_model("select 1 as col", name="db.c", virtual_environment_mode=full),
-                _dev_only_sql_model("select 2 as col", name="db.c", virtual_environment_mode=full),
-            ),
-        ],
-        choice=SnapshotChangeCategory.BREAKING,
-    )
-    plan_builder.build()
-
-    console.log_warning.assert_called_once()
-    assert "Affected models: db.a (breaking)." in console.log_warning.call_args.args[0]
+    changes = [
+        _dev_only_change("db.a"),
+        _dev_only_change("db.c", virtual_environment_mode=VirtualEnvironmentMode.FULL),
+    ]
+    warning = _dev_only_warning(make_snapshot, mocker, changes)
+    assert warning
+    assert "Affected models: db.a (breaking)." in warning[0]
 
 
 def test_dev_only_dev_plan_does_not_warn(make_snapshot, mocker: MockerFixture):
-    plan_builder, console = _dev_only_plan_builder(
-        make_snapshot,
-        mocker,
-        [(_dev_only_sql_model("select 1 as col"), _dev_only_sql_model("select 2 as col"))],
-        choice=SnapshotChangeCategory.BREAKING,
-        is_dev=True,
-    )
-    plan_builder.build()
-    console.log_warning.assert_not_called()
+    assert _dev_only_warning(make_snapshot, mocker, [_dev_only_change()], is_dev=True) is None
 
 
 def test_dev_only_prod_added_model_does_not_warn(make_snapshot, mocker: MockerFixture):
-    plan_builder, console = _dev_only_plan_builder(
-        make_snapshot, mocker, [(None, _dev_only_sql_model("select 2 as col"))]
-    )
-    plan_builder.build()
-    console.log_warning.assert_not_called()
-
-
-def _dev_only_seed(content: str) -> SeedModel:
-    return SeedModel(
-        name="db.a",
-        kind=SeedKind(path="./path/to/seed"),
-        seed=Seed(content=content),
-        column_hashes={"col": content},
-        depends_on=set(),
-        virtual_environment_mode=VirtualEnvironmentMode.DEV_ONLY,
-    )
+    changes = [(None, _dev_only_sql_model("select 2 as col"))]
+    assert _dev_only_warning(make_snapshot, mocker, changes, choice=None) is None
 
 
 @pytest.mark.parametrize(
     "old_model, new_model",
     [
-        # Seed changes are always rebuilt.
+        # Rebuilt anyway: seed changes, breaking kind changes and changes of the virtual environment mode.
         (_dev_only_seed("old"), _dev_only_seed("new")),
-        # Breaking kind changes are always rebuilt.
         (
             _dev_only_sql_model("select 1 as col, ds", kind=FullKind()),
             _dev_only_sql_model(
                 "select 1 as col, ds", kind=IncrementalByTimeRangeKind(time_column="ds")
             ),
         ),
-        # So are changes of the virtual environment mode.
         (
-            _dev_only_sql_model(
-                "select 1 as col", virtual_environment_mode=VirtualEnvironmentMode.FULL
-            ),
+            _dev_only_sql_model(virtual_environment_mode=VirtualEnvironmentMode.FULL),
             _dev_only_sql_model("select 2 as col"),
         ),
-    ],
-    ids=["seed", "kind_change", "mode_change"],
-)
-def test_dev_only_prod_forced_rebuild_does_not_warn(
-    make_snapshot, mocker: MockerFixture, old_model, new_model
-):
-    plan_builder, console = _dev_only_plan_builder(
-        make_snapshot, mocker, [(old_model, new_model)], choice=SnapshotChangeCategory.BREAKING
-    )
-    plan_builder.build()
-    console.log_warning.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    "old_model, new_model",
-    [
-        (
-            _dev_only_sql_model(
-                "select 1 as col, ds",
-                kind=IncrementalByTimeRangeKind(time_column="ds", forward_only=True),
-            ),
-            _dev_only_sql_model(
-                "select 2 as col, ds",
-                kind=IncrementalByTimeRangeKind(time_column="ds", forward_only=True),
-            ),
+        # Would not be backfilled under `full` mode either.
+        _dev_only_change(
+            extra_columns=", ds",
+            kind=IncrementalByTimeRangeKind(time_column="ds", forward_only=True),
         ),
-        (
-            _dev_only_sql_model("select 1 as col", kind=EmbeddedKind()),
-            _dev_only_sql_model("select 2 as col", kind=EmbeddedKind()),
-        ),
+        _dev_only_change(physical_version="pinned"),
+        _dev_only_change(kind=EmbeddedKind()),
         (
             ExternalModel(
                 name="db.a",
@@ -4816,48 +4764,36 @@ def test_dev_only_prod_forced_rebuild_does_not_warn(
                 virtual_environment_mode=VirtualEnvironmentMode.DEV_ONLY,
             ),
         ),
-        (
-            _dev_only_sql_model("select 1 as col", kind=ViewKind()),
-            _dev_only_sql_model("select 2 as col", kind=ViewKind()),
-        ),
-        (
-            _dev_only_sql_model(
-                "select 1 as col, ds",
-                kind=IncrementalByTimeRangeKind(time_column="ds", disable_restatement=True),
-            ),
-            _dev_only_sql_model(
-                "select 2 as col, ds",
-                kind=IncrementalByTimeRangeKind(time_column="ds", disable_restatement=True),
-            ),
+        _dev_only_change(kind=ViewKind()),
+        _dev_only_change(
+            extra_columns=", ds",
+            kind=IncrementalByTimeRangeKind(time_column="ds", disable_restatement=True),
         ),
     ],
-    ids=["model_forward_only", "embedded", "external", "view", "disable_restatement"],
+    ids=[
+        "seed",
+        "kind_change",
+        "mode_change",
+        "model_forward_only",
+        "physical_version",
+        "embedded",
+        "external",
+        "view",
+        "disable_restatement",
+    ],
 )
-def test_dev_only_prod_models_without_data_to_backfill_do_not_warn(
+def test_dev_only_prod_models_not_backfilled_in_full_mode_do_not_warn(
     make_snapshot, mocker: MockerFixture, old_model, new_model
 ):
-    plan_builder, console = _dev_only_plan_builder(
-        make_snapshot, mocker, [(old_model, new_model)], choice=SnapshotChangeCategory.BREAKING
-    )
-    plan_builder.build()
-    console.log_warning.assert_not_called()
+    assert _dev_only_warning(make_snapshot, mocker, [(old_model, new_model)]) is None
 
 
 def test_dev_only_prod_materialized_view_warns(make_snapshot, mocker: MockerFixture):
-    plan_builder, console = _dev_only_plan_builder(
-        make_snapshot,
-        mocker,
-        [
-            (
-                _dev_only_sql_model("select 1 as col", kind=ViewKind(materialized=True)),
-                _dev_only_sql_model("select 2 as col", kind=ViewKind(materialized=True)),
-            )
-        ],
-        choice=SnapshotChangeCategory.BREAKING,
+    warning = _dev_only_warning(
+        make_snapshot, mocker, [_dev_only_change(kind=ViewKind(materialized=True))]
     )
-    plan_builder.build()
-    console.log_warning.assert_called_once()
-    assert "Affected models: db.a (breaking)." in console.log_warning.call_args.args[0]
+    assert warning
+    assert "Affected models: db.a (breaking)." in warning[0]
 
 
 @pytest.mark.parametrize("forward_only", [True, False])
@@ -4866,99 +4802,46 @@ def test_dev_only_prod_warns_regardless_of_forward_only_flag(
 ):
     # In the non-full modes Context makes all plans forward-only, so an explicit `--forward-only`
     # is indistinguishable from the default and the flag must not affect the warning.
-    plan_builder, console = _dev_only_plan_builder(
-        make_snapshot,
-        mocker,
-        [(_dev_only_sql_model("select 1 as col"), _dev_only_sql_model("select 2 as col"))],
-        choice=SnapshotChangeCategory.BREAKING,
-        forward_only=forward_only,
+    warning = _dev_only_warning(
+        make_snapshot, mocker, [_dev_only_change()], forward_only=forward_only
     )
-    plan_builder.build()
-    console.log_warning.assert_called_once()
+    assert warning
 
 
 def test_dev_only_prod_warning_hides_default_catalog(make_snapshot, mocker: MockerFixture):
-    plan_builder, console = _dev_only_plan_builder(
-        make_snapshot,
-        mocker,
-        [
-            (
-                _dev_only_sql_model("select 1 as col", name="other_catalog.db.a"),
-                _dev_only_sql_model("select 2 as col", name="other_catalog.db.a"),
-            ),
-            (
-                _dev_only_sql_model("select 1 as col", name="main_catalog.db.b"),
-                _dev_only_sql_model("select 2 as col", name="main_catalog.db.b"),
-            ),
-        ],
-        choice=SnapshotChangeCategory.BREAKING,
-        default_catalog="main_catalog",
-    )
-    plan_builder.build()
-
-    console.log_warning.assert_called_once()
-    assert (
-        "Affected models: db.b (breaking), other_catalog.db.a (breaking)."
-        in console.log_warning.call_args.args[0]
-    )
+    changes = [_dev_only_change("other_catalog.db.a"), _dev_only_change("main_catalog.db.b")]
+    warning = _dev_only_warning(make_snapshot, mocker, changes, default_catalog="main_catalog")
+    assert warning
+    assert "Affected models: db.b (breaking), other_catalog.db.a (breaking)." in warning[0]
 
 
-def test_dev_only_prod_restated_model_does_not_warn(make_snapshot, mocker: MockerFixture):
-    plan_builder, console = _dev_only_plan_builder(
-        make_snapshot,
-        mocker,
-        [(_dev_only_sql_model("select 1 as col"), _dev_only_sql_model("select 2 as col"))],
-        choice=SnapshotChangeCategory.BREAKING,
-        restate_models={'"db"."a"'},
-    )
-    plan_builder.build()
-    console.log_warning.assert_not_called()
-
-
-def test_dev_only_prod_downstream_of_restated_model_does_not_warn(
-    make_snapshot, mocker: MockerFixture
+@pytest.mark.parametrize("with_downstream", [False, True])
+def test_dev_only_prod_restated_model_and_downstream_do_not_warn(
+    make_snapshot, mocker: MockerFixture, with_downstream: bool
 ):
-    plan_builder, console = _dev_only_plan_builder(
-        make_snapshot,
-        mocker,
-        [
-            (_dev_only_sql_model("select 1 as col"), _dev_only_sql_model("select 2 as col")),
-            (_dev_only_downstream_model(), _dev_only_downstream_model()),
-        ],
-        choice=SnapshotChangeCategory.BREAKING,
-        restate_models={'"db"."a"'},
-    )
-    plan_builder.build()
-    console.log_warning.assert_not_called()
+    changes = [_dev_only_change()]
+    if with_downstream:
+        changes.append(_dev_only_downstream_change())
+    assert _dev_only_warning(make_snapshot, mocker, changes, restate_models={'"db"."a"'}) is None
 
 
-def test_dev_only_prod_warning_caps_listed_models(make_snapshot, mocker: MockerFixture):
-    def changes(count: int) -> t.List[t.Tuple[SqlModel, SqlModel]]:
-        return [
-            (
-                _dev_only_sql_model("select 1 as col", name=f"db.model_{i:02d}"),
-                _dev_only_sql_model("select 2 as col", name=f"db.model_{i:02d}"),
-            )
-            for i in range(count)
-        ]
+@pytest.mark.parametrize("count", [MAX_WARNED_MODELS, MAX_WARNED_MODELS + 2])
+def test_dev_only_prod_warning_caps_listed_models(make_snapshot, mocker: MockerFixture, count: int):
+    changes = [_dev_only_change(f"db.model_{i:02d}") for i in range(count)]
+    warning = _dev_only_warning(make_snapshot, mocker, changes)
+    assert warning
+    short_message, long_message = warning
+    last_shown = f"db.model_{MAX_WARNED_MODELS - 1:02d} (breaking)"
 
-    # Exactly at the cap: everything is listed and there is no separate log message.
-    plan_builder, console = _dev_only_plan_builder(
-        make_snapshot, mocker, changes(10), choice=SnapshotChangeCategory.BREAKING
-    )
-    plan_builder.build()
-    assert len(console.log_warning.call_args.args) == 1
-    assert "db.model_09 (breaking)." in console.log_warning.call_args.args[0]
-    assert "more" not in console.log_warning.call_args.args[0]
-
-    # Above the cap: the message is truncated and the full list goes to the log message.
-    plan_builder, console = _dev_only_plan_builder(
-        make_snapshot, mocker, changes(12), choice=SnapshotChangeCategory.BREAKING
-    )
-    plan_builder.build()
-    console.log_warning.assert_called_once()
-    short_message, long_message = console.log_warning.call_args.args
-    assert "db.model_09 (breaking) and 2 more." in short_message
-    assert "db.model_10" not in short_message
-    assert "db.model_10 (breaking), db.model_11 (breaking)." in long_message
-    assert "more" not in long_message
+    if count == MAX_WARNED_MODELS:
+        # Exactly at the cap: everything is listed and there is no separate log message.
+        assert f"{last_shown}." in short_message
+        assert "more" not in short_message
+        assert long_message is None
+    else:
+        # Above the cap: the message is truncated and the full list goes to the log message.
+        assert f"{last_shown} and 2 more." in short_message
+        assert f"db.model_{MAX_WARNED_MODELS:02d}" not in short_message
+        assert long_message
+        assert f"db.model_{MAX_WARNED_MODELS:02d} (breaking)" in long_message
+        assert "more" not in long_message
