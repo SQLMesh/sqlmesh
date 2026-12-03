@@ -151,6 +151,7 @@ class Scheduler:
         end_override_per_model: t.Optional[t.Dict[str, datetime]] = None,
         ignore_cron: bool = False,
         end_bounded: bool = False,
+        audit_only: bool = False,
         selected_snapshots: t.Optional[t.Set[str]] = None,
     ) -> SnapshotToIntervals:
         """Find the largest contiguous date interval parameters based only on what is missing.
@@ -853,6 +854,13 @@ class Scheduler:
             environment_naming_info = environment
 
         self.state_sync.refresh_snapshot_intervals(self.snapshots.values())
+
+        deployability_index = deployability_index or (
+            DeployabilityIndex.create(self.snapshots.values(), start=start)
+            if environment_naming_info.name != c.PROD
+            else DeployabilityIndex.all_deployable()
+        )
+
         for s_id, interval in (remove_intervals or {}).items():
             self.snapshots[s_id].remove_interval(interval)
         execution_time = execution_time or now_timestamp()
@@ -867,12 +875,6 @@ class Scheduler:
                 {s.name_version: s.next_auto_restatement_ts for s in self.snapshots.values()}
             )
 
-        deployability_index = deployability_index or (
-            DeployabilityIndex.create(self.snapshots.values(), start=start)
-            if environment_naming_info.name != c.PROD
-            else DeployabilityIndex.all_deployable()
-        )
-
         merged_intervals = self.merged_missing_intervals(
             start,
             end,
@@ -883,6 +885,7 @@ class Scheduler:
             end_override_per_model=end_override_per_model,
             ignore_cron=ignore_cron,
             end_bounded=end_bounded,
+            audit_only=audit_only,
             selected_snapshots=selected_snapshots,
         )
         if not merged_intervals:
@@ -1060,6 +1063,7 @@ def merged_missing_intervals(
     end_override_per_model: t.Optional[t.Dict[str, datetime]] = None,
     ignore_cron: bool = False,
     end_bounded: bool = False,
+    audit_only: bool = False,
 ) -> SnapshotToIntervals:
     """Find the largest contiguous date interval parameters based only on what is missing.
 
@@ -1099,7 +1103,7 @@ def merged_missing_intervals(
         end_bounded=end_bounded,
     )
 
-    if snapshots:
+    if snapshots and not audit_only:
         snapshots_to_intervals = {
             snapshot: interval
             for snapshot, interval in snapshots_to_intervals.items()
