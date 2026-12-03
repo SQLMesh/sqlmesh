@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import typing as t
 import pytest
+from pytest_mock.plugin import MockerFixture
 from sqlmesh.core.model.common import ParsableSql
 import time_machine
 
@@ -25,7 +26,9 @@ pytestmark = pytest.mark.slow
 
 
 @time_machine.travel("2023-01-08 15:00:00 UTC")
-def test_virtual_environment_mode_dev_only(init_and_plan_context: t.Callable):
+def test_virtual_environment_mode_dev_only(
+    init_and_plan_context: t.Callable, mocker: MockerFixture
+):
     context, _ = init_and_plan_context(
         "examples/sushi", config="test_config_virtual_environment_mode_dev_only"
     )
@@ -92,9 +95,20 @@ def test_virtual_environment_mode_dev_only(init_and_plan_context: t.Callable):
     assert min_event_date == to_date("2023-01-07")
 
     # Make sure the changes are applied without backfill in prod
+    log_warning_spy = mocker.spy(context.console, "log_warning")
     plan_prod = context.plan_builder("prod").build()
     assert not plan_prod.requires_backfill
     assert not plan_prod.missing_intervals
+    dev_only_warnings = [
+        call.args[0]
+        for call in log_warning_spy.call_args_list
+        if "virtual_environment_mode: dev_only" in call.args[0]
+    ]
+    assert len(dev_only_warnings) == 1
+    assert "without a backfill" in dev_only_warnings[0]
+    assert "Affected models: sushi.waiter_revenue_by_day (breaking)." in dev_only_warnings[0]
+    # Views have no data to backfill, so the downstream view is not listed.
+    assert "top_waiters" not in dev_only_warnings[0]
     context.apply(plan_prod)
     assert "one" in context.engine_adapter.columns("sushi.waiter_revenue_by_day")
 

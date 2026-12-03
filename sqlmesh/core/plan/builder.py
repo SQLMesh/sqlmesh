@@ -52,6 +52,10 @@ from sqlmesh.utils.errors import NoChangesPlanError, PlanError
 logger = logging.getLogger(__name__)
 
 
+# Maximum number of models listed in the warning about changes to `dev_only` models in prod.
+MAX_WARNED_MODELS = 10
+
+
 class PlanBuilder:
     """Plan Builder constructs a Plan based on user choices for how they want to backfill, preview, etc. their changes.
 
@@ -98,6 +102,7 @@ class PlanBuilder:
         end_override_per_model: A mapping of model FQNs to target end dates.
         ignore_cron: Whether to ignore the node's cron schedule when computing missing intervals.
         explain: Whether to explain the plan instead of applying it.
+        default_catalog: The default catalog used to format model names in user-facing messages.
     """
 
     def __init__(
@@ -138,8 +143,10 @@ class PlanBuilder:
         console: t.Optional[PlanBuilderConsole] = None,
         user_provided_flags: t.Optional[t.Dict[str, UserProvidedFlags]] = None,
         selected_models: t.Optional[t.Set[str]] = None,
+        default_catalog: t.Optional[str] = None,
     ):
         self._context_diff = context_diff
+        self._default_catalog = default_catalog
         self._no_gaps = no_gaps
         self._skip_backfill = skip_backfill
         self._empty_backfill = empty_backfill
@@ -329,6 +336,8 @@ class PlanBuilder:
             earliest_interval_start(self._context_diff.snapshots.values(), self.execution_time),
         )
         models_to_backfill = self._build_models_to_backfill(dag, restatements)
+
+        self._warn_dev_only_prod_changes(restatements)
 
         end_override_per_model = self._end_override_per_model
         if end_override_per_model and self.override_end:
@@ -583,6 +592,70 @@ class PlanBuilder:
                     new.merge_intervals(old)
                     if new.is_forward_only:
                         new.dev_intervals = new.intervals.copy()
+
+    def _warn_dev_only_prod_changes(self, restatements: t.Collection[SnapshotId]) -> None:
+        """Warns that breaking and non-breaking changes to `dev_only` models in prod are not backfilled.
+
+        With `virtual_environment_mode: dev_only` each model has a single in-place table in prod and the
+        snapshot version is fixed, so changes that would be backfilled under `full` mode are applied going
+        forward only. Models that would not be rebuilt under `full` mode either (forward-only kinds, views,
+        symbolic models, ...) or that are rebuilt anyway (forced rebuilds, restatements) are not reported.
+        """
+        if self._is_dev:
+            return
+
+        # Change categories that would trigger a backfill if the model was using `full` mode.
+        category_labels = {
+            SnapshotChangeCategory.BREAKING: "breaking",
+            SnapshotChangeCategory.INDIRECT_BREAKING: "indirect breaking",
+            SnapshotChangeCategory.NON_BREAKING: "non-breaking",
+        }
+        affected: t.Dict[str, str] = {}
+        for new, old in self._context_diff.modified_snapshots.values():
+            # Note: `new.is_forward_only` can't be used below because in the non-full modes every snapshot is
+            # categorized as forward-only, so an explicit `--forward-only` plan is indistinguishable from the
+            # default one and is warned about as well. Only a model-level forward-only kind is excluded.
+            if (
+                not new.is_model
+                or not old.is_model
+                or new.virtual_environment_mode.is_full
+                or new.change_category not in category_labels
+                or new.model.forward_only
+                or new.is_symbolic
+                or (new.is_view and not new.is_materialized_view)
+                or new.disable_restatement
+                or new.snapshot_id in restatements
+                or should_force_rebuild(old, new)
+            ):
+                continue
+            display_name = new.display_name(
+                self.environment_naming_info, self._default_catalog, new.model.dialect
+            )
+            affected[display_name] = category_labels[new.change_category]
+
+        if not affected:
+            return
+
+        def format_models(names: t.List[str]) -> str:
+            return ", ".join(f"{name} ({affected[name]})" for name in names)
+
+        names = sorted(affected)
+        shown, hidden = names[:MAX_WARNED_MODELS], names[MAX_WARNED_MODELS:]
+        message = (
+            "Models changed in production with `virtual_environment_mode: dev_only` are applied "
+            "going forward without a backfill, and existing rows are not updated. "
+            "Affected models: {models}. "
+            'To rebuild the data, run `sqlmesh plan --restate-model "<model>"`.'
+        )
+        if not hidden:
+            self._console.log_warning(message.format(models=format_models(shown)))
+            return
+
+        # The full list is only included in the log message when the displayed one is truncated.
+        self._console.log_warning(
+            message.format(models=f"{format_models(shown)} and {len(hidden)} more"),
+            message.format(models=format_models(names)),
+        )
 
     def _check_destructive_additive_changes(self, directly_modified: t.Set[SnapshotId]) -> None:
         for s_id in sorted(directly_modified):
