@@ -30,6 +30,7 @@ jobs:
           filters: |
             python:
               - 'sqlmesh/**'
+              - 'sqlmesh_dbt/**'
               - 'tests/**'
               - 'examples/**'
               - 'web/server/**'
@@ -161,6 +162,22 @@ jobs:
           name: test-results-style-cicd-${{ matrix.python-version }}
           path: test-results/
           retention-days: 7
+
+  # One check for branch protection to require. When a PR skips the matrix above, GitHub doesn't
+  # report a check for each Python version, so requiring those would block the PR.
+  python-tests:
+    needs: [changes, style-and-cicd-tests]
+    # A skipped required check counts as passing, so this must run even after a failure.
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check that the Python tests passed or weren't needed
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          TESTS: ${{ needs.style-and-cicd-tests.result }}
+        run: |
+          echo "changes: $CHANGES, style-and-cicd-tests: $TESTS"
+          [[ "$CHANGES" == "success" && ( "$TESTS" == "success" || "$TESTS" == "skipped" ) ]]
 
   cicd-tests-windows:
     needs: changes
