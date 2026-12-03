@@ -1106,25 +1106,45 @@ def test_description_values_load_unchanged(field, dialect, value, expected):
 
 @pytest.mark.parametrize("field", ["description", "column_descriptions"])
 @pytest.mark.parametrize(
-    "value, rendered",
+    "dialect, value, rendered",
     [
-        ("'it''s'", "CONCAT('it', 's')"),
-        ("'first half' 'second half'", "CONCAT('first half', 'second half')"),
-        ("TRUE", "TRUE"),
-        ("FALSE", "FALSE"),
-        ("'' 'x'", "CONCAT('', 'x')"),
-        ("('it' 's')", "(CONCAT('it', 's'))"),
-        ("(TRUE)", "(TRUE)"),
-        ("CONCAT(r'a', r'b')", "CONCAT('a', 'b')"),
+        ("bigquery", "'it''s'", "CONCAT('it', 's')"),
+        ("bigquery", "'first half' 'second half'", "CONCAT('first half', 'second half')"),
+        ("bigquery", "TRUE", "TRUE"),
+        ("bigquery", "FALSE", "FALSE"),
+        ("bigquery", "'' 'x'", "CONCAT('', 'x')"),
+        ("bigquery", "('it' 's')", "(CONCAT('it', 's'))"),
+        ("bigquery", "(TRUE)", "(TRUE)"),
+        ("duckdb", "'first half' 'second half'", "CONCAT('first half', 'second half')"),
     ],
 )
-def test_description_compound_expression_raises(field, value, rendered):
+def test_description_compound_expression_raises(field, dialect, value, rendered):
     subject = "model description" if field == "description" else "description of column 'c'"
     with pytest.raises(
         ConfigError,
         match=rf"{subject} must be a single string literal, got: {re.escape(rendered)}$",
     ):
-        _load_with_description(field, value, "bigquery")
+        _load_with_description(field, value, dialect)
+
+
+@pytest.mark.parametrize("field", ["description", "column_descriptions"])
+@pytest.mark.parametrize(
+    "dialect, value",
+    [
+        ("tsql", "CONCAT(N'a', N'b')"),
+        ("postgres", "CONCAT(E'a', E'b')"),
+        ("postgres", "CONCAT($$a$$, $$b$$)"),
+        ("bigquery", "CONCAT(r'a', r'b')"),
+        ("mysql", "CONCAT(x'ab', '')"),
+        ("trino", "CONCAT(U&'a', U&'b')"),
+        ("postgres", "CONCAT(B'01', '')"),
+    ],
+)
+def test_description_dialect_string_types_raise(field, dialect, value):
+    """Text in each dialect-specific string type counts as text that would be lost."""
+    subject = "model description" if field == "description" else "description of column 'c'"
+    with pytest.raises(ConfigError, match=f"{subject} must be a single string literal"):
+        _load_with_description(field, value, dialect)
 
 
 def test_model_jinja_macro_reference_extraction():

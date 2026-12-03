@@ -581,7 +581,13 @@ def description_to_str(v: t.Any, column: t.Optional[str] = None) -> t.Optional[s
             or any(
                 node.name
                 for node in v.find_all(
-                    exp.Literal, exp.National, exp.RawString, exp.ByteString, exp.HexString
+                    exp.Literal,
+                    exp.National,
+                    exp.RawString,
+                    exp.ByteString,
+                    exp.HexString,
+                    exp.UnicodeString,
+                    exp.BitString,
                 )
             )
         )
