@@ -1022,6 +1022,45 @@ def test_before_all_environment_statements_called_first(mocker: MockerFixture, m
     assert env_statements_idx < execute_env_idx < snapshots_to_create_idx
 
 
+def test_representative_snapshot_without_intervals_is_created(mocker: MockerFixture, make_snapshot):
+    # A representative upstream snapshot that has no intervals to evaluate must still be
+    # passed to the evaluator's creation candidates, otherwise its physical table is never
+    # created and the downstream snapshot that references it fails with "Table not found".
+    snapshot_a = make_snapshot(SqlModel(name="a", query=parse_one("SELECT 1 AS id")))
+    snapshot_b = make_snapshot(SqlModel(name="b", query=parse_one("SELECT * FROM a")))
+    snapshot_b = snapshot_b.model_copy(update={"parents": (snapshot_a.snapshot_id,)})
+
+    snapshot_a.categorize_as(SnapshotChangeCategory.BREAKING)
+    snapshot_b.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    mock_snapshot_evaluator = mocker.MagicMock()
+    mock_snapshot_evaluator.get_snapshots_to_create.return_value = []
+
+    scheduler = Scheduler(
+        snapshots=[snapshot_a, snapshot_b],
+        snapshot_evaluator=mock_snapshot_evaluator,
+        state_sync=mocker.MagicMock(),
+        default_catalog=None,
+    )
+
+    # In prod plans every snapshot is considered representative, even the new version of A.
+    deployability_index = DeployabilityIndex.all_deployable()
+
+    merged_intervals = {
+        snapshot_b: [(to_timestamp("2023-01-01"), to_timestamp("2023-01-02"))],
+    }
+
+    scheduler.run_merged_intervals(
+        merged_intervals=merged_intervals,
+        deployability_index=deployability_index,
+        environment_naming_info=EnvironmentNamingInfo(name="prod"),
+        selected_snapshot_ids={snapshot_a.snapshot_id, snapshot_b.snapshot_id},
+    )
+
+    candidates = list(mock_snapshot_evaluator.get_snapshots_to_create.call_args.args[0])
+    assert snapshot_a in candidates
+
+
 def test_dag_transitive_deps(mocker: MockerFixture, make_snapshot):
     # Create a simple dependency chain: A <- B <- C
     snapshot_a = make_snapshot(SqlModel(name="a", query=parse_one("SELECT 1 as id")))

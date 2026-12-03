@@ -505,12 +505,20 @@ class Scheduler:
                     selected_models=selected_models,
                 )
 
-            # We only need to create physical tables if the snapshot is not representative or if it
-            # needs backfill
+            # Representative snapshots normally already have their physical tables created, so they
+            # only need to be created when they are scheduled for backfill. However, a snapshot that
+            # has no intervals to evaluate (for example, a modified view whose inferred start is
+            # closer to the end than a single interval) still needs its physical table or view
+            # created so that downstream models can reference it. `get_snapshots_to_create` skips
+            # data objects that already exist, so including these candidates will not recreate
+            # existing physical tables. Representative seeds are left out because interval-less
+            # seeds are always re-created, and an unchanged seed may not be hydrated.
             snapshots_to_create_candidates = [
                 s
                 for s in selected_snapshots
-                if not deployability_index.is_representative(s) or s in batched_intervals
+                if not deployability_index.is_representative(s)
+                or s in batched_intervals
+                or (s.is_model and not s.is_symbolic and not s.is_seed and not s.intervals)
             ]
             snapshots_to_create = {
                 s.snapshot_id
