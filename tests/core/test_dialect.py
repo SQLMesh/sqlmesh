@@ -1675,3 +1675,33 @@ def test_snowflake_at_if_macro_copy_into():
     )
     sql = q.sql("snowflake")
     assert sql.startswith("@IF(TRUE, COPY INTO"), f"Unexpected output: {sql}"
+
+
+def test_make_drop_exp_includes_object_name():
+    """make_drop_exp must include the object name regardless of SQLGlot version.
+
+    SQLGlot 30.18+ changed exp.Drop from ``this=obj`` to ``tables=[obj]``.
+    Deleting the make_drop_exp shim and reverting to exp.Drop(this=…) would
+    break DROP statements on 30.18+ producing 'DROP TABLE IF EXISTS' with no name.
+    """
+    from sqlmesh.core.dialect import make_drop_exp
+
+    # TABLE
+    t = exp.to_table("myschema.mytable")
+    sql = make_drop_exp(t, kind="TABLE", exists=True).sql()
+    assert "myschema.mytable" in sql, f"Table name missing in DROP TABLE: {sql!r}"
+
+    # VIEW
+    v = exp.to_table("myschema.myview")
+    sql = make_drop_exp(v, kind="VIEW", exists=True).sql()
+    assert "myschema.myview" in sql, f"View name missing in DROP VIEW: {sql!r}"
+
+    # SCHEMA / DATABASE
+    db = exp.Table(this=exp.to_identifier("mydb"))
+    sql = make_drop_exp(db, kind="DATABASE", exists=True).sql()
+    assert "mydb" in sql, f"DB name missing in DROP DATABASE: {sql!r}"
+
+    # COLUMN (used in AlterTable actions)
+    col = exp.column("mycol")
+    sql = make_drop_exp(col, kind="COLUMN").sql()
+    assert "mycol" in sql, f"Column name missing in DROP COLUMN: {sql!r}"
