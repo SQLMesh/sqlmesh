@@ -11,7 +11,7 @@ from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.optimizer.qualify_columns import quote_identifiers
 
 import sqlmesh.core.constants as c
-from sqlmesh.core.dialect import to_schema
+from sqlmesh.core.dialect import make_drop_exp, to_schema
 from sqlmesh.core.engine_adapter.mixins import (
     GetCurrentCatalogFromFunctionMixin,
     ClusteredByMixin,
@@ -194,7 +194,7 @@ class SnowflakeEngineAdapter(
         )
         normalize_identifiers(exists_check, dialect=self.dialect)
         if self.fetchone(exists_check, quote_identifiers=True) is not None:
-            self.execute(exp.Drop(this=exp.Table(this=catalog_name), kind="DATABASE", exists=True))
+            self.execute(make_drop_exp(exp.Table(this=catalog_name), kind="DATABASE", exists=True))
         else:
             logger.warning(
                 f"Not dropping database {catalog_name.sql(dialect=self.dialect)} because there is no indication it is '{c.SQLMESH_MANAGED}'"

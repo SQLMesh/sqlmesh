@@ -1975,6 +1975,23 @@ def is_meta_expression(v: t.Any) -> bool:
     return isinstance(v, (Audit, Metric, Model))
 
 
+# SQLGlot 30.18+ changed exp.Drop from using `this=obj` to `tables=[obj]`.
+# Detect once at import time and provide a cross-version helper.
+_DROP_USES_TABLES: bool = "tables" in exp.Drop.arg_types
+
+
+def make_drop_exp(obj: exp.Expression, **kwargs: t.Any) -> exp.Drop:
+    """Create an exp.Drop expression compatible with SQLGlot >=30.14.
+
+    In SQLGlot 30.14–30.17 the object being dropped is passed as ``this=obj``.
+    From 30.18 onward the argument was renamed to ``tables=[obj]``.  This helper
+    detects which ABI is active at import time so callers stay version-agnostic.
+    """
+    if _DROP_USES_TABLES:
+        return exp.Drop(tables=[obj], **kwargs)
+    return exp.Drop(this=obj, **kwargs)
+
+
 def replace_merge_table_aliases(expression: exp.Expr, dialect: t.Optional[str] = None) -> exp.Expr:
     """
     Resolves references from the "source" and "target" tables (or their DBT equivalents)

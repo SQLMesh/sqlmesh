@@ -23,6 +23,7 @@ from sqlglot.optimizer.qualify_columns import quote_identifiers
 
 from sqlmesh.core.dialect import (
     add_table,
+    make_drop_exp,
     schema_,
     select_from_values_for_batch_range,
     to_schema,
@@ -1212,7 +1213,7 @@ class EngineAdapter:
         if cascade and kind.upper() in self.SUPPORTED_DROP_CASCADE_OBJECT_KINDS:
             drop_args["cascade"] = cascade
 
-        self.execute(exp.Drop(this=exp.to_table(name), kind=kind, exists=exists, **drop_args))
+        self.execute(make_drop_exp(exp.to_table(name), kind=kind, exists=exists, **drop_args))
         self._clear_data_object_cache(name)
 
     def get_alter_operations(
