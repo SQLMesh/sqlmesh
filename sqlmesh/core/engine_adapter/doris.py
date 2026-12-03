@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import logging
 import re
 import time
@@ -9,7 +10,7 @@ import typing as t
 
 from sqlglot import exp, parse_one
 
-from sqlmesh.core.engine_adapter.base import EngineAdapter
+from sqlmesh.core.engine_adapter.base import EngineAdapter, _decoded_str
 from sqlmesh.core.engine_adapter.mysql import MySQLEngineAdapter
 from sqlmesh.core.engine_adapter.shared import (
     CommentCreationView,
@@ -32,6 +33,55 @@ _HASH_RE = re.compile(r"^HASH\s*\((.+)\)$", re.IGNORECASE)
 _PARTITION_FUNC_RE = re.compile(r"^(RANGE|LIST)\s*\((.+)\)$", re.IGNORECASE)
 
 
+def _build_doris_schema_differ_kwargs(dialect: str = "doris") -> t.Dict[str, t.Any]:
+    tinyint_t = exp.DataType.build("TINYINT", dialect=dialect)
+    smallint_t = exp.DataType.build("SMALLINT", dialect=dialect)
+    int_t = exp.DataType.build("INT", dialect=dialect)
+    bigint_t = exp.DataType.build("BIGINT", dialect=dialect)
+    largeint_t = exp.DataType.build("LARGEINT", dialect=dialect, udt=True)
+    float_t = exp.DataType.build("FLOAT", dialect=dialect)
+    double_t = exp.DataType.build("DOUBLE", dialect=dialect)
+    decimal_t = exp.DataType.build("DECIMAL", dialect=dialect)
+    char_t = exp.DataType.build("CHAR", dialect=dialect)
+    varchar_t = exp.DataType.build("VARCHAR", dialect=dialect)
+    string_t = exp.DataType.build("STRING", dialect=dialect)
+    date_t = exp.DataType.build("DATE", dialect=dialect)
+    datetime_t = exp.DataType.build("DATETIME", dialect=dialect)
+    datetime_prec_types = [
+        exp.DataType.build(f"DATETIME({p})", dialect=dialect) for p in range(0, 7)
+    ]
+
+    return {
+        "parameterized_type_defaults": {
+            decimal_t.this: [(38, 9), (9, 0), (0,)],
+            char_t.this: [(1,)],
+            varchar_t.this: [(65533,)],
+            datetime_t.this: [(0,)],
+            tinyint_t.this: [(4,)],
+            smallint_t.this: [(6,)],
+            int_t.this: [(11,)],
+            bigint_t.this: [(20,)],
+        },
+        "types_with_unlimited_length": {
+            string_t.this: {varchar_t.this, char_t.this, string_t.this},
+            varchar_t.this: {varchar_t.this, char_t.this},
+        },
+        "compatible_types": {
+            tinyint_t: {smallint_t, int_t, bigint_t, largeint_t, double_t, string_t},
+            smallint_t: {int_t, bigint_t, largeint_t, double_t, string_t},
+            int_t: {bigint_t, largeint_t, double_t, string_t},
+            bigint_t: {largeint_t, string_t},
+            largeint_t: {string_t},
+            float_t: {double_t, string_t},
+            double_t: {string_t},
+            date_t: {datetime_t, *datetime_prec_types},
+            datetime_t: set(datetime_prec_types),
+            datetime_prec_types[0]: {datetime_t, *datetime_prec_types[1:]},
+            **{datetime_prec_types[p]: set(datetime_prec_types[p + 1 :]) for p in range(1, 6)},
+        },
+    }
+
+
 @set_catalog()
 class DorisEngineAdapter(MySQLEngineAdapter):
     DIALECT = "doris"
@@ -40,14 +90,68 @@ class DorisEngineAdapter(MySQLEngineAdapter):
     SUPPORTS_INDEXES = False
     SUPPORTS_TUPLE_IN = False
     COMMENT_CREATION_VIEW = CommentCreationView.IN_SCHEMA_DEF_NO_COMMANDS
-    SCHEMA_DIFFER_KWARGS = {
-        "parameterized_type_defaults": {
-            exp.DataType.build("DECIMAL", dialect=DIALECT).this: [(38, 9), (9, 0), (0,)],
-            exp.DataType.build("CHAR", dialect=DIALECT).this: [(1,)],
-            exp.DataType.build("VARCHAR", dialect=DIALECT).this: [(65533,)],
-            exp.DataType.build("DATETIME", dialect=DIALECT).this: [(0,)],
-        },
-    }
+    SCHEMA_DIFFER_KWARGS = _build_doris_schema_differ_kwargs(DIALECT)
+
+    # Override: Base EngineAdapter.columns() parses DESCRIBE output without normalizing
+    # Doris-specific type aliases (DECIMALV2/V3, DATETIMEV2, DATEV2, JSONB, TINYINT(1),
+    # integer display widths, LARGEINT) or stripping STRUCT field quotes/NULL constraints.
+    def columns(
+        self, table_name: TableName, include_pseudo_columns: bool = False
+    ) -> t.Dict[str, exp.DataType]:
+        self.execute(exp.Describe(this=exp.to_table(table_name), kind="TABLE"))
+        describe_output = self.cursor.fetchall()
+        cols: t.Dict[str, exp.DataType] = {}
+        for row in itertools.takewhile(
+            lambda r: not _decoded_str(r[0]).startswith("#"),
+            describe_output,
+        ):
+            column_name = _decoded_str(row[0]).strip() if len(row) > 0 and row[0] else ""
+            raw_type = _decoded_str(row[1]).strip() if len(row) > 1 and row[1] else ""
+            if column_name and raw_type:
+                cols[column_name] = self._parse_describe_type(raw_type)
+        return cols
+
+    @classmethod
+    def _parse_describe_type(cls, raw_type: str) -> exp.DataType:
+        # Negative lookahead prevents rewriting STRUCT field names (e.g. `datev2:INT`).
+        normalized = re.sub(
+            r"\bDECIMALV[23]\b(?!\s*`?\s*:)", "DECIMAL", raw_type, flags=re.IGNORECASE
+        )
+        normalized = re.sub(
+            r"\bDATETIMEV2\b(?!\s*`?\s*:)", "DATETIME", normalized, flags=re.IGNORECASE
+        )
+        normalized = re.sub(r"\bDATEV2\b(?!\s*`?\s*:)", "DATE", normalized, flags=re.IGNORECASE)
+        normalized = re.sub(r"\bJSONB\b(?!\s*`?\s*:)", "JSON", normalized, flags=re.IGNORECASE)
+        normalized = re.sub(
+            r"\bLARGEINT(?:\(\d+\)|\b)(?!\s*`?\s*:)",
+            "LARGEINT",
+            normalized,
+            flags=re.IGNORECASE,
+        )
+        normalized = re.sub(r"\bTINYINT\(1\)", "BOOLEAN", normalized, flags=re.IGNORECASE)
+        normalized = re.sub(
+            r"\b(TINYINT|SMALLINT|INT|BIGINT)\(\d+\)",
+            r"\1",
+            normalized,
+            flags=re.IGNORECASE,
+        )
+        dtype = exp.DataType.build(normalized, dialect=cls.DIALECT, udt=True)
+        for col_def in dtype.find_all(exp.ColumnDef):
+            if isinstance(col_def.this, exp.Identifier) and col_def.this.quoted:
+                col_def.this.set("quoted", False)
+            constraints = [
+                c
+                for c in (col_def.args.get("constraints") or [])
+                if not (
+                    isinstance(c, exp.NotNullColumnConstraint) and bool(c.args.get("allow_null"))
+                )
+                and not (
+                    isinstance(getattr(c, "kind", None), exp.NotNullColumnConstraint)
+                    and bool(c.kind.args.get("allow_null"))
+                )
+            ]
+            col_def.set("constraints", constraints or None)
+        return dtype
 
     # Override: No capability flag converts unconditional DELETE ... WHERE TRUE
     # (emitted by replace_query / SCD_TYPE_2 when SUPPORTS_REPLACE_TABLE = False) to
