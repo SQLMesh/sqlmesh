@@ -1070,6 +1070,63 @@ def test_column_descriptions_dotted_identifier():
     }
 
 
+def _load_with_description(field: str, value: str, dialect: str):
+    """Loads a model that sets the given description field to a raw SQL value."""
+    meta = (
+        f"description {value}" if field == "description" else f"column_descriptions (c = {value})"
+    )
+    expressions = d.parse(
+        f"MODEL (name db.m, dialect {dialect}, {meta}); SELECT 1 AS c", default_dialect=dialect
+    )
+    return load_sql_based_model(expressions, dialect=dialect, variables={"v": "hello"})
+
+
+@pytest.mark.parametrize("field", ["description", "column_descriptions"])
+@pytest.mark.parametrize(
+    "dialect, value, expected",
+    [
+        ("bigquery", "'plain'", "plain"),
+        ("bigquery", r"'it\'s'", "it's"),
+        ("duckdb", "'it''s'", "it's"),
+        ("bigquery", "some_ident", "some_ident"),
+        ("bigquery", "''", ""),
+        # Values that are empty anyway must keep loading as "".
+        ("tsql", "N''", ""),
+        ("postgres", "$$$$", ""),
+        ("bigquery", "@v", "hello"),
+    ],
+)
+def test_description_values_load_unchanged(field, dialect, value, expected):
+    model = _load_with_description(field, value, dialect)
+    if field == "description":
+        assert model.description == expected
+    else:
+        assert model.column_descriptions == {"c": expected}
+
+
+@pytest.mark.parametrize("field", ["description", "column_descriptions"])
+@pytest.mark.parametrize(
+    "value, rendered",
+    [
+        ("'it''s'", "CONCAT('it', 's')"),
+        ("'first half' 'second half'", "CONCAT('first half', 'second half')"),
+        ("TRUE", "TRUE"),
+        ("FALSE", "FALSE"),
+        ("'' 'x'", "CONCAT('', 'x')"),
+        ("('it' 's')", "(CONCAT('it', 's'))"),
+        ("(TRUE)", "(TRUE)"),
+        ("CONCAT(r'a', r'b')", "CONCAT('a', 'b')"),
+    ],
+)
+def test_description_compound_expression_raises(field, value, rendered):
+    subject = "model description" if field == "description" else "description of column 'c'"
+    with pytest.raises(
+        ConfigError,
+        match=rf"{subject} must be a single string literal, got: {re.escape(rendered)}$",
+    ):
+        _load_with_description(field, value, "bigquery")
+
+
 def test_model_jinja_macro_reference_extraction():
     @macro()
     def test_macro(**kwargs) -> None:
