@@ -1,6 +1,7 @@
 # type: ignore
 
 import threading
+import time
 import typing as t
 
 import pandas as pd  # noqa: TID253
@@ -10,9 +11,11 @@ from pytest_mock import MockerFixture
 from sqlglot import exp, parse_one
 
 from sqlmesh.core.engine_adapter import FabricEngineAdapter
+from sqlmesh.core.engine_adapter import fabric as fabric_module
 from sqlmesh.core.engine_adapter.fabric import FabricHttpClient
 from tests.core.engine_adapter import to_sql_calls
 from sqlmesh.core.engine_adapter.shared import DataObject, DataObjectType
+from sqlmesh.utils.errors import SQLMeshError
 
 pytestmark = [pytest.mark.engine, pytest.mark.fabric]
 
@@ -20,6 +23,14 @@ pytestmark = [pytest.mark.engine, pytest.mark.fabric]
 @pytest.fixture
 def adapter(make_mocked_engine_adapter: t.Callable) -> FabricEngineAdapter:
     return make_mocked_engine_adapter(FabricEngineAdapter)
+
+
+@pytest.fixture(autouse=True)
+def _reset_dropped_warehouses() -> t.Iterator[None]:
+    # The drop timestamps are process-wide, so keep them from leaking between tests.
+    fabric_module._dropped_warehouses.clear()
+    yield
+    fabric_module._dropped_warehouses.clear()
 
 
 @pytest.fixture
@@ -895,3 +906,229 @@ def test_connection_factory_failure_logs_target_warehouse(caplog: pytest.LogCapt
         adapter._connection_pool.get()
 
     assert "core__dev" in caplog.text
+
+
+LOGIN_REJECTED = RuntimeError(
+    "('28000', '[28000] [Microsoft][ODBC Driver 18 for SQL Server][SQL Server]Could not login "
+    "because the authentication failed. (18456) (SQLDriverConnect)')"
+)
+
+
+def _adapter_with_factory(factory: t.Callable) -> FabricEngineAdapter:
+    return FabricEngineAdapter(factory, dialect="fabric", default_catalog="core", database="core")
+
+
+def _drop_warehouse(name: str, mocker: MockerFixture) -> None:
+    dropper = _adapter_with_factory(mocker.MagicMock())
+    dropper._connection_pool.set_attribute("api_client", mocker.MagicMock())
+    dropper._drop_catalog(exp.to_identifier(name))
+
+
+def test_login_rejection_is_retried_after_recent_drop_from_another_adapter(
+    mocker: MockerFixture,
+):
+    sleep = mocker.patch("time.sleep")
+    _drop_warehouse("core__dev", mocker)
+    factory = mocker.MagicMock(side_effect=[LOGIN_REJECTED, LOGIN_REJECTED, "connection"])
+    adapter = _adapter_with_factory(factory)
+
+    assert adapter._connection_pool.get() == "connection"
+    assert factory.call_count == 3
+    assert sleep.call_count == 2
+
+
+def test_login_rejection_is_not_retried_without_recent_drop(mocker: MockerFixture):
+    sleep = mocker.patch("time.sleep")
+    factory = mocker.MagicMock(side_effect=LOGIN_REJECTED)
+    adapter = _adapter_with_factory(factory)
+
+    with pytest.raises(RuntimeError, match="18456"):
+        adapter._connection_pool.get()
+
+    assert factory.call_count == 1
+    sleep.assert_not_called()
+
+
+def test_login_rejection_is_not_retried_after_drop_expires(mocker: MockerFixture):
+    mocker.patch("time.sleep")
+    _drop_warehouse("core__dev", mocker)
+    mocker.patch("time.monotonic", return_value=time.monotonic() + 3600)
+    factory = mocker.MagicMock(side_effect=LOGIN_REJECTED)
+    adapter = _adapter_with_factory(factory)
+
+    with pytest.raises(RuntimeError, match="18456"):
+        adapter._connection_pool.get()
+
+    assert factory.call_count == 1
+
+
+def test_other_connection_errors_are_not_retried_after_drop(mocker: MockerFixture):
+    sleep = mocker.patch("time.sleep")
+    _drop_warehouse("core__dev", mocker)
+    factory = mocker.MagicMock(side_effect=RuntimeError("network unreachable"))
+    adapter = _adapter_with_factory(factory)
+
+    with pytest.raises(RuntimeError, match="network unreachable"):
+        adapter._connection_pool.get()
+
+    assert factory.call_count == 1
+    sleep.assert_not_called()
+
+
+def test_login_to_dropped_warehouse_is_not_retried_but_recreated_one_is(mocker: MockerFixture):
+    mocker.patch("time.sleep")
+    _drop_warehouse("core__dev", mocker)
+    factory = mocker.MagicMock(side_effect=[LOGIN_REJECTED, "connection"])
+    adapter = _adapter_with_factory(factory)
+    adapter._target_catalog = "core__dev"
+
+    with pytest.raises(RuntimeError, match="18456"):
+        adapter._connection_pool.get()
+    assert factory.call_count == 1
+
+    adapter._connection_pool.set_attribute("api_client", mocker.MagicMock())
+    adapter._create_catalog(exp.to_identifier("core__dev"))
+
+    assert adapter._connection_pool.get() == "connection"
+    assert factory.call_count == 2
+
+
+def test_default_warehouse_login_is_retried_after_other_drop_but_not_its_own(
+    mocker: MockerFixture,
+):
+    mocker.patch("time.sleep")
+    _drop_warehouse("core__dev", mocker)
+    factory = mocker.MagicMock(side_effect=[LOGIN_REJECTED, "connection"])
+    adapter = _adapter_with_factory(factory)
+    assert adapter._connection_pool.get() == "connection"
+
+    _drop_warehouse("core", mocker)
+    factory = mocker.MagicMock(side_effect=LOGIN_REJECTED)
+    adapter = _adapter_with_factory(factory)
+    with pytest.raises(RuntimeError, match="18456"):
+        adapter._connection_pool.get()
+    assert factory.call_count == 1
+
+
+def test_login_rejection_is_raised_when_retries_run_out(
+    mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+):
+    mocker.patch("time.sleep")
+    _drop_warehouse("core__dev", mocker)
+    factory = mocker.MagicMock(side_effect=LOGIN_REJECTED)
+    adapter = _adapter_with_factory(factory)
+    adapter._target_catalog = "other"
+
+    with caplog.at_level("WARNING"), pytest.raises(RuntimeError) as exc_info:
+        adapter._connection_pool.get()
+
+    assert exc_info.value is LOGIN_REJECTED
+    assert factory.call_count > 1
+    assert "other" in caplog.text
+
+
+def _warehouses_response(mocker: MockerFixture, *warehouses: t.Tuple[str, str]) -> t.Any:
+    resp = mocker.MagicMock()
+    resp.json.return_value = {"value": [{"displayName": n, "id": i} for n, i in warehouses]}
+    return resp
+
+
+def _delete_response(mocker: MockerFixture, status_code: int) -> t.Any:
+    resp = mocker.MagicMock()
+    resp.status_code = status_code
+    if status_code >= 400:
+        resp.raise_for_status.side_effect = requests.HTTPError(response=resp)
+    return resp
+
+
+def test_delete_warehouse_tries_every_id_with_the_name(
+    fabric_http_client: FabricHttpClient, mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+) -> None:
+    mocker.patch("time.sleep")
+    session = fabric_http_client.session
+    session.get.return_value = _warehouses_response(mocker, ("wh", "stale-id"), ("wh", "new-id"))
+    session.delete.side_effect = [_delete_response(mocker, 404), _delete_response(mocker, 200)]
+
+    with caplog.at_level("INFO"):
+        fabric_http_client.delete_warehouse("wh")
+
+    assert [c.args[0].rsplit("/", 1)[1] for c in session.delete.call_args_list] == [
+        "stale-id",
+        "new-id",
+    ]
+    assert "Successfully deleted Fabric warehouse: wh" in caplog.text
+    assert "200" in caplog.text
+
+
+def test_delete_warehouse_relists_when_only_stale_id_is_listed(
+    fabric_http_client: FabricHttpClient, mocker: MockerFixture
+) -> None:
+    sleep = mocker.patch("time.sleep")
+    session = fabric_http_client.session
+    session.get.side_effect = [
+        _warehouses_response(mocker, ("wh", "stale-id")),
+        _warehouses_response(mocker),
+        _warehouses_response(mocker, ("wh", "new-id")),
+    ]
+    session.delete.side_effect = [_delete_response(mocker, 404), _delete_response(mocker, 202)]
+
+    fabric_http_client.delete_warehouse("wh")
+
+    assert session.delete.call_count == 2
+    assert session.delete.call_args.args[0].endswith("/new-id")
+    assert sleep.call_count == 2
+
+
+def test_delete_warehouse_succeeds_when_name_stays_absent_after_404(
+    fabric_http_client: FabricHttpClient, mocker: MockerFixture
+) -> None:
+    mocker.patch("time.sleep")
+    session = fabric_http_client.session
+    session.get.side_effect = [
+        _warehouses_response(mocker, ("wh", "stale-id")),
+        *[_warehouses_response(mocker)] * (fabric_module._DELETE_ATTEMPTS - 1),
+    ]
+    session.delete.return_value = _delete_response(mocker, 404)
+
+    fabric_http_client.delete_warehouse("wh")
+
+    assert session.delete.call_count == 1
+
+
+def test_delete_warehouse_raises_naming_warehouse_when_never_resolved(
+    fabric_http_client: FabricHttpClient, mocker: MockerFixture
+) -> None:
+    mocker.patch("time.sleep")
+    session = fabric_http_client.session
+    session.get.return_value = _warehouses_response(mocker, ("wh", "stale-id"))
+    session.delete.return_value = _delete_response(mocker, 404)
+
+    with pytest.raises(SQLMeshError, match="wh"):
+        fabric_http_client.delete_warehouse("wh")
+
+
+def test_delete_warehouse_non_404_error_raises_immediately(
+    fabric_http_client: FabricHttpClient, mocker: MockerFixture
+) -> None:
+    sleep = mocker.patch("time.sleep")
+    session = fabric_http_client.session
+    session.get.return_value = _warehouses_response(mocker, ("wh", "id-1"), ("wh", "id-2"))
+    session.delete.return_value = _delete_response(mocker, 500)
+
+    with pytest.raises(requests.HTTPError):
+        fabric_http_client.delete_warehouse("wh")
+
+    assert session.delete.call_count == 1
+    sleep.assert_not_called()
+
+
+def test_delete_warehouse_missing_name_respects_if_exists(
+    fabric_http_client: FabricHttpClient, mocker: MockerFixture
+) -> None:
+    fabric_http_client.session.get.return_value = _warehouses_response(mocker, ("other", "id"))
+
+    fabric_http_client.delete_warehouse("wh")
+    with pytest.raises(SQLMeshError):
+        fabric_http_client.delete_warehouse("wh", if_exists=False)
+
+    fabric_http_client.session.delete.assert_not_called()
