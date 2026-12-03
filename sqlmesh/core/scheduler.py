@@ -15,7 +15,7 @@ from sqlmesh.core.execution_observation import (
 )
 from sqlmesh.core.environment import EnvironmentNamingInfo, execute_environment_statements
 from sqlmesh.core.macros import RuntimeStage
-from sqlmesh.core.model.definition import AuditResult
+from sqlmesh.core.model.definition import AuditResult, SeedModel
 from sqlmesh.core.node import IntervalUnit
 from sqlmesh.core.notification_target import (
     NotificationEvent,
@@ -505,20 +505,26 @@ class Scheduler:
                     selected_models=selected_models,
                 )
 
-            # Representative snapshots normally already have their physical tables created, so they
-            # only need to be created when they are scheduled for backfill. However, a snapshot that
-            # has no intervals to evaluate (for example, a modified view whose inferred start is
-            # closer to the end than a single interval) still needs its physical table or view
-            # created so that downstream models can reference it. `get_snapshots_to_create` skips
-            # data objects that already exist, so including these candidates will not recreate
-            # existing physical tables. Representative seeds are left out because interval-less
-            # seeds are always re-created, and an unchanged seed may not be hydrated.
+            # Representative snapshots normally already have their physical tables created, so
+            # they only need to be created when they are scheduled for backfill. However, a
+            # non-symbolic model snapshot that has no intervals to evaluate (for example, a
+            # modified view whose inferred start is closer to the end than a single interval)
+            # still needs its data object created so that downstream models can reference it.
+            # `get_snapshots_to_create` skips data objects that already exist, so including these
+            # candidates will not recreate existing physical tables. Interval-less seeds are only
+            # included when hydrated, because an unchanged seed sourced from state has no content
+            # and cannot be re-created.
             snapshots_to_create_candidates = [
                 s
                 for s in selected_snapshots
                 if not deployability_index.is_representative(s)
                 or s in batched_intervals
-                or (s.is_model and not s.is_symbolic and not s.is_seed and not s.intervals)
+                or (
+                    s.is_model
+                    and not s.is_symbolic
+                    and not s.intervals
+                    and (not s.is_seed or t.cast(SeedModel, s.model).is_hydrated)
+                )
             ]
             snapshots_to_create = {
                 s.snapshot_id

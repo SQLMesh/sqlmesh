@@ -8,11 +8,13 @@ from sqlglot.helper import first
 from sqlmesh.core.context import Context, ExecutionContext
 from sqlmesh.core.environment import EnvironmentNamingInfo
 from sqlmesh.core.macros import RuntimeStage
-from sqlmesh.core.model import load_sql_based_model
+from sqlmesh.core.model import ExternalModel, Seed, SeedModel, load_sql_based_model
 from sqlmesh.core.model.definition import AuditResult, SqlModel
 from sqlmesh.core.model.kind import (
+    ExternalKind,
     IncrementalByTimeRangeKind,
     IncrementalByUniqueKeyKind,
+    SeedKind,
     TimeColumn,
     SCDType2ByColumnKind,
 )
@@ -1059,6 +1061,59 @@ def test_representative_snapshot_without_intervals_is_created(mocker: MockerFixt
 
     candidates = list(mock_snapshot_evaluator.get_snapshots_to_create.call_args.args[0])
     assert snapshot_a in candidates
+
+
+def test_interval_less_seed_and_symbolic_snapshot_creation_candidates(
+    mocker: MockerFixture, make_snapshot
+):
+    hydrated_seed = make_snapshot(
+        SeedModel(
+            name="hydrated_seed",
+            kind=SeedKind(path="./seed.csv"),
+            seed=Seed(content="id\n1"),
+            column_hashes={"id": "hash"},
+            depends_on=set(),
+        )
+    )
+    # An unchanged seed is sourced from state without its content, so it cannot be created.
+    unhydrated_seed = make_snapshot(
+        SeedModel(
+            name="unhydrated_seed",
+            kind=SeedKind(path="./seed.csv"),
+            seed=Seed(content="id\n1"),
+            column_hashes={"id": "hash"},
+            depends_on=set(),
+        ).to_dehydrated()
+    )
+    symbolic_model = make_snapshot(ExternalModel(name="external", kind=ExternalKind()))
+
+    snapshots = [hydrated_seed, unhydrated_seed, symbolic_model]
+    for snapshot in snapshots:
+        snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    mock_snapshot_evaluator = mocker.MagicMock()
+    mock_snapshot_evaluator.get_snapshots_to_create.return_value = []
+
+    scheduler = Scheduler(
+        snapshots=snapshots,
+        snapshot_evaluator=mock_snapshot_evaluator,
+        state_sync=mocker.MagicMock(),
+        default_catalog=None,
+    )
+
+    scheduler.run_merged_intervals(
+        merged_intervals={},
+        deployability_index=DeployabilityIndex.all_deployable(),
+        environment_naming_info=EnvironmentNamingInfo(name="prod"),
+        selected_snapshot_ids={s.snapshot_id for s in snapshots},
+    )
+
+    candidate_ids = [
+        s.snapshot_id for s in mock_snapshot_evaluator.get_snapshots_to_create.call_args.args[0]
+    ]
+    assert hydrated_seed.snapshot_id in candidate_ids
+    assert unhydrated_seed.snapshot_id not in candidate_ids
+    assert symbolic_model.snapshot_id not in candidate_ids
 
 
 def test_dag_transitive_deps(mocker: MockerFixture, make_snapshot):

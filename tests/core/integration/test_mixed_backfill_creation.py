@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
 from pathlib import Path
@@ -107,3 +108,83 @@ def test_mixed_backfill_creates_representative_view_without_intervals(tmp_path: 
     assert plan.requires_backfill
 
     context.apply(plan)
+
+    # B must be recreated against A's new physical table and remain queryable.
+    assert context.fetchdf("SELECT * FROM test.b").to_dict("records") == [
+        {"id": 1, "val": 20, "c_id": 10}
+    ]
+
+
+@time_machine.travel("2023-01-08 15:00:00 UTC")
+def test_interval_less_seed_is_created_for_downstream_model(tmp_path: Path):
+    models_dir = tmp_path / "models"
+    seeds_dir = tmp_path / "seeds"
+
+    create_temp_file(
+        tmp_path,
+        seeds_dir / "raw.csv",
+        "id,val\n1,10\n",
+    )
+    create_temp_file(
+        tmp_path,
+        models_dir / "seed.sql",
+        dedent("""
+            MODEL (
+                name test.seed,
+                kind SEED (
+                    path '../seeds/raw.csv'
+                ),
+                start '2023-01-08',
+                cron '@daily'
+            );
+        """),
+    )
+    create_temp_file(
+        tmp_path,
+        models_dir / "downstream.sql",
+        dedent("""
+            MODEL (
+                name test.downstream,
+                kind VIEW,
+                cron '@daily'
+            );
+
+            SELECT id, val FROM test.seed
+        """),
+    )
+    # Force the mixed-backfill path, where physical objects are created by the scheduler
+    # instead of the physical layer update stage.
+    create_temp_file(
+        tmp_path,
+        models_dir / "trigger.sql",
+        dedent("""
+            MODEL (
+                name test.trigger,
+                kind FULL,
+                start '2022-01-01',
+                cron '@daily'
+            );
+
+            SELECT 1 AS id
+        """),
+    )
+
+    context = Context(paths=tmp_path, config=Config())
+
+    plan = context.plan_builder("prod", skip_tests=True).build()
+
+    seed_snapshot = context.get_snapshot("test.seed", raise_if_missing=True)
+    downstream_snapshot = context.get_snapshot("test.downstream", raise_if_missing=True)
+    trigger_snapshot = context.get_snapshot("test.trigger", raise_if_missing=True)
+
+    # The seed and its downstream model have less than one interval to evaluate,
+    # so they must be created even though neither has missing intervals.
+    assert not any(i.snapshot_id == seed_snapshot.snapshot_id for i in plan.missing_intervals)
+    assert not any(i.snapshot_id == downstream_snapshot.snapshot_id for i in plan.missing_intervals)
+    assert any(i.snapshot_id == trigger_snapshot.snapshot_id for i in plan.missing_intervals)
+
+    context.apply(plan)
+
+    assert context.fetchdf("SELECT * FROM test.downstream").to_dict("records") == [
+        {"id": 1, "val": 10}
+    ]
