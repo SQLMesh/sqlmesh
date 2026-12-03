@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-import os
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from pathlib import Path
 from threading import Event
 import pytest
+from sqlmesh.core.config import Config, load_config_from_paths
 from sqlmesh.core.dialect import parse_one
 from sqlmesh.core.engine_adapter import create_engine_adapter
 from sqlmesh.core.model import SqlModel
@@ -13,16 +14,21 @@ from sqlmesh.utils import random_id
 from sqlmesh.utils.date import to_timestamp
 from sqlmesh.utils.errors import SQLMeshError
 
-DSN = os.environ.get("SQLMESH_REFRESH_PG_DSN")
-pytestmark = pytest.mark.skipif(not DSN, reason="requires disposable PostgreSQL state")
+pytestmark = [pytest.mark.docker, pytest.mark.postgres]
 DAY = (to_timestamp("2026-11-05"), to_timestamp("2026-11-06"))
 
 
 @pytest.fixture
 def refresh_state(tmp_path):
-    import psycopg2
-
-    adapter = create_engine_adapter(lambda: psycopg2.connect(DSN), "postgres", multithreaded=True)
+    # Use the same disposable service configuration as make postgres-test. Missing
+    # configuration or an unavailable service must fail this selected CI suite.
+    config = load_config_from_paths(
+        Config,
+        project_paths=[Path(__file__).parents[1] / "engine_adapter/integration/config.yaml"],
+        personal_paths=[],
+        variables={"tmp_path": str(tmp_path)},
+    )
+    adapter = config.gateways["inttest_postgres"].connection.create_engine_adapter()
     schema = "refresh_" + random_id()
     state = EngineAdapterStateSync(adapter, schema=schema, cache_dir=tmp_path)
     state.migrate()
@@ -275,7 +281,7 @@ def test_postgres_atomic_warehouse_control(refresh_state, mocker):
     assert read(state, snapshot).intervals == [DAY]
 
 
-@pytest.mark.parametrize("failure", ["tracked_owner", "commit"])
+@pytest.mark.parametrize("failure", ["tracked_owner", "commit", "uncertain_ack"])
 def test_scheduler_denies_materialization_before_invalidation_ack(refresh_state, mocker, failure):
     from sqlmesh.core.model import IncrementalByTimeRangeKind
     from sqlmesh.core.scheduler import Scheduler
@@ -298,12 +304,16 @@ def test_scheduler_denies_materialization_before_invalidation_ack(refresh_state,
     materialize = mocker.patch.object(evaluator, "evaluate")
     scheduler = Scheduler([snapshot], evaluator, state, default_catalog=None)
     try:
-        if failure == "commit":
+        if failure in ("commit", "uncertain_ack"):
             pool = state.engine_adapter._connection_pool
+            commit = pool.commit
 
             def fail_commit():
-                pool.rollback()
-                raise RuntimeError("failed invalidation commit")
+                if failure == "uncertain_ack":
+                    commit()
+                else:
+                    pool.rollback()
+                raise RuntimeError("failed invalidation commit acknowledgment")
 
             mocker.patch.object(pool, "commit", side_effect=fail_commit)
             with pytest.raises(RuntimeError, match="commit"):
@@ -331,6 +341,116 @@ def test_scheduler_denies_materialization_before_invalidation_ack(refresh_state,
                         invalidate_refresh=True,
                     )
         materialize.assert_not_called()
+        mocker.stopall()
+        assert read(state, snapshot).intervals == ([] if failure == "uncertain_ack" else [DAY])
+    finally:
+        evaluator.close()
+
+
+def test_ordinary_run_repairs_failed_refresh_with_simulated_insert_failure(
+    refresh_state, tmp_path, mocker
+):
+    """Real PG state and native scheduler/evaluator; injected DuckDB INSERT failure."""
+    import duckdb
+    from sqlglot import exp
+    from sqlmesh.core.environment import EnvironmentNamingInfo
+    from sqlmesh.core.model import IncrementalByTimeRangeKind
+    from sqlmesh.core.scheduler import Scheduler
+    from sqlmesh.core.snapshot import DeployabilityIndex
+    from sqlmesh.core.snapshot.evaluator import SnapshotEvaluator
+    from sqlmesh.utils import CompletionStatus
+
+    state, _ = refresh_state
+    upstream_model = SqlModel(
+        name="recovery.upstream",
+        start="2026-11-01",
+        kind=IncrementalByTimeRangeKind(time_column="ds", batch_size=1, lookback=1),
+        query=parse_one(
+            "SELECT CAST(ds AS DATE) AS ds, id FROM (VALUES "
+            "('2026-11-01',1),('2026-11-02',2),('2026-11-03',3),"
+            "('2026-11-04',4),('2026-11-05',5),('2026-11-06',6)) AS src(ds,id) "
+            "WHERE CAST(ds AS DATE) BETWEEN @start_ds AND @end_ds"
+        ),
+    )
+    downstream_model = SqlModel(
+        name="recovery.downstream",
+        start="2026-11-01",
+        kind=IncrementalByTimeRangeKind(time_column="ds", batch_size=2, lookback=5),
+        query=parse_one(
+            "SELECT ds, id FROM recovery.upstream WHERE ds BETWEEN @start_ds AND @end_ds"
+        ),
+    )
+    nodes = {model.fqn: model for model in (upstream_model, downstream_model)}
+    upstream, downstream = snapshots = [
+        Snapshot.from_node(model, nodes=nodes, version="recovery")
+        for model in (upstream_model, downstream_model)
+    ]
+    for snapshot in snapshots:
+        snapshot.change_category = SnapshotChangeCategory.BREAKING
+    state.push_snapshots(snapshots)
+    warehouse = create_engine_adapter(
+        lambda: duckdb.connect(str(tmp_path / "warehouse.db")), "duckdb", multithreaded=True
+    )
+    evaluator = SnapshotEvaluator(warehouse)
+    deployability = DeployabilityIndex.all_deployable()
+    scheduler = Scheduler(snapshots, evaluator, state, default_catalog=None, max_workers=2)
+    events = []
+    insert = type(warehouse)._insert_append_query
+
+    evaluate = scheduler.evaluate
+
+    def observe_evaluate(snapshot, *args, **kwargs):
+        events.append(snapshot.snapshot_id)
+        return evaluate(snapshot, *args, **kwargs)
+
+    def rows(snapshot):
+        return warehouse.fetchall(f"SELECT id FROM {snapshot.table_name()} ORDER BY id")
+
+    def run(cutoff):
+        return scheduler.run(
+            EnvironmentNamingInfo(name="prod"),
+            start=to_timestamp("2026-11-01"),
+            end=to_timestamp(cutoff),
+            execution_time=to_timestamp(cutoff),
+        )
+
+    try:
+        warehouse.create_schema("sqlmesh__recovery")
+        evaluator.create(snapshots, {s.snapshot_id: s for s in snapshots}, deployability)
+        assert run("2026-11-06") == CompletionStatus.SUCCESS
+        assert rows(upstream) == rows(downstream) == [(i,) for i in range(1, 6)]
+        assert warehouse.requires_refresh_invalidation(upstream.table_name()) is True
+
+        def fail_insert(adapter, table, query, *args, **kwargs):
+            if exp.to_table(table).name == exp.to_table(upstream.table_name()).name:
+                if any(row[1] == 5 for row in adapter.fetchall(query)):
+                    # The native DELETE has already returned and the old date is gone.
+                    assert rows(upstream) == [(i,) for i in range(1, 5)]
+                    raise RuntimeError("simulated replacement INSERT failure after DELETE")
+            return insert(adapter, table, query, *args, **kwargs)
+
+        failure = mocker.patch.object(type(warehouse), "_insert_append_query", new=fail_insert)
+        assert run("2026-11-07") == CompletionStatus.FAILURE
+        mocker.stop(failure)
+        # A later batch succeeded, but must not certify the failed, previously covered date.
+        assert rows(upstream) == [(i,) for i in (1, 2, 3, 4, 6)]
+        assert read(state, upstream).intervals == [
+            (to_timestamp("2026-11-01"), DAY[0]),
+            (DAY[1], to_timestamp("2026-11-07")),
+        ]
+        state.compact_intervals()
+        assert read(state, upstream).intervals == [
+            (to_timestamp("2026-11-01"), DAY[0]),
+            (DAY[1], to_timestamp("2026-11-07")),
+        ]
+        mocker.patch.object(scheduler, "evaluate", side_effect=observe_evaluate)
+        assert run("2026-11-07") == CompletionStatus.SUCCESS
+        assert events[0] == upstream.snapshot_id
+        assert downstream.snapshot_id in events[1:]
+        assert rows(upstream) == rows(downstream) == [(i,) for i in range(1, 7)]
+        events.clear()
+        assert run("2026-11-07") == CompletionStatus.NOTHING_TO_DO
+        assert events == []
     finally:
         evaluator.close()
 
