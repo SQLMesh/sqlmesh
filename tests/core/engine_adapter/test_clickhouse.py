@@ -4,7 +4,7 @@ from sqlmesh.core.model.definition import load_sql_based_model
 from sqlmesh.core.model.kind import ModelKindName
 from sqlmesh.core.engine_adapter.shared import EngineRunMode, DataObject
 from tests.core.engine_adapter import to_sql_calls
-from sqlmesh.core.dialect import make_drop_exp, parse
+from sqlmesh.core.dialect import parse
 from sqlglot import exp, parse_one
 import typing as t
 from datetime import datetime
@@ -1666,7 +1666,7 @@ def test_virtual_catalog_stripped_in_alter_table(make_mocked_engine_adapter: t.C
     alter_expr = exp.Alter(
         this=exp.to_table("__ch_gw__.mydb.my_table"),
         kind="TABLE",
-        actions=[make_drop_exp(exp.to_column("col_a"), kind="COLUMN")],
+        actions=[exp.Drop(this=exp.to_column("col_a"), kind="COLUMN")],
     )
     adapter.alter_table([alter_expr])
 

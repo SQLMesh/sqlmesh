@@ -11,7 +11,6 @@ from pydantic import Field
 from sqlglot import exp
 from sqlglot.helper import ensure_list, seq_get
 
-from sqlmesh.core.dialect import make_drop_exp
 from sqlmesh.utils import columns_to_types_to_struct
 from sqlmesh.utils.pydantic import PydanticModel
 from sqlmesh.utils.errors import SQLMeshError
@@ -129,7 +128,7 @@ class TableAlterDropColumnOperation(TableAlterColumnOperation):
 
     @property
     def _alter_actions(self) -> t.List[exp.Expr]:
-        return [make_drop_exp(self.column, kind="COLUMN", cascade=self.cascade)]
+        return [exp.Drop(this=self.column, kind="COLUMN", cascade=self.cascade)]
 
 
 @dataclass(frozen=True)
