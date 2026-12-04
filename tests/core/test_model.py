@@ -2844,13 +2844,6 @@ def test_time_column():
 
 
 def test_spark_hive_time_column_strict_suffix_removed():
-    """Spark/Hive TIME_MAPPING values ending in 'strict' (e.g. MM → %mstrict) must have
-    the suffix stripped by set_time_format so the stored format is usable by Python.
-
-    Deleting the ``value.removesuffix("strict")`` call in set_time_format would
-    cause the stored format to contain 'strict', breaking strftime-style comparisons.
-    """
-    # 'MM' in Spark/Hive TIME_MAPPING → '%mstrict'; after removesuffix → '%m'
     expressions = d.parse(
         """
         MODEL (
@@ -2868,7 +2861,6 @@ def test_spark_hive_time_column_strict_suffix_removed():
     assert "strict" not in model.time_column.format, (
         f"'strict' suffix not removed from time_column format: {model.time_column.format!r}"
     )
-    # 'yyyy' → '%Y', 'MM' → '%m' (strict stripped)
     assert model.time_column.format == "%Y%m", f"Expected '%Y%m', got {model.time_column.format!r}"
 
 
@@ -3853,19 +3845,6 @@ def test_model_cache(tmp_path: Path, mocker: MockerFixture):
 
 
 def test_optimized_query_cache_key_uses_raw_jinja_text(tmp_path: Path):
-    """The OptimizedQueryCache entry name must hash the raw Jinja source text, not
-    the SQL-normalised form produced by gen().
-
-    SQLGlot >=30.18 escapes single quotes inside SQL strings as '' (SQL-style),
-    so gen() on a JinjaQuery with a quoted argument returns something like
-    JINJA_QUERY('SELECT {{ macro(''arg'') }}').  Using gen_for_jinja() instead
-    preserves the original Jinja text and produces a stable, correct cache key.
-
-    Replacing gen_for_jinja with gen in OptimizedQueryCache._entry_name would
-    change the cache key (causing all cached entries to be invalidated) and
-    would also cause load_audit to fail on SQLGlot >=30.18 (see the companion
-    test test_load_standalone_audit_with_quoted_jinja_macro_arg).
-    """
     from sqlmesh.core.model.cache import OptimizedQueryCache, _mapping_schema_hash_data
     from sqlmesh.core.model.common import gen_for_jinja
     from sqlglot.optimizer.simplify import gen
@@ -3887,33 +3866,27 @@ def test_optimized_query_cache_key_uses_raw_jinja_text(tmp_path: Path):
     raw_text = gen_for_jinja(model.query, comments=True)
     gen_text = gen(model.query, comments=True)
 
-    # The two functions must return different strings for a Jinja query:
-    # gen_for_jinja returns the raw Jinja source, gen() wraps it in JINJA_QUERY('...')
     assert raw_text != gen_text, (
         "gen_for_jinja and gen should differ for a JinjaQuery; "
         "if they are equal the shim is a no-op and may be broken"
     )
 
-    # Compute the EXPECTED entry name (using gen_for_jinja, the correct path)
     hash_data_expected = _mapping_schema_hash_data(model.mapping_schema)
-    hash_data_expected.append(raw_text)  # gen_for_jinja output
+    hash_data_expected.append(raw_text)
     hash_data_expected.append(str([gen(dd) for dd in model.macro_definitions]))
     hash_data_expected.append(str([(k, v) for k, v in model.sorted_python_env]))
     hash_data_expected.extend(model.jinja_macros.data_hash_values)
     expected_name = f"{model.name}_{crc32(hash_data_expected)}"
 
-    # Compute the WRONG entry name (what gen() would produce)
     hash_data_wrong = _mapping_schema_hash_data(model.mapping_schema)
-    hash_data_wrong.append(gen_text)  # gen() output – WRONG
+    hash_data_wrong.append(gen_text)
     hash_data_wrong.append(str([gen(dd) for dd in model.macro_definitions]))
     hash_data_wrong.append(str([(k, v) for k, v in model.sorted_python_env]))
     hash_data_wrong.extend(model.jinja_macros.data_hash_values)
     wrong_name = f"{model.name}_{crc32(hash_data_wrong)}"
 
-    # The two must be different (confirms gen_for_jinja actually changes the hash)
     assert expected_name != wrong_name, "Expected and wrong cache keys should differ"
 
-    # The actual _entry_name must match the gen_for_jinja-based expected name
     cache = OptimizedQueryCache(tmp_path)
     actual_name = cache._entry_name(model)  # type: ignore[arg-type]
 

@@ -38,7 +38,7 @@ if t.TYPE_CHECKING:
 
 
 def gen_for_jinja(expression: exp.Expr, **kwargs: t.Any) -> str:
-    """Generate source text without escaping quotes inside Jinja expressions."""
+    # SQLGlot >=30.18 escapes quotes in gen(); Jinja source must stay raw.
     if isinstance(expression, d.Jinja):
         return expression.this.this
     return gen(expression, **kwargs)

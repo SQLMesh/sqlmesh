@@ -1642,33 +1642,23 @@ def test_extend_sqlglot_is_idempotent():
     assert Generator.UNWRAPPED_INTERVAL_VALUES == before
 
 
-# ---------------------------------------------------------------------------
-# Regression tests for SQLGlot >=30.14.0 compatibility (Issue #5948, PR #5952)
-# ---------------------------------------------------------------------------
-
-
 def test_duckdb_safe_division_rendering():
-    """DuckDB safe-division: a / b must remain `a / b`, NOT `a / NULLIF(b, 0)`."""
     sql = parse_one("SELECT a / b FROM t", read="duckdb").sql("duckdb")
     assert "NULLIF" not in sql
     assert "a / b" in sql or "a/b" in sql.replace(" ", "")
 
 
 def test_extend_sqlglot_at_sign_macro_postgres():
-    """In SQLGlot >=30.34, Postgres tokenises @ as AT_SIGN instead of PARAMETER.
-    SQLMesh must still treat @name as a macro variable."""
     q = parse_one("SELECT @my_var FROM t", read="postgres")
     assert "@my_var" in q.sql("postgres"), f"Expected @my_var in output, got: {q.sql('postgres')}"
 
 
 def test_extend_sqlglot_at_sign_macro_redshift():
-    """Same AT_SIGN→macro fix for Redshift."""
     q = parse_one("SELECT @my_var FROM t", read="redshift")
     assert "@my_var" in q.sql("redshift"), f"Expected @my_var, got: {q.sql('redshift')}"
 
 
 def test_snowflake_at_if_macro_copy_into():
-    """@IF(cond, COPY INTO …) with Snowflake dialect must parse without error."""
     q = parse_one(
         "@IF(TRUE, COPY INTO 's3://bucket/key.csv' FROM MY_TABLE FILE_FORMAT = (TYPE = CSV))",
         read="snowflake",
@@ -1678,30 +1668,20 @@ def test_snowflake_at_if_macro_copy_into():
 
 
 def test_make_drop_exp_includes_object_name():
-    """make_drop_exp must include the object name regardless of SQLGlot version.
-
-    SQLGlot 30.18+ changed exp.Drop from ``this=obj`` to ``tables=[obj]``.
-    Deleting the make_drop_exp shim and reverting to exp.Drop(this=…) would
-    break DROP statements on 30.18+ producing 'DROP TABLE IF EXISTS' with no name.
-    """
     from sqlmesh.core.dialect import make_drop_exp
 
-    # TABLE
     t = exp.to_table("myschema.mytable")
     sql = make_drop_exp(t, kind="TABLE", exists=True).sql()
     assert "myschema.mytable" in sql, f"Table name missing in DROP TABLE: {sql!r}"
 
-    # VIEW
     v = exp.to_table("myschema.myview")
     sql = make_drop_exp(v, kind="VIEW", exists=True).sql()
     assert "myschema.myview" in sql, f"View name missing in DROP VIEW: {sql!r}"
 
-    # SCHEMA / DATABASE
     db = exp.Table(this=exp.to_identifier("mydb"))
     sql = make_drop_exp(db, kind="DATABASE", exists=True).sql()
     assert "mydb" in sql, f"DB name missing in DROP DATABASE: {sql!r}"
 
-    # COLUMN (used in AlterTable actions)
     col = exp.column("mycol")
     sql = make_drop_exp(col, kind="COLUMN").sql()
     assert "mycol" in sql, f"Column name missing in DROP COLUMN: {sql!r}"

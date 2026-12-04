@@ -1441,20 +1441,6 @@ def test_audit_formatting_flag_serde():
 
 
 def test_load_standalone_audit_with_quoted_jinja_macro_arg():
-    """load_audit must succeed for a standalone audit whose Jinja query contains a
-    quoted string argument, e.g. {{ some_check('literal_arg') }}.
-
-    SQLGlot >=30.18 changed gen() to escape single quotes inside SQL strings as
-    '' (SQL-style).  When gen() was used instead of gen_for_jinja() to serialise
-    the JinjaQuery before passing it to extract_macro_references_and_variables(),
-    Jinja's template parser received a broken string like
-      JINJA_QUERY('SELECT … {{ some_check(''literal_arg'') }}')
-    and raised TemplateSyntaxError.  gen_for_jinja() returns the raw Jinja source
-    text without the SQL wrapper, so the parse succeeds.
-
-    Deleting the gen_for_jinja() call in load_audit / definition.py and reverting
-    to gen() would cause this test to fail on SQLGlot >=30.18.
-    """
     expressions = parse(
         """
         Audit (
@@ -1467,7 +1453,6 @@ def test_load_standalone_audit_with_quoted_jinja_macro_arg():
         """
     )
 
-    # Must not raise TemplateSyntaxError (or any other exception)
     audit = load_audit(expressions, path="/path/to/audit", dialect="duckdb")
     assert isinstance(audit, StandaloneAudit)
     assert audit.name == "my_quoted_jinja_audit"
