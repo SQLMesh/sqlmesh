@@ -2031,3 +2031,19 @@ def test_restatement_downstream_selection_excludes_undeployed_local_model(tmp_pa
 
     restated = {snapshot_id.name for snapshot_id in plan.restatements}
     assert restated == {'"memory"."test"."b"'}
+
+
+def test_restatement_upstream_selection_follows_deployed_parent(tmp_path: Path):
+    """
+    Locally `b` no longer reads `a`, but the deployed `b` does. Restating `+b` must still select
+    the deployed parent `a`; the downstream restatement cascade never adds parents.
+    """
+    context, models_dir = _restatement_context_with_deployed_a_and_b(tmp_path)
+
+    _write_full_model(models_dir, "b", "SELECT 1 AS x")
+    context.load()
+
+    plan = context.plan_builder(restate_models=["+test.b"]).build()
+
+    restated = {snapshot_id.name for snapshot_id in plan.restatements}
+    assert restated == {'"memory"."test"."a"', '"memory"."test"."b"'}
