@@ -13,10 +13,6 @@ from sqlglot.optimizer.annotate_types import annotate_types
 from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.simplify import simplify
 
-_qualify_extra_kwargs: t.Dict[str, t.Any] = (
-    {"infer_schema": False} if "infer_schema" in qualify.__code__.co_varnames else {}
-)
-
 from sqlmesh.core import constants as c
 from sqlmesh.core import dialect as d
 from sqlmesh.core.macros import MacroEvaluator, RuntimeStage
@@ -757,9 +753,9 @@ class QueryRenderer(BaseExpressionRenderer):
                             query,
                             dialect=self._dialect,
                             schema=self.schema,
+                            infer_schema=False,
                             catalog=self._default_catalog,
                             quote_identifiers=self._quote_identifiers,
-                            **_qualify_extra_kwargs,
                         ),
                         schema=self.schema,
                         dialect=self._dialect,
