@@ -352,6 +352,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # clickhouse-cloud is removed until its test service is reachable again, see #6301
         engine:
           [
             snowflake,
