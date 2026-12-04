@@ -1438,3 +1438,21 @@ def test_audit_formatting_flag_serde():
 
     deserialized_audit = ModelAudit.parse_raw(audit_json)
     assert deserialized_audit.dict() == audit.dict()
+
+
+def test_load_standalone_audit_with_quoted_jinja_macro_arg():
+    expressions = parse(
+        """
+        Audit (
+            name my_quoted_jinja_audit,
+            standalone true,
+        );
+        JINJA_QUERY_BEGIN;
+        SELECT * FROM db.table WHERE {{ some_check('literal_arg') }}
+        JINJA_END;
+        """
+    )
+
+    audit = load_audit(expressions, path="/path/to/audit", dialect="duckdb")
+    assert isinstance(audit, StandaloneAudit)
+    assert audit.name == "my_quoted_jinja_audit"

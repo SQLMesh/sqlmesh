@@ -1640,3 +1640,48 @@ def test_extend_sqlglot_is_idempotent():
     assert parse_one("SELECT CAST(1 AS INT)").sql() == "SELECT CAST(1 AS INT)"
     # The class-level registries must not grow on repeated calls.
     assert Generator.UNWRAPPED_INTERVAL_VALUES == before
+
+
+def test_duckdb_safe_division_rendering():
+    sql = parse_one("SELECT a / b FROM t", read="duckdb").sql("duckdb")
+    assert "NULLIF" not in sql
+    assert "a / b" in sql or "a/b" in sql.replace(" ", "")
+
+
+def test_extend_sqlglot_at_sign_macro_postgres():
+    q = parse_one("SELECT @my_var FROM t", read="postgres")
+    assert "@my_var" in q.sql("postgres"), f"Expected @my_var in output, got: {q.sql('postgres')}"
+
+
+def test_extend_sqlglot_at_sign_macro_redshift():
+    q = parse_one("SELECT @my_var FROM t", read="redshift")
+    assert "@my_var" in q.sql("redshift"), f"Expected @my_var, got: {q.sql('redshift')}"
+
+
+def test_snowflake_at_if_macro_copy_into():
+    q = parse_one(
+        "@IF(TRUE, COPY INTO 's3://bucket/key.csv' FROM MY_TABLE FILE_FORMAT = (TYPE = CSV))",
+        read="snowflake",
+    )
+    sql = q.sql("snowflake")
+    assert sql.startswith("@IF(TRUE, COPY INTO"), f"Unexpected output: {sql}"
+
+
+def test_make_drop_exp_includes_object_name():
+    from sqlmesh.core.dialect import make_drop_exp
+
+    t = exp.to_table("myschema.mytable")
+    sql = make_drop_exp(t, kind="TABLE", exists=True).sql()
+    assert "myschema.mytable" in sql, f"Table name missing in DROP TABLE: {sql!r}"
+
+    v = exp.to_table("myschema.myview")
+    sql = make_drop_exp(v, kind="VIEW", exists=True).sql()
+    assert "myschema.myview" in sql, f"View name missing in DROP VIEW: {sql!r}"
+
+    db = exp.Table(this=exp.to_identifier("mydb"))
+    sql = make_drop_exp(db, kind="DATABASE", exists=True).sql()
+    assert "mydb" in sql, f"DB name missing in DROP DATABASE: {sql!r}"
+
+    col = exp.column("mycol")
+    sql = make_drop_exp(col, kind="COLUMN").sql()
+    assert "mycol" in sql, f"Column name missing in DROP COLUMN: {sql!r}"
