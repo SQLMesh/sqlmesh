@@ -308,6 +308,7 @@ jobs:
             clickhouse-datalake,
             risingwave,
             starrocks,
+            doris,
           ]
     env:
       PYTEST_XDIST_AUTO_NUM_WORKERS: 2
@@ -351,13 +352,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # clickhouse-cloud is removed until its test service is reachable again, see #6301
         engine:
           [
             snowflake,
             databricks,
             redshift,
             bigquery,
-            clickhouse-cloud,
             athena,
             fabric,
             gcp-postgres,
