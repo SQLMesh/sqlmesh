@@ -5212,7 +5212,7 @@ def test_dev_only_prod_directly_modified_warns(dev_only_warning, choice, expecte
         "Models changed in production with `virtual_environment_mode: dev_only` are applied "
         "going forward without a backfill, and existing rows are not updated.\n"
         f"Affected models:\n- db.a ({expected_category})\n\n"
-        'To rebuild the data, run `sqlmesh plan --restate-model "<model>"`.',
+        'To rebuild the data, run `sqlmesh plan prod --restate-model "<model>"`.',
         None,
     )
 

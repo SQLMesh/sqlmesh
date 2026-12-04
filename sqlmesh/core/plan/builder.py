@@ -80,7 +80,7 @@ def _format_dev_only_warning(affected: t.List[str]) -> t.Tuple[str, t.Optional[s
             "going forward without a backfill, and existing rows are not updated.\n"
             "Affected models:\n"
             + "\n".join(f"- {model}" for model in models)
-            + '\n\nTo rebuild the data, run `sqlmesh plan --restate-model "<model>"`.'
+            + '\n\nTo rebuild the data, run `sqlmesh plan prod --restate-model "<model>"`.'
         )
 
     shown = affected[:MAX_WARNED_MODELS]
