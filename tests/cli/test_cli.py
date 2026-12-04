@@ -10,11 +10,15 @@ from unittest.mock import MagicMock
 
 from click import ClickException
 from click.testing import CliRunner
+from sqlglot import __version__ as SQLGLOT_VERSION
 from sqlmesh import RuntimeEnv
+from sqlmesh._version import __version__ as SQLMESH_VERSION
 from sqlmesh.cli.project_init import ProjectTemplate, init_example_project
 from sqlmesh.cli.main import cli
 from sqlmesh.core.context import Context
+from sqlmesh.core.state_sync.base import SCHEMA_VERSION
 from sqlmesh.integrations.dlt import generate_dlt_models
+from sqlmesh.utils import major_minor
 from sqlmesh.utils.date import now_ds, time_like_to_str, timedelta, to_datetime, yesterday_ds
 from sqlmesh.core.config.connection import DIALECT_TO_TYPE
 
@@ -364,6 +368,141 @@ def test_plan_restate_model(runner, tmp_path):
     assert "sqlmesh_example.full_model   [full refresh" in result.output
     assert_model_batches_executed(result)
     assert "Virtual layer updated" not in result.output
+
+
+@pytest.mark.parametrize(
+    "restate_args",
+    [
+        pytest.param(["--restate-model", "sqlmesh_example.full_model"], id="long-space"),
+        pytest.param(["--restate-model=sqlmesh_example.full_model"], id="long-equals"),
+        pytest.param(["-r", "sqlmesh_example.full_model"], id="short-space"),
+        pytest.param(["-rsqlmesh_example.full_model"], id="short-attached"),
+    ],
+)
+def test_plan_restate_model_without_local_definitions(runner, tmp_path, restate_args):
+    """`plan --restate-model` should work against state alone, like `run`.
+
+    Reproduces https://github.com/SQLMesh/sqlmesh/issues/3260. Each
+    parametrization covers one of the spellings Click accepts for the
+    option so the empty-project bypass tracks whatever form the user types.
+    """
+    create_example_project(tmp_path)
+    init_prod_and_backfill(runner, tmp_path)
+
+    # Wipe every local project directory, keeping only config.yaml + db.db.
+    for subdir in ("models", "seeds", "tests", "audits", "macros", ".cache"):
+        rmtree(tmp_path / subdir, ignore_errors=True)
+    assert not (tmp_path / "models").exists()
+
+    result = runner.invoke(
+        cli,
+        [
+            "--log-file-dir",
+            tmp_path,
+            "--paths",
+            tmp_path,
+            "plan",
+            *restate_args,
+            "--start",
+            "",
+            "--end",
+            "",
+            "--auto-apply",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "doesn't seem to have any models" not in result.output
+    assert "Models selected for restatement" in result.output
+    assert "sqlmesh_example.full_model" in result.output
+    assert_model_batches_executed(result)
+
+
+def test_plan_without_restate_and_no_local_models_still_errors(runner, tmp_path):
+    """A non-restatement plan against an empty project must still error out."""
+    create_example_project(tmp_path)
+    init_prod_and_backfill(runner, tmp_path)
+
+    for subdir in ("models", "seeds", "tests", "audits", "macros", ".cache"):
+        rmtree(tmp_path / subdir, ignore_errors=True)
+
+    result = runner.invoke(
+        cli,
+        ["--log-file-dir", tmp_path, "--paths", tmp_path, "plan"],
+    )
+    assert result.exit_code == 1
+    assert "doesn't seem to have any models" in result.output
+
+
+def test_plan_restate_upstream_models_without_local_definitions(runner, tmp_path):
+    """``-r '+<model>'`` should restate upstream deployed models even without local files."""
+    create_example_project(tmp_path)
+    init_prod_and_backfill(runner, tmp_path)
+
+    for subdir in ("models", "seeds", "tests", "audits", "macros", ".cache"):
+        rmtree(tmp_path / subdir, ignore_errors=True)
+
+    result = runner.invoke(
+        cli,
+        [
+            "--log-file-dir",
+            tmp_path,
+            "--paths",
+            tmp_path,
+            "plan",
+            "--restate-model",
+            "+sqlmesh_example.full_model",
+            "--start",
+            "",
+            "--end",
+            "",
+            "--auto-apply",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "Models selected for restatement" in result.output
+    # full_model depends on incremental_model, which depends on seed_model;
+    # a `+` selector must pick both upstream dependencies from state.
+    assert "sqlmesh_example.full_model" in result.output
+    assert "sqlmesh_example.incremental_model" in result.output
+    assert_model_batches_executed(result)
+
+
+def test_plan_restate_model_with_backfill_model_and_skip_linter(runner, tmp_path):
+    """Restatements with local models and ``--backfill-model`` must still expand selectors.
+
+    With local model files present, ``plan --skip-linter --restate-model X
+    --backfill-model Y`` has to run both selector expansions against the
+    local project. Keeping local loading enabled for restate plans is what
+    makes this case work.
+    """
+    create_example_project(tmp_path)
+    init_prod_and_backfill(runner, tmp_path)
+
+    result = runner.invoke(
+        cli,
+        [
+            "--log-file-dir",
+            tmp_path,
+            "--paths",
+            tmp_path,
+            "plan",
+            "--skip-linter",
+            "--restate-model",
+            "sqlmesh_example.full_model",
+            "--backfill-model",
+            "sqlmesh_example.*",
+            "--start",
+            "",
+            "--end",
+            "",
+            "--auto-apply",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "Selector did not return any models" not in result.output
+    assert "Models selected for restatement" in result.output
+    assert "sqlmesh_example.full_model" in result.output
+    assert_model_batches_executed(result)
 
 
 @pytest.mark.parametrize("flag", ["--skip-backfill", "--dry-run"])
@@ -1024,6 +1163,107 @@ def test_info_on_new_project_does_not_create_state_sync(runner, tmp_path):
     assert not context.engine_adapter.table_exists("sqlmesh._versions")
 
 
+def test_info_state_versions(runner, tmp_path):
+    create_example_project(tmp_path)
+    init_prod_and_backfill(runner, tmp_path)
+
+    result = runner.invoke(cli, ["--log-file-dir", tmp_path, "--paths", tmp_path, "info"])
+    assert result.exit_code == 0
+    assert "State backend versions" not in result.output
+
+    result = runner.invoke(cli, ["--log-file-dir", tmp_path, "--paths", tmp_path, "info", "-v"])
+    assert result.exit_code == 0
+    assert "State backend versions" in result.output
+    assert f"Schema version: {SCHEMA_VERSION}" in result.output
+    assert f"SQLGlot version: {SQLGLOT_VERSION}" in result.output
+    assert f"SQLMesh version: {SQLMESH_VERSION}" in result.output
+
+
+def test_rollback_state_versions(runner, tmp_path):
+    create_example_project(tmp_path)
+    init_prod_and_backfill(runner, tmp_path)
+
+    context = Context(paths=tmp_path)
+    state_sync = context._new_state_sync()
+    # Back up the current state, then pretend the state was migrated by a newer SQLMesh.
+    state_sync.migrator._backup_state()
+    state_sync.version_state.update_versions(
+        schema_version=SCHEMA_VERSION + 1,
+        sqlglot_version="9999.0.0",
+        sqlmesh_version="9999.0.0",
+    )
+    context.close()
+
+    result = runner.invoke(cli, ["--log-file-dir", tmp_path, "--paths", tmp_path, "rollback"])
+    assert result.exit_code == 0
+    assert "State backend versions" in result.output
+    assert f"Schema version: {SCHEMA_VERSION + 1} -> {SCHEMA_VERSION}" in result.output
+    assert f"SQLGlot version: 9999.0.0 -> {SQLGLOT_VERSION}" in result.output
+    assert f"SQLMesh version: 9999.0.0 -> {SQLMESH_VERSION}" in result.output
+
+
+def test_migrate_state_versions(runner, tmp_path):
+    create_example_project(tmp_path)
+    init_prod_and_backfill(runner, tmp_path)
+
+    context = Context(paths=tmp_path)
+    # Pretend the state was written by an older patch release of the same minor version, which
+    # is the case `migrate` used to leave untouched.
+    major, minor = major_minor(SQLMESH_VERSION)
+    older_sqlmesh = f"{major}.{minor}.dev0"
+    context._new_state_sync().version_state.update_versions(
+        sqlglot_version="0.0.1",
+        sqlmesh_version=older_sqlmesh,
+    )
+    context.close()
+
+    result = runner.invoke(cli, ["--log-file-dir", tmp_path, "--paths", tmp_path, "migrate"])
+    assert result.exit_code == 0
+    assert "State backend versions" in result.output
+    assert f"SQLGlot version: 0.0.1 -> {SQLGLOT_VERSION}" in result.output
+    assert f"SQLMesh version: {older_sqlmesh} -> {SQLMESH_VERSION}" in result.output
+
+
+def test_migrate_updates_versions_after_a_patch_bump(runner, tmp_path):
+    """A patch bump leaves the minor version equal, but the recorded versions must still move.
+
+    Both minor versions have to match the installed ones, otherwise `_apply_migrations` reports
+    rows to migrate and the early return this covers is never reached.
+    """
+    create_example_project(tmp_path)
+    init_prod_and_backfill(runner, tmp_path)
+
+    sqlmesh_major, sqlmesh_minor = major_minor(SQLMESH_VERSION)
+    sqlglot_major, sqlglot_minor = major_minor(SQLGLOT_VERSION)
+    context = Context(paths=tmp_path)
+    context._new_state_sync().version_state.update_versions(
+        sqlglot_version=f"{sqlglot_major}.{sqlglot_minor}.dev0",
+        sqlmesh_version=f"{sqlmesh_major}.{sqlmesh_minor}.dev0",
+    )
+    context.close()
+
+    assert (
+        runner.invoke(cli, ["--log-file-dir", tmp_path, "--paths", tmp_path, "migrate"]).exit_code
+        == 0
+    )
+
+    context = Context(paths=tmp_path)
+    versions = context._new_state_sync().get_versions(validate=False)
+    context.close()
+    assert versions.sqlmesh_version == SQLMESH_VERSION
+    assert versions.sqlglot_version == SQLGLOT_VERSION
+
+
+def test_rollback_without_backup_does_not_print_state_versions(runner, tmp_path):
+    create_example_project(tmp_path)
+    init_prod_and_backfill(runner, tmp_path)
+
+    result = runner.invoke(cli, ["--log-file-dir", tmp_path, "--paths", tmp_path, "rollback"])
+    assert result.exit_code == 1
+    assert "There are no prior migrations to roll back to." in result.output
+    assert "State backend versions" not in result.output
+
+
 def test_dlt_pipeline_errors(runner, tmp_path):
     # Error if no pipeline is provided
     result = runner.invoke(cli, ["--paths", tmp_path, "init", "-t", "dlt", "duckdb"])
@@ -1476,6 +1716,128 @@ def test_lint(runner, tmp_path):
     assert result.exit_code == 1
 
 
+def test_lint_paths(runner, tmp_path):
+    create_example_project(tmp_path)
+
+    with open(tmp_path / "config.yaml", "a", encoding="utf-8") as f:
+        f.write(
+            """linter:
+    enabled: True
+    rules: "ALL"
+"""
+        )
+
+    # A single model file only lints that model.
+    result = runner.invoke(
+        cli, ["--paths", tmp_path, "lint", str(tmp_path / "models" / "seed_model.sql")]
+    )
+    assert result.output.count("Linter errors for") == 1
+    assert "seed_model.sql" in result.output.replace("\n", "")
+    assert result.exit_code == 1
+
+    # Multiple model files can be passed, as pre-commit does.
+    result = runner.invoke(
+        cli,
+        [
+            "--paths",
+            tmp_path,
+            "lint",
+            str(tmp_path / "models" / "seed_model.sql"),
+            str(tmp_path / "models" / "incremental_model.sql"),
+        ],
+    )
+    assert result.output.count("Linter errors for") == 2
+    assert result.exit_code == 1
+
+    # Paths and --model can be combined, and overlapping selections lint once.
+    result = runner.invoke(
+        cli,
+        [
+            "--paths",
+            tmp_path,
+            "lint",
+            "--model",
+            "sqlmesh_example.seed_model",
+            str(tmp_path / "models" / "seed_model.sql"),
+            str(tmp_path / "models" / "incremental_model.sql"),
+        ],
+    )
+    assert result.output.count("Linter errors for") == 2
+    assert result.exit_code == 1
+
+    # `--local` and `--use-project-index` keep working alongside paths.
+    result = runner.invoke(
+        cli,
+        [
+            "--paths",
+            tmp_path,
+            "lint",
+            "--local",
+            "--use-project-index",
+            str(tmp_path / "models" / "seed_model.sql"),
+        ],
+    )
+    assert result.output.count("Linter errors for") == 1
+    assert result.exit_code == 1
+
+
+def test_lint_relative_path(runner, tmp_path, monkeypatch):
+    create_example_project(tmp_path)
+
+    with open(tmp_path / "config.yaml", "a", encoding="utf-8") as f:
+        f.write(
+            """linter:
+    enabled: True
+    rules: "ALL"
+"""
+        )
+
+    # Relative paths resolve against the current working directory, not the project path.
+    # Running from elsewhere is what tells the two apart.
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    result = runner.invoke(cli, ["--paths", tmp_path, "lint", "models/seed_model.sql"])
+    assert result.exit_code == 1
+    assert "No models were found at the following path(s)" in result.output
+    assert "Linter errors for" not in result.output
+
+    # Path-based tools such as pre-commit run from the directory they pass paths relative to.
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(cli, ["--paths", tmp_path, "lint", "models/seed_model.sql"])
+    assert result.output.count("Linter errors for") == 1
+    assert "seed_model.sql" in result.output.replace("\n", "")
+    assert result.exit_code == 1
+
+
+def test_lint_unknown_path(runner, tmp_path):
+    create_example_project(tmp_path)
+
+    with open(tmp_path / "config.yaml", "a", encoding="utf-8") as f:
+        f.write(
+            """linter:
+    enabled: True
+    rules: "ALL"
+"""
+        )
+
+    # An unknown path errors out instead of falling back to linting the whole project.
+    result = runner.invoke(
+        cli, ["--paths", tmp_path, "lint", str(tmp_path / "models" / "missing.sql")]
+    )
+    assert result.exit_code == 1
+    assert "No models were found at the following path(s)" in result.output
+    assert "Linter errors for" not in result.output
+
+    # A directory says so, rather than claiming it contains no models.
+    result = runner.invoke(cli, ["--paths", tmp_path, "lint", str(tmp_path / "models")])
+    assert result.exit_code == 1
+    output = result.output.replace("\n", "")
+    assert "Expected model files but got directory" in output
+    assert "Pass the model files themselves." in output
+    assert "Linter errors for" not in result.output
+
+
 def test_lint_no_models(runner, tmp_path):
     with open(tmp_path / "config.yaml", "w", encoding="utf-8") as f:
         f.write("model_defaults:\n  dialect: duckdb\n")
@@ -1515,6 +1877,22 @@ def test_lint_model_scopes_validation_with_multiple_projects(runner, tmp_path):
             "--use-project-index",
             "--model",
             "selected",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+
+    # Selecting the same model by path scopes the load the same way.
+    result = runner.invoke(
+        cli,
+        [
+            "--paths",
+            project_a,
+            "--paths",
+            project_b,
+            "lint",
+            "--use-project-index",
+            str(project_a / "models" / "selected.sql"),
         ],
     )
 
@@ -2164,7 +2542,7 @@ def test_init_project_engine_configs(tmp_path):
         "redshift": "# concurrent_tasks: 4\n      # register_comments: True\n      # pre_ping: False\n      # pretty_sql: False\n      # schema_differ_overrides: \n      # catalog_type_overrides: \n      # user: \n      # password: \n      # database: \n      # host: \n      # port: \n      # source_address: \n      # unix_sock: \n      # ssl: \n      # sslmode: \n      # timeout: \n      # tcp_keepalive: \n      # application_name: \n      # preferred_role: \n      # principal_arn: \n      # credentials_provider: \n      # region: \n      # cluster_identifier: \n      # iam: \n      # db_user: \n      # is_serverless: \n      # serverless_acct_id: \n      # serverless_work_group: \n      # enable_merge: ",
         "bigquery": "# concurrent_tasks: 1\n      # register_comments: True\n      # pre_ping: False\n      # pretty_sql: False\n      # schema_differ_overrides: \n      # catalog_type_overrides: \n      # method: oauth\n      # project: \n      # execution_project: \n      # quota_project: \n      # location: \n      # keyfile: \n      # keyfile_json: \n      # token: \n      # refresh_token: \n      # client_id: \n      # client_secret: \n      # token_uri: \n      # scopes: \n      # impersonated_service_account: \n      # job_creation_timeout_seconds: \n      # job_execution_timeout_seconds: \n      # job_retries: 1\n      # job_retry_deadline_seconds: \n      # priority: \n      # maximum_bytes_billed: \n      # reservation: ",
         "snowflake": "account: \n      # concurrent_tasks: 4\n      # register_comments: True\n      # pre_ping: False\n      # pretty_sql: False\n      # schema_differ_overrides: \n      # catalog_type_overrides: \n      # user: \n      # password: \n      # warehouse: \n      # database: \n      # role: \n      # authenticator: \n      # token: \n      # host: \n      # port: \n      # application: Tobiko_SQLMesh\n      # private_key: \n      # private_key_path: \n      # private_key_passphrase: \n      # session_parameters: ",
-        "databricks": "# concurrent_tasks: 1\n      # register_comments: True\n      # pre_ping: False\n      # pretty_sql: False\n      # schema_differ_overrides: \n      # catalog_type_overrides: \n      # server_hostname: \n      # http_path: \n      # access_token: \n      # auth_type: \n      # oauth_client_id: \n      # oauth_client_secret: \n      # catalog: \n      # http_headers: \n      # session_configuration: \n      # databricks_connect_server_hostname: \n      # databricks_connect_access_token: \n      # databricks_connect_cluster_id: \n      # databricks_connect_use_serverless: False\n      # force_databricks_connect: False\n      # disable_databricks_connect: False\n      # disable_spark_session: False",
+        "databricks": "# concurrent_tasks: 1\n      # register_comments: True\n      # pre_ping: False\n      # pretty_sql: False\n      # schema_differ_overrides: \n      # catalog_type_overrides: \n      # server_hostname: \n      # http_path: \n      # access_token: \n      # auth_type: \n      # oauth_client_id: \n      # oauth_client_secret: \n      # catalog: \n      # http_headers: \n      # session_configuration: \n      # databricks_connect_server_hostname: \n      # databricks_connect_access_token: \n      # databricks_connect_cluster_id: \n      # databricks_connect_use_serverless: False\n      # force_databricks_connect: False\n      # disable_databricks_connect: False\n      # disable_spark_session: False\n      # force_shared_connection: False",
         "postgres": "host: \n      user: \n      password: \n      port: \n      database: \n      # concurrent_tasks: 4\n      # register_comments: True\n      # pre_ping: True\n      # pretty_sql: False\n      # schema_differ_overrides: \n      # catalog_type_overrides: \n      # keepalives_idle: \n      # connect_timeout: 10\n      # role: \n      # sslmode: \n      # application_name: ",
     }
 
@@ -2666,6 +3044,27 @@ model_defaults:
     mock.assert_not_called()
 
 
+def test_test_accepts_model_paths(runner: CliRunner, tmp_path: Path) -> None:
+    create_example_project(tmp_path)
+
+    result = runner.invoke(
+        cli, ["--paths", str(tmp_path), "test", str(tmp_path / "models" / "full_model.sql")]
+    )
+    assert result.exit_code == 0, f"Test failed: {result.output}\nException: {result.exception}"
+    assert "Ran 1 test" in result.output
+
+
+def test_test_unknown_path_fails(runner: CliRunner, tmp_path: Path) -> None:
+    """A staged file that resolves to nothing must fail rather than silently run no tests."""
+    create_example_project(tmp_path)
+
+    result = runner.invoke(
+        cli, ["--paths", str(tmp_path), "test", str(tmp_path / "models" / "nope.sql")]
+    )
+    assert result.exit_code != 0
+    assert "is not a known model or test file" in result.output
+
+
 def test_test_local_runs_project_unit_tests(runner: CliRunner, tmp_path: Path, mocker) -> None:
     """A real unit test from the project's YAML runs under `--local` without touching state."""
     create_example_project(tmp_path)
@@ -2775,4 +3174,78 @@ def test_test_local_multi_repo_partial(runner: CliRunner, copy_to_temp_path, moc
         "the unloaded model should warn rather than fail"
     )
     assert "Successfully Ran 1 tests" in output, "the repo_2 test should still run"
+    mock.assert_not_called()
+
+
+def test_test_local_with_model_paths(runner: CliRunner, tmp_path: Path, mocker) -> None:
+    """`--local` and model path selectors compose, which is the pre-commit hook case in #6020."""
+    create_example_project(tmp_path)
+    mock = _patch_state_access(mocker)
+
+    result = runner.invoke(
+        cli,
+        ["--paths", str(tmp_path), "test", "--local", str(tmp_path / "models" / "full_model.sql")],
+    )
+
+    assert result.exit_code == 0, f"Test failed: {result.output}\nException: {result.exception}"
+    assert "Successfully Ran 1 tests" in " ".join(result.output.split())
+    mock.assert_not_called()
+
+    # An unresolvable path still fails loudly, without reaching state.
+    result = runner.invoke(
+        cli, ["--paths", str(tmp_path), "test", "--local", str(tmp_path / "models" / "nope.sql")]
+    )
+    assert result.exit_code != 0
+    assert "is not a known model or test file" in result.output
+    mock.assert_not_called()
+
+
+def test_test_local_with_python_model_paths(runner: CliRunner, tmp_path: Path, mocker) -> None:
+    """The `--local` + path-selector combination works for Python models too."""
+    create_example_project(tmp_path)
+
+    (tmp_path / "models" / "py_model.py").write_text(
+        """
+import pandas as pd  # noqa: TID253
+from sqlmesh import model, ExecutionContext
+import typing as t
+
+@model(
+  name="sqlmesh_example.py_model",
+  columns={"id": "int"},
+)
+def execute(context: ExecutionContext, **kwargs: t.Any) -> pd.DataFrame:
+  return pd.DataFrame([{"id": 1}])
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "test_py_model.yaml").write_text(
+        """
+test_py_model:
+  model: sqlmesh_example.py_model
+  outputs:
+    query:
+      rows:
+      - id: 1
+""",
+        encoding="utf-8",
+    )
+
+    mock = _patch_state_access(mocker)
+
+    result = runner.invoke(
+        cli,
+        ["--paths", str(tmp_path), "test", "--local", str(tmp_path / "models" / "py_model.py")],
+    )
+
+    assert result.exit_code == 0, f"Test failed: {result.output}\nException: {result.exception}"
+    assert "Successfully Ran 1 tests" in " ".join(result.output.split())
+    mock.assert_not_called()
+
+    # A Python file that is not a model is still an error rather than a silent no-op.
+    result = runner.invoke(
+        cli, ["--paths", str(tmp_path), "test", "--local", str(tmp_path / "models" / "nope.py")]
+    )
+    assert result.exit_code != 0
+    assert "is not a known model or test file" in result.output
     mock.assert_not_called()

@@ -8,16 +8,17 @@ from functools import cached_property
 from sqlglot import exp
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_result
 from sqlmesh.core.engine_adapter.mssql import MSSQLEngineAdapter
+from sqlmesh.core.dialect import to_schema
 from sqlmesh.core.engine_adapter.shared import (
     CommentCreationTable,
     CommentCreationView,
+    DataObject,
     InsertOverwriteStrategy,
 )
 from sqlmesh.utils.errors import SQLMeshError
 from sqlmesh.utils.connection_pool import ConnectionPool
 from sqlmesh.core.schema_diff import TableAlterOperation
 from sqlmesh.utils import random_id
-
 
 logger = logging.getLogger(__name__)
 
@@ -44,9 +45,20 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
         if not isinstance(connection_factory_or_pool, ConnectionPool):
             original_connection_factory = connection_factory_or_pool
 
-            connection_factory_or_pool = lambda *args, **kwargs: original_connection_factory(
-                target_catalog=self._target_catalog, *args, **kwargs
-            )
+            def connection_factory(*args: t.Any, **kwargs: t.Any) -> t.Any:
+                target_catalog = self._target_catalog
+                try:
+                    return original_connection_factory(
+                        target_catalog=target_catalog, *args, **kwargs
+                    )
+                except Exception:
+                    logger.warning(
+                        "Failed to create Fabric connection to warehouse '%s'",
+                        self._catalog_state_label(target_catalog),
+                    )
+                    raise
+
+            connection_factory_or_pool = connection_factory
 
         super().__init__(connection_factory_or_pool, *args, **kwargs)
 
@@ -84,6 +96,15 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
             or self._extra_config.get("database")
             or "<default>"
         )
+
+    def _resolved_catalog(self) -> t.Optional[str]:
+        # A lazy restore sets the logical target back to the default but leaves
+        # the open connection on the previous warehouse. Name that connection,
+        # because that is the warehouse the query hits.
+        connected_catalog = self._normalize_catalog(self._connected_catalog)
+        if self._normalize_catalog(self._target_catalog) is None and connected_catalog:
+            return connected_catalog
+        return self.get_current_catalog()
 
     @property
     def api_client(self) -> FabricHttpClient:
@@ -133,21 +154,66 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
         self.api_client.delete_warehouse(warehouse_name)
 
         # Close all connections if any thread may be using the dropped warehouse.
-        # We must check both the logical target and the physical connection catalog
-        # (falling back to the configured default when either is neutral) because
         # Fabric validates the DATABASE= connection argument and raises
         # 'Authentication Failed' when it points at a non-existent warehouse.
+        # A thread that switched to this warehouse and lazily restored keeps its
+        # connection open on it, and a thread's logical target can still name it.
+        # Both are thread-local, so inspect the attributes of every thread, not
+        # only the calling one. Neutral values fall back to the configured default.
+        # The calling thread's current catalog is also checked because a thread with
+        # no attributes yet still resolves to the default warehouse.
+        # Closing resets every thread's catalog state, which is acceptable because
+        # warehouses are only dropped during janitor / environment cleanup.
         default_db = self._extra_config.get("database")
-        in_use = {
-            self.get_current_catalog() or default_db,
-            self._normalize_catalog(self._connected_catalog) or default_db,
-        }
-        if warehouse_name in in_use:
+        matched: t.List[str] = []
+        if self.get_current_catalog() == warehouse_name:
+            matched.append("current_catalog")
+        try:
+            for key in ("target_catalog", "connected_catalog"):
+                if any(
+                    (self._normalize_catalog(catalog) or default_db) == warehouse_name
+                    for catalog in self._connection_pool.get_all_attributes(key)
+                ):
+                    matched.append(key)
+        except RuntimeError:
+            # get_all_attributes iterates without a lock, so a thread starting up
+            # can resize the dict mid-iteration. Be conservative and close.
+            logger.info(
+                "Could not inspect all threads' catalog state; closing connections "
+                "after dropping Fabric warehouse '%s'",
+                warehouse_name,
+            )
+            matched.append("unknown")
+        if matched:
+            logger.info(
+                "Closing all connections after dropping Fabric warehouse '%s' (matched: %s)",
+                warehouse_name,
+                ", ".join(matched),
+            )
             self.close()
 
-    def get_current_catalog(self) -> t.Optional[str]:
-        """Return the explicit Fabric catalog target for the current thread."""
+    def _get_current_catalog_for_set_catalog(self) -> t.Optional[str]:
+        """Override of EngineAdapter._get_current_catalog_for_set_catalog.
+
+        The base method returns get_current_catalog(). @set_catalog saves that
+        value and writes it back with set_current_catalog. Fabric's public method
+        returns the configured warehouse name, so restoring it would reconnect.
+        This returns the normalized internal target instead. None is that default,
+        and restoring None skips the reconnect.
+        """
         return self._normalize_catalog(self._target_catalog)
+
+    def get_current_catalog(self) -> t.Optional[str]:
+        """Return the warehouse name for the current thread.
+
+        The configured default stays None internally so set_current_catalog can
+        skip a reconnect. Callers still receive that warehouse's name. None is
+        returned only when no warehouse is configured.
+        """
+        explicit_catalog = self._normalize_catalog(self._target_catalog)
+        if explicit_catalog:
+            return explicit_catalog
+        return self._default_catalog or self._extra_config.get("database")
 
     def set_current_catalog(self, catalog_name: t.Optional[str]) -> None:
         """
@@ -173,10 +239,12 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
         explicit_default_catalog = catalog_name is not None and target_catalog is None
         connected_catalog = self._normalize_catalog(self._connected_catalog)
 
+        # Compare the internal sentinel, not get_current_catalog(). That method
+        # returns the configured warehouse name when this sentinel is None.
         # An explicit request for the default catalog must also match the catalog
         # used by the open connection. A lazy restore with None only updates the
         # logical target and intentionally leaves that connection in place.
-        if self.get_current_catalog() == target_catalog and (
+        if self._normalize_catalog(self._target_catalog) == target_catalog and (
             not explicit_default_catalog or connected_catalog is None
         ):
             logger.debug("Already using requested Fabric catalog state, no action needed")
@@ -223,6 +291,55 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
             )
 
         self._target_catalog = target_catalog
+
+    def _get_data_objects(
+        self, schema_name: t.Union[str, exp.Table], object_names: t.Optional[t.Set[str]] = None
+    ) -> t.List[DataObject]:
+        objects = super()._get_data_objects(schema_name, object_names)
+        # Runs before EngineAdapter.get_data_objects writes the cache. @set_catalog
+        # has already stripped the catalog, so the lookup key is schema.table.
+        # MSSQL stamps get_current_catalog() here, which is now the default warehouse
+        # name, and that would store catalog.schema.table instead. Blank that name so the
+        # stored key matches. get_data_objects puts it back on the objects it returns.
+        default_catalog = self._default_catalog or self._extra_config.get("database")
+        if not default_catalog:
+            return objects
+        return [
+            DataObject(
+                catalog=None if obj.catalog == default_catalog else obj.catalog,
+                schema=obj.schema_name,
+                name=obj.name,
+                type=obj.type,
+                clustering_key=obj.clustering_key,
+            )
+            for obj in objects
+        ]
+
+    def get_data_objects(
+        self,
+        schema_name: t.Union[str, exp.Table],
+        object_names: t.Optional[t.Set[str]] = None,
+        safe_to_cache: bool = False,
+    ) -> t.List[DataObject]:
+        catalog = to_schema(schema_name).catalog or self._resolved_catalog()
+        default_catalog = self._default_catalog or self._extra_config.get("database")
+        if catalog and catalog != default_catalog:
+            objects = self._get_data_objects(schema_name, object_names)
+        else:
+            # Cache key is schema.table, so only the default warehouse may use it.
+            objects = super().get_data_objects(schema_name, object_names, safe_to_cache)
+        if not catalog:
+            return objects
+        return [
+            DataObject(
+                catalog=obj.catalog or catalog,
+                schema=obj.schema_name,
+                name=obj.name,
+                type=obj.type,
+                clustering_key=obj.clustering_key,
+            )
+            for obj in objects
+        ]
 
     def alter_table(
         self,
@@ -363,7 +480,7 @@ class FabricHttpClient:
 
         if (
             if_not_exists
-            and response.status_code == 400
+            and response.status_code in (400, 409)
             and (errorCode := response.json().get("errorCode", None))
         ):
             if errorCode == "ItemDisplayNameAlreadyInUse":

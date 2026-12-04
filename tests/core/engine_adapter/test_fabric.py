@@ -1,15 +1,18 @@
 # type: ignore
 
+import threading
 import typing as t
 
 import pandas as pd  # noqa: TID253
 import pytest
+import requests
 from pytest_mock import MockerFixture
 from sqlglot import exp, parse_one
 
 from sqlmesh.core.engine_adapter import FabricEngineAdapter
+from sqlmesh.core.engine_adapter.fabric import FabricHttpClient
 from tests.core.engine_adapter import to_sql_calls
-from sqlmesh.core.engine_adapter.shared import DataObject
+from sqlmesh.core.engine_adapter.shared import DataObject, DataObjectType
 
 pytestmark = [pytest.mark.engine, pytest.mark.fabric]
 
@@ -19,7 +22,39 @@ def adapter(make_mocked_engine_adapter: t.Callable) -> FabricEngineAdapter:
     return make_mocked_engine_adapter(FabricEngineAdapter)
 
 
-def test_get_current_catalog_uses_only_explicit_target_catalog(
+@pytest.fixture
+def fabric_http_client(mocker: MockerFixture) -> FabricHttpClient:
+    client = FabricHttpClient(
+        tenant_id="tenant-id",
+        workspace_id="workspace-id",
+        client_id="client-id",
+        client_secret="client-secret",
+    )
+    client.session = mocker.MagicMock()
+    return client
+
+
+def _conflict_response(mocker: MockerFixture, error_code: str) -> t.Any:
+    resp = mocker.MagicMock()
+    resp.status_code = 409
+    resp.json.return_value = {"errorCode": error_code}
+    resp.raise_for_status.side_effect = requests.HTTPError(response=resp)
+    return resp
+
+
+def _record_catalogs_at_execute(adapter: FabricEngineAdapter) -> t.List[t.Optional[str]]:
+    catalogs: t.List[t.Optional[str]] = []
+    real_execute = adapter.execute
+
+    def execute(*args: t.Any, **kwargs: t.Any) -> None:
+        catalogs.append(adapter._resolved_catalog())
+        return real_execute(*args, **kwargs)
+
+    adapter.execute = execute  # type: ignore[method-assign]
+    return catalogs
+
+
+def test_get_current_catalog_returns_configured_database_when_target_is_default(
     make_mocked_engine_adapter: t.Callable,
 ):
     adapter = make_mocked_engine_adapter(
@@ -27,7 +62,10 @@ def test_get_current_catalog_uses_only_explicit_target_catalog(
         database="default_catalog",
     )
 
-    assert adapter.get_current_catalog() is None
+    current_catalog = adapter.get_current_catalog()
+    assert current_catalog is not None
+    assert current_catalog.lower() == "default_catalog"
+    assert adapter._target_catalog is None
 
     adapter._target_catalog = "switched_catalog"
 
@@ -36,8 +74,29 @@ def test_get_current_catalog_uses_only_explicit_target_catalog(
     adapter._connection_pool.close()
 
     assert adapter._connection_pool.get_attribute("target_catalog") is None
-    assert adapter.get_current_catalog() is None
+    assert adapter.get_current_catalog() == "default_catalog"
     adapter.cursor.execute.assert_not_called()
+
+
+def test_shared_catalog_operations_can_lowercase_the_default_warehouse(
+    make_mocked_engine_adapter: t.Callable,
+):
+    """test_catalog_operations lowercases the current catalog, then restores it."""
+    adapter = make_mocked_engine_adapter(
+        FabricEngineAdapter,
+        database="ci_abc",
+    )
+
+    current_catalog = adapter.get_current_catalog().lower()
+    assert current_catalog == "ci_abc"
+    assert adapter._target_catalog is None
+
+    adapter.set_current_catalog("testing")
+    assert adapter.get_current_catalog().lower() == "testing"
+
+    adapter.set_current_catalog(current_catalog)
+    assert adapter.get_current_catalog().lower() == current_catalog
+    assert adapter._target_catalog is None
 
 
 def test_get_current_catalog_returns_none_without_target_or_database(
@@ -75,7 +134,8 @@ def test_set_current_catalog_to_default_clears_explicit_target(
     adapter.set_current_catalog("planning")
     adapter.set_current_catalog("core")
 
-    assert adapter.get_current_catalog() is None
+    assert adapter._target_catalog is None
+    assert adapter.get_current_catalog() == "core"
     adapter.cursor.execute.assert_not_called()
 
 
@@ -97,8 +157,9 @@ def test_catalog_scoped_call_restores_to_neutral_without_close(
     # Decorator calls set_current_catalog("planning") then set_current_catalog(None).
     # Only the first call (None→planning) should trigger a connection close.
     assert close_spy.call_count == 1
+    assert adapter._target_catalog is None
     assert adapter._connected_catalog == "planning"
-    assert adapter.get_current_catalog() is None
+    assert adapter.get_current_catalog() == "core"
 
 
 def test_default_catalog_after_non_default_catalog_reconnects(
@@ -117,8 +178,9 @@ def test_default_catalog_after_non_default_catalog_reconnects(
     adapter.table_exists("core.db.table")
 
     assert close_spy.call_count == 2
+    assert adapter._target_catalog is None
     assert adapter._connected_catalog is None
-    assert adapter.get_current_catalog() is None
+    assert adapter.get_current_catalog() == "core"
 
 
 def test_repeated_same_catalog_reuses_connection(
@@ -451,3 +513,385 @@ def test_comments(make_mocked_engine_adapter: t.Callable, mocker: MockerFixture)
     create_table_comment_mock.assert_not_called()
     create_column_comments_mock.assert_not_called()
     assert to_sql_calls(adapter) == []
+
+
+def test_concat_columns_uses_varchar_max(adapter: FabricEngineAdapter):
+    # Inherited from MSSQL: a CAST to VARCHAR without a length truncates to 30 characters
+    columns_to_types = {
+        "id": exp.DataType.build("UNIQUEIDENTIFIER", dialect=adapter.dialect),
+        "name": exp.DataType.build("VARCHAR(100)", dialect=adapter.dialect),
+    }
+
+    assert (
+        adapter.concat_columns(columns_to_types).sql(dialect=adapter.dialect)
+        == "COALESCE(CAST(id AS VARCHAR(MAX)), '') + ',' + COALESCE(CAST(name AS VARCHAR(MAX)), '')"
+    )
+
+
+def test_create_warehouse_already_exists_is_noop(
+    fabric_http_client: FabricHttpClient, mocker: MockerFixture
+) -> None:
+    fabric_http_client.session.post.return_value = _conflict_response(
+        mocker, "ItemDisplayNameAlreadyInUse"
+    )
+
+    fabric_http_client.create_warehouse("my_warehouse")
+
+    fabric_http_client.session.post.assert_called_once()
+
+
+def test_create_warehouse_unrelated_conflict_still_raises(
+    fabric_http_client: FabricHttpClient, mocker: MockerFixture
+) -> None:
+    fabric_http_client.session.post.return_value = _conflict_response(mocker, "SomeOtherError")
+
+    with pytest.raises(requests.HTTPError):
+        fabric_http_client.create_warehouse("my_warehouse")
+
+
+def test_get_data_objects_uses_configured_default_catalog(
+    make_mocked_engine_adapter: t.Callable,
+    mocker: MockerFixture,
+) -> None:
+    adapter = make_mocked_engine_adapter(
+        FabricEngineAdapter,
+        default_catalog="ci_abc",
+        database="ci_abc",
+        patch_get_data_objects=False,
+    )
+    assert adapter._target_catalog is None
+    assert adapter.get_current_catalog() == "ci_abc"
+
+    mocker.patch.object(
+        adapter,
+        "fetchdf",
+        return_value=pd.DataFrame([{"name": "test_table", "schema_name": "dbo", "type": "TABLE"}]),
+    )
+
+    assert adapter.get_data_objects("ci_abc.dbo") == [
+        DataObject(
+            catalog="ci_abc",
+            schema="dbo",
+            name="test_table",
+            type=DataObjectType.TABLE,
+        )
+    ]
+
+
+def test_get_data_objects_cache_hits_for_default_catalog(
+    make_mocked_engine_adapter: t.Callable,
+    mocker: MockerFixture,
+) -> None:
+    """Listing fills catalog on the return value. Cache must still hit."""
+    adapter = make_mocked_engine_adapter(
+        FabricEngineAdapter,
+        default_catalog="ci_abc",
+        database="ci_abc",
+        patch_get_data_objects=False,
+    )
+    fetchdf = mocker.patch.object(
+        adapter,
+        "fetchdf",
+        return_value=pd.DataFrame([{"name": "t", "schema_name": "dbo", "type": "TABLE"}]),
+    )
+
+    first = adapter.get_data_objects("ci_abc.dbo", {"t"}, safe_to_cache=True)
+    second = adapter.get_data_objects("ci_abc.dbo", {"t"}, safe_to_cache=True)
+
+    assert first[0].catalog == "ci_abc"
+    assert second[0].catalog == "ci_abc"
+    assert fetchdf.call_count == 1
+
+
+def test_get_data_objects_labels_connected_warehouse_after_lazy_restore(
+    make_mocked_engine_adapter: t.Callable,
+    mocker: MockerFixture,
+) -> None:
+    """Logical target is the default; the connection is still on planning.
+
+    The public catalog is the configured warehouse. The unqualified list must
+    still be planning, because that is the warehouse the query hits.
+    ci_abc.dbo must still switch.
+    """
+    adapter = make_mocked_engine_adapter(
+        FabricEngineAdapter,
+        default_catalog="ci_abc",
+        database="ci_abc",
+        patch_get_data_objects=False,
+    )
+    adapter.set_current_catalog("planning")
+    adapter.set_current_catalog(None)
+    assert adapter._target_catalog is None
+    assert adapter._connected_catalog == "planning"
+    assert adapter.get_current_catalog() == "ci_abc"
+
+    fetchdf = mocker.patch.object(
+        adapter,
+        "fetchdf",
+        return_value=pd.DataFrame([{"name": "t", "schema_name": "dbo", "type": "TABLE"}]),
+    )
+
+    objects = adapter.get_data_objects("dbo")
+
+    assert objects == [
+        DataObject(
+            catalog="planning",
+            schema="dbo",
+            name="t",
+            type=DataObjectType.TABLE,
+        )
+    ]
+
+    assert adapter.get_data_objects("ci_abc.dbo") == [
+        DataObject(
+            catalog="ci_abc",
+            schema="dbo",
+            name="t",
+            type=DataObjectType.TABLE,
+        )
+    ]
+    assert fetchdf.call_count == 2
+
+
+def test_get_data_objects_non_default_warehouse_skips_default_cache(
+    make_mocked_engine_adapter: t.Callable,
+    mocker: MockerFixture,
+) -> None:
+    """dbo and ci_abc.dbo share the base cache key. planning must not use that entry."""
+    adapter = make_mocked_engine_adapter(
+        FabricEngineAdapter,
+        default_catalog="ci_abc",
+        database="ci_abc",
+        patch_get_data_objects=False,
+    )
+    frames = {
+        "default": pd.DataFrame([{"name": "t", "schema_name": "dbo", "type": "TABLE"}]),
+        "planning": pd.DataFrame([{"name": "t", "schema_name": "dbo", "type": "VIEW"}]),
+    }
+    current = {"warehouse": "default"}
+    mocker.patch.object(
+        adapter, "fetchdf", side_effect=lambda *_args, **_kwargs: frames[current["warehouse"]]
+    )
+
+    cached = adapter.get_data_objects("ci_abc.dbo", {"t"}, safe_to_cache=True)
+    assert cached[0].type == DataObjectType.TABLE
+
+    adapter.set_current_catalog("planning")
+    adapter.set_current_catalog(None)
+    current["warehouse"] = "planning"
+    listed = adapter.get_data_objects("dbo", {"t"}, safe_to_cache=True)
+    assert listed[0].catalog == "planning"
+    assert listed[0].type == DataObjectType.VIEW
+
+    again = adapter.get_data_objects("ci_abc.dbo", {"t"}, safe_to_cache=True)
+    assert again[0].catalog == "ci_abc"
+    assert again[0].type == DataObjectType.TABLE
+
+
+def test_drop_data_object_default_catalog_drops_without_requalifying(
+    make_mocked_engine_adapter: t.Callable,
+    mocker: MockerFixture,
+) -> None:
+    """DROP SQL has no warehouse. Prove it ran on ci_abc, without reconnecting."""
+    adapter = make_mocked_engine_adapter(
+        FabricEngineAdapter,
+        default_catalog="ci_abc",
+        database="ci_abc",
+    )
+    close = mocker.spy(adapter._connection_pool, "close")
+    catalogs_at_execute = _record_catalogs_at_execute(adapter)
+
+    adapter.drop_data_object(
+        DataObject(catalog="ci_abc", schema="dbo", name="v", type=DataObjectType.VIEW)
+    )
+
+    close.assert_not_called()
+    assert catalogs_at_execute == ["ci_abc"]
+    assert to_sql_calls(adapter) == ["DROP VIEW IF EXISTS [dbo].[v];"]
+
+
+def test_drop_data_object_default_catalog_reconnects_when_connected_elsewhere(
+    make_mocked_engine_adapter: t.Callable,
+    mocker: MockerFixture,
+) -> None:
+    """DROP SQL has no warehouse. Prove it ran on ci_abc, then restored planning."""
+    adapter = make_mocked_engine_adapter(
+        FabricEngineAdapter,
+        default_catalog="ci_abc",
+        database="ci_abc",
+    )
+    adapter.set_current_catalog("planning")
+    assert adapter.get_current_catalog() == "planning"
+    close = mocker.spy(adapter._connection_pool, "close")
+    catalogs_at_execute = _record_catalogs_at_execute(adapter)
+
+    adapter.drop_data_object(
+        DataObject(catalog="ci_abc", schema="dbo", name="v", type=DataObjectType.VIEW)
+    )
+
+    assert catalogs_at_execute == ["ci_abc"]
+    assert adapter.get_current_catalog() == "planning"
+    assert close.call_count == 2
+    assert "DROP VIEW IF EXISTS [dbo].[v];" in to_sql_calls(adapter)
+
+
+@pytest.mark.parametrize("restore_to_default", [False, True])
+def test_drop_catalog_closes_connections_held_by_other_threads(
+    make_mocked_engine_adapter: t.Callable,
+    mocker: MockerFixture,
+    restore_to_default: bool,
+):
+    """Another thread's connection or target on the dropped warehouse must not survive."""
+    adapter = make_mocked_engine_adapter(
+        FabricEngineAdapter,
+        default_catalog="core",
+        database="core",
+        multithreaded=True,
+    )
+    pool = adapter._connection_pool
+
+    def worker() -> None:
+        pool.get()
+        adapter.set_current_catalog("core__dev")
+        if restore_to_default:
+            # Lazy restore: target goes back to default, connection stays on core__dev.
+            adapter.set_current_catalog(None)
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+    assert "core__dev" in pool.get_all_attributes("connected_catalog")
+
+    # The calling thread is on the default catalog and does not reference core__dev.
+    assert adapter._connected_catalog is None
+    assert adapter.get_current_catalog() == "core"
+
+    api_client = mocker.MagicMock()
+    pool.set_attribute("api_client", api_client)
+    adapter._drop_catalog(exp.to_identifier("core__dev"))
+
+    api_client.delete_warehouse.assert_called_once_with("core__dev")
+    assert "core__dev" not in pool.get_all_attributes("connected_catalog")
+    assert "core__dev" not in pool.get_all_attributes("target_catalog")
+
+
+def test_drop_catalog_keeps_connections_when_unreferenced(
+    make_mocked_engine_adapter: t.Callable,
+    mocker: MockerFixture,
+):
+    adapter = make_mocked_engine_adapter(
+        FabricEngineAdapter,
+        default_catalog="core",
+        database="core",
+        multithreaded=True,
+    )
+    pool = adapter._connection_pool
+
+    def worker() -> None:
+        pool.get()
+        adapter.set_current_catalog("planning")
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+
+    pool.set_attribute("api_client", mocker.MagicMock())
+    close_all_spy = mocker.spy(pool, "close_all")
+
+    adapter._drop_catalog(exp.to_identifier("core__dev"))
+
+    close_all_spy.assert_not_called()
+    assert "planning" in pool.get_all_attributes("connected_catalog")
+
+
+def test_drop_catalog_clears_target_only_state_of_other_threads(mocker: MockerFixture):
+    """A dead thread whose target names the dropped warehouse must not leak into new connections."""
+    targets: t.List[t.Optional[str]] = []
+
+    def factory(*args: t.Any, **kwargs: t.Any) -> t.Any:
+        targets.append(kwargs.get("target_catalog"))
+        return mocker.NonCallableMock()
+
+    adapter = FabricEngineAdapter(
+        factory,
+        dialect="fabric",
+        default_catalog="core",
+        database="core",
+        multithreaded=True,
+    )
+    pool = adapter._connection_pool
+
+    def worker() -> None:
+        # Switching closes this thread's connection and leaves only the target set.
+        adapter.set_current_catalog("core__dev")
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+    assert "core__dev" in pool.get_all_attributes("target_catalog")
+
+    pool.set_attribute("api_client", mocker.MagicMock())
+    adapter._drop_catalog(exp.to_identifier("core__dev"))
+
+    assert "core__dev" not in pool.get_all_attributes("target_catalog")
+    assert "core__dev" not in pool.get_all_attributes("connected_catalog")
+
+    targets.clear()
+    pool.get()
+    assert targets == [None]
+
+
+def test_drop_catalog_of_default_warehouse_closes_for_fresh_thread(
+    make_mocked_engine_adapter: t.Callable,
+    mocker: MockerFixture,
+):
+    adapter = make_mocked_engine_adapter(
+        FabricEngineAdapter,
+        default_catalog="core",
+        database="core",
+        multithreaded=True,
+    )
+    pool = adapter._connection_pool
+    pool.set_attribute("api_client", mocker.MagicMock())
+    close_all_spy = mocker.spy(pool, "close_all")
+
+    adapter._drop_catalog(exp.to_identifier("core"))
+
+    assert close_all_spy.call_count == 1
+
+
+def test_drop_catalog_closes_when_thread_state_cannot_be_inspected(
+    make_mocked_engine_adapter: t.Callable,
+    mocker: MockerFixture,
+):
+    adapter = make_mocked_engine_adapter(
+        FabricEngineAdapter,
+        default_catalog="core",
+        database="core",
+        multithreaded=True,
+    )
+    pool = adapter._connection_pool
+    pool.set_attribute("api_client", mocker.MagicMock())
+    mocker.patch.object(
+        pool, "get_all_attributes", side_effect=RuntimeError("dictionary changed size")
+    )
+    close_all_spy = mocker.spy(pool, "close_all")
+
+    adapter._drop_catalog(exp.to_identifier("core__dev"))
+
+    assert close_all_spy.call_count == 1
+
+
+def test_connection_factory_failure_logs_target_warehouse(caplog: pytest.LogCaptureFixture):
+    def factory(*args: t.Any, **kwargs: t.Any) -> t.Any:
+        raise RuntimeError("boom")
+
+    adapter = FabricEngineAdapter(
+        factory, dialect="fabric", default_catalog="core", database="core"
+    )
+    adapter._target_catalog = "core__dev"
+
+    with caplog.at_level("WARNING"), pytest.raises(RuntimeError, match="boom"):
+        adapter._connection_pool.get()
+
+    assert "core__dev" in caplog.text

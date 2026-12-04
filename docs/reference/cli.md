@@ -494,6 +494,8 @@ Options:
 
     The `rollback` command affects all SQLMesh users. Contact your SQLMesh administrator before running.
 
+Run `rollback` with the SQLMesh version that performed the migration, then reinstall the previous version. See [Rolling back a migration](../guides/migrations.md#rolling-back-a-migration) for details.
+
 ## run
 
 ```
@@ -623,6 +625,10 @@ Usage: sqlmesh test [OPTIONS] [TESTS]...
 
   Run model unit tests.
 
+  TESTS are test files, `file.yaml::test_name` selectors, or model files, in
+  which case the tests for those models are run. They are unioned, and a test
+  selected more than once still only runs once.
+
 Options:
   -k TEXT              Only run tests that match the pattern of substring.
   -v, --verbose        Verbose output.
@@ -652,14 +658,17 @@ Options:
 
 ## lint
 ```
-Usage: sqlmesh lint [OPTIONS]
-  Run linter for the target model(s).
+Usage: sqlmesh lint [OPTIONS] [PATHS]...
+  Run the linter for the target model(s).
+
+  Models can be selected by name with --model, by model file path, or by both.
 
 Options:
-  --model TEXT           A model to lint. Multiple models can be linted.  If no models are specified, every model will be linted.
-  --use-project-index    Use the persistent project index. With --model, only the selected models and their upstream dependencies
-                         are loaded, resolved, and validated, so errors in unrelated models are not reported. Without --model,
-                         every model is still loaded and linted.
+  --model TEXT           A model to lint. Multiple models can be linted.  If no models or paths are specified, every model will be
+                         linted.
+  --use-project-index    Use the persistent project index. With --model or model file paths, only the selected models and their
+                         upstream dependencies are loaded, resolved, and validated, so errors in unrelated models are not reported.
+                         Without a selection, every model is still loaded and linted.
   --local                Lint using only locally loaded project files without loading state. In multi-repository setups, or when
                          linting only a subset of projects, this may cause additional linting errors because SQLMesh will not resolve
                          references or schemas from models that exist only in remote state.

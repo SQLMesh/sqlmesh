@@ -128,6 +128,16 @@ gateways:
       check_import: false
     state_connection:
       type: duckdb
+  inttest_doris:
+    connection:
+      type: doris
+      host: {{ env_var('DOCKER_HOSTNAME', 'localhost') }}
+      port: 9030
+      user: root
+      password: ""
+      check_import: false
+    state_connection:
+      type: duckdb
 
 
   # Cloud databases
@@ -196,6 +206,19 @@ gateways:
       region_name: {{ env_var("AWS_REGION") }}
       work_group: {{ env_var("ATHENA_WORK_GROUP", "primary") }}
       s3_warehouse_location: {{ env_var("ATHENA_S3_WAREHOUSE_LOCATION", "") }}
+      check_import: false
+    state_connection:
+      type: duckdb
+
+  inttest_db2:
+    connection:
+      type: db2
+      host: {{ env_var('DOCKER_HOSTNAME', 'localhost') }}
+      port: {{ env_var('DB2_PORT', '50001') }}
+      database: {{ env_var('DB2_DATABASE', 'TESTDB') }}
+      username: {{ env_var('DB2_USERNAME', 'db2inst1') }}
+      password: {{ env_var('DB2_PASSWORD', 'db2inst1') }}
+      db2_schema: {{ env_var('DB2_SCHEMA', 'DB2INST1') }}
       check_import: false
     state_connection:
       type: duckdb
