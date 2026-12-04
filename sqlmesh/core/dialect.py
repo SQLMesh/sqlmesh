@@ -315,23 +315,16 @@ def _parse_with(self: Parser, skip_with_token: bool = False) -> t.Optional[exp.E
 
 
 def _parse_join(
-    self: Parser,
-    skip_join_token: bool = False,
-    parse_bracket: bool = False,
-    alias_tokens: t.Optional[t.Collection[TokenType]] = None,
+    self: Parser, skip_join_token: bool = False, parse_bracket: bool = False
 ) -> t.Optional[exp.Expr]:
     index = self._index
     method, side, kind = self._parse_join_parts()
     macro = _parse_matching_macro(self, "JOIN")
     if not macro:
         self._retreat(index)
-        return self.__parse_join(  # type: ignore
-            skip_join_token=skip_join_token,
-            parse_bracket=parse_bracket,
-            alias_tokens=alias_tokens,
-        )
+        return self.__parse_join(skip_join_token=skip_join_token, parse_bracket=parse_bracket)  # type: ignore
 
-    join = self.__parse_join(skip_join_token=True, alias_tokens=alias_tokens)  # type: ignore
+    join = self.__parse_join(skip_join_token=True)  # type: ignore
     if method:
         join.set("method", method.text)
     if side:
@@ -363,17 +356,14 @@ def _parse_select(
     consume_pipe: bool = True,
     from_: t.Optional[exp.From] = None,
 ) -> t.Optional[exp.Expr]:
-    parse_select = self.__parse_select  # type: ignore
-    kwargs: t.Dict[str, t.Any] = dict(
+    select = self.__parse_select(  # type: ignore
         nested=nested,
         table=table,
         parse_subquery_alias=parse_subquery_alias,
         parse_set_operation=parse_set_operation,
         consume_pipe=consume_pipe,
+        from_=from_,
     )
-    if "from_" in parse_select.__code__.co_varnames:
-        kwargs["from_"] = from_
-    select = parse_select(**kwargs)
 
     if (
         not select
@@ -414,21 +404,13 @@ def _parse_having(self: Parser, skip_having_token: bool = False) -> t.Optional[e
 
 
 def _parse_order(
-    self: Parser,
-    this: t.Optional[exp.Expr] = None,
-    skip_order_token: bool = False,
-    allow_all: bool = True,
+    self: Parser, this: t.Optional[exp.Expr] = None, skip_order_token: bool = False
 ) -> t.Optional[exp.Expr]:
     macro = _parse_matching_macro(self, "ORDER_BY")
-    parse_order = self.__parse_order  # type: ignore
-    kwargs: t.Dict[str, t.Any] = dict(skip_order_token=skip_order_token)
-    if "allow_all" in parse_order.__code__.co_varnames:
-        kwargs["allow_all"] = allow_all
     if not macro:
-        return parse_order(this, **kwargs)
+        return self.__parse_order(this, skip_order_token=skip_order_token)  # type: ignore
 
-    kwargs["skip_order_token"] = True
-    macro.this.append("expressions", parse_order(this, **kwargs))
+    macro.this.append("expressions", self.__parse_order(this, skip_order_token=True))  # type: ignore
     return macro
 
 
@@ -515,37 +497,6 @@ def _parse_types(
     return parsed_type
 
 
-def _parse_snowflake_stage_path(self: Parser, token: t.Any) -> exp.Expr:
-    # SQLGlot 30.34 tokenizes Snowflake `@name` as STAGE_PATH.
-    text: str = token.text
-    name = text[1:] if text.startswith(SQLMESH_MACRO_PREFIX) else ""
-    if name and name.isidentifier():
-        upper_name = name.upper()
-        if self._curr and self._curr.token_type == TokenType.L_PAREN:
-            no_paren_parser = self.NO_PAREN_FUNCTION_PARSERS.get(upper_name)
-            if no_paren_parser is not None:
-                result = no_paren_parser(self)
-                if isinstance(result, exp.Anonymous):
-                    return self.expression(MacroFunc(this=result))
-                if isinstance(result, exp.Func):
-                    anon = self.expression(
-                        exp.Anonymous(
-                            this=upper_name,
-                            expressions=list(result.args.values()),
-                        )
-                    )
-                    return self.expression(MacroFunc(this=anon))
-                return result  # type: ignore[return-value]
-            self._advance()
-            args = self._parse_csv(lambda: self._parse_lambda())
-            field = self.expression(exp.Anonymous(this=name, expressions=args))
-            result = self.expression(MacroFunc(this=field))
-            self._match(TokenType.R_PAREN, expression=result)
-            return self._parse_window(result)  # type: ignore[return-value]
-        return self.expression(MacroVar(this=name))
-    return self.expression(exp.var(text), token)
-
-
 # Only needed for Snowflake: its "staged file" syntax (@<path>) clashes with our macro
 # var syntax. By converting the Var representation to a MacroVar, we should be able to
 # handle both use cases: if there's no value in the MacroEvaluator's context for that
@@ -590,25 +541,6 @@ def _parse_table_parts(
             )
         ):
             self._retreat(index)
-            # SQLGlot 30.34 tokenizes `@identifier` as STAGE_PATH; the base parser skips it.
-            _stage_path = getattr(TokenType, "STAGE_PATH", None)
-            if (
-                _stage_path is not None
-                and self._curr is not None
-                and self._curr.token_type == _stage_path
-                and self._curr.text.startswith(SQLMESH_MACRO_PREFIX)
-                and "/" not in self._curr.text
-            ):
-                stage_text = self._curr.text
-                self._advance()
-                macro_name = stage_text[1:].upper()
-                if self._curr and self._curr.token_type == TokenType.L_PAREN:
-                    args = self._parse_wrapped_csv(self._parse_conjunction)
-                    field = self.expression(exp.Anonymous(this=macro_name, expressions=args))
-                    return self.expression(MacroFunc(this=field))  # type: ignore[return-value]
-                return self.expression(  # type: ignore[return-value]
-                    exp.Table(this=MacroVar(this=stage_text[1:]))
-                )
             return Parser._parse_table_parts(
                 self, schema=schema, is_db_reference=is_db_reference, fast=fast
             )  # type: ignore[return-value]
@@ -664,11 +596,7 @@ def altercolumn_sql(self: Generator, expression: exp.AlterColumn) -> str:
     # sqlglot's generator returns as soon as it renders the type, so the nullability parsed
     # above has to be appended here
     allow_null = expression.args.get("allow_null")
-    if (
-        expression.args.get("dtype")
-        and allow_null is not None
-        and not hasattr(self, "_alter_column_null_constraint_sql")
-    ):
+    if expression.args.get("dtype") and allow_null is not None:
         sql = f"{sql} NULL" if allow_null else f"{sql} NOT NULL"
 
     return sql
@@ -1076,14 +1004,8 @@ def _whens_sql(self: Generator, expression: exp.Whens) -> str:
     return self.wrap(self.expressions(expression, sep=" ", indent=False))
 
 
-def _parse_interval_span(
-    self: Parser, this: exp.Expr, parse_function_unit: bool = True
-) -> exp.Interval:
-    parse_interval_span = self.__parse_interval_span  # type: ignore
-    if "parse_function_unit" in parse_interval_span.__code__.co_varnames:
-        interval = parse_interval_span(this, parse_function_unit=parse_function_unit)
-    else:
-        interval = parse_interval_span(this)
+def _parse_interval_span(self: Parser, this: exp.Expr) -> exp.Interval:
+    interval = self.__parse_interval_span(this)  # type: ignore
     # Without this, @unit in `INTERVAL @value @unit` is misread as an alias.
     if not interval.args.get("unit") and self._match(TokenType.PARAMETER):
         macro = _parse_macro(self)
@@ -1543,42 +1465,6 @@ def extend_sqlglot() -> None:
     # DuckDB's prefix absolute power operator `@` clashes with the macro syntax
     DuckDB.Parser.NO_PAREN_FUNCTION_PARSERS.pop("@", None)
 
-    # SQLGlot 30.34 tokenizes `@` as AT_SIGN (absolute value); `@name` is still a macro.
-    _at_sign_type = getattr(TokenType, "AT_SIGN", None)
-    if _at_sign_type is not None:
-        for _parser in parsers:
-            if _at_sign_type in _parser.UNARY_PARSERS:
-                _original_at_sign = _parser.UNARY_PARSERS[_at_sign_type]
-
-                def _make_macro_or_abs_parser(
-                    _orig: t.Callable,
-                ) -> t.Callable:
-                    def _parse_at_sign_or_macro(self: Parser) -> t.Optional[exp.Expr]:
-                        if self._curr and self._curr.token_type == TokenType.VAR:
-                            result = _parse_macro(self)
-                            if result is not None:
-                                return result
-                        return _orig(self)
-
-                    return _parse_at_sign_or_macro
-
-                _parser.UNARY_PARSERS = {
-                    **_parser.UNARY_PARSERS,
-                    _at_sign_type: _make_macro_or_abs_parser(_original_at_sign),
-                }
-
-    _stage_path_type = getattr(TokenType, "STAGE_PATH", None)
-    if _stage_path_type is not None and _stage_path_type in Snowflake.Parser.PRIMARY_PARSERS:
-        for _parser in parsers:
-            if issubclass(_parser, Snowflake.Parser):
-                _parser.PRIMARY_PARSERS = {
-                    **_parser.PRIMARY_PARSERS,
-                    _stage_path_type: _parse_snowflake_stage_path,
-                }
-
-    # SQLGlot 30.17 stopped marking DuckDB divisions as safe; keep a / b.
-    DuckDB.SAFE_DIVISION = True
-
 
 def select_from_values(
     values: t.List[t.Tuple[t.Any, ...]],
@@ -1941,16 +1827,6 @@ def extract_function_calls(func_calls: t.Any, allow_tuples: bool = False) -> t.A
 
 def is_meta_expression(v: t.Any) -> bool:
     return isinstance(v, (Audit, Metric, Model))
-
-
-# SQLGlot 30.18 renamed Drop's object argument from `this` to `tables`.
-_DROP_USES_TABLES: bool = "tables" in exp.Drop.arg_types
-
-
-def make_drop_exp(obj: exp.Expression, **kwargs: t.Any) -> exp.Drop:
-    if _DROP_USES_TABLES:
-        return exp.Drop(tables=[obj], **kwargs)
-    return exp.Drop(this=obj, **kwargs)
 
 
 def replace_merge_table_aliases(expression: exp.Expr, dialect: t.Optional[str] = None) -> exp.Expr:

@@ -8,7 +8,7 @@ from functools import cached_property
 from sqlglot import exp
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_result
 from sqlmesh.core.engine_adapter.mssql import MSSQLEngineAdapter
-from sqlmesh.core.dialect import make_drop_exp, to_schema
+from sqlmesh.core.dialect import to_schema
 from sqlmesh.core.engine_adapter.shared import (
     CommentCreationTable,
     CommentCreationView,
@@ -431,7 +431,7 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
                             exp.Alter(
                                 this=table_name_without_catalog.copy(),
                                 kind="TABLE",
-                                actions=[make_drop_exp(column_to_alter.copy(), kind="COLUMN")],
+                                actions=[exp.Drop(this=column_to_alter.copy(), kind="COLUMN")],
                             )
                         )
                         self.execute(drop_sql)

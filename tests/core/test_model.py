@@ -2843,27 +2843,6 @@ def test_time_column():
         load_sql_based_model(expressions)
 
 
-def test_spark_hive_time_column_strict_suffix_removed():
-    expressions = d.parse(
-        """
-        MODEL (
-            name db.test,
-            dialect spark,
-            kind INCREMENTAL_BY_TIME_RANGE(
-                time_column (ds, 'yyyyMM'),
-            )
-        );
-        SELECT ds
-        """
-    )
-    model = load_sql_based_model(expressions)
-    assert model.time_column is not None
-    assert "strict" not in model.time_column.format, (
-        f"'strict' suffix not removed from time_column format: {model.time_column.format!r}"
-    )
-    assert model.time_column.format == "%Y%m", f"Expected '%Y%m', got {model.time_column.format!r}"
-
-
 def test_default_time_column():
     expressions = d.parse(
         """
@@ -3842,59 +3821,6 @@ def test_model_cache(tmp_path: Path, mocker: MockerFixture):
     )
 
     assert not cache.put([seed_model], "test_model", "test_entry_b")
-
-
-def test_optimized_query_cache_key_uses_raw_jinja_text(tmp_path: Path):
-    from sqlmesh.core.model.cache import OptimizedQueryCache, _mapping_schema_hash_data
-    from sqlmesh.core.model.common import gen_for_jinja
-    from sqlglot.optimizer.simplify import gen
-    from sqlmesh.utils.hashing import crc32
-
-    expressions = d.parse(
-        """
-        MODEL (
-            name db.test_jinja_cache,
-        );
-        JINJA_QUERY_BEGIN;
-        SELECT {{ some_macro('quoted_arg') }} AS x
-        JINJA_END;
-        """
-    )
-    model = load_sql_based_model(expressions)
-    assert isinstance(model, SqlModel)
-
-    raw_text = gen_for_jinja(model.query, comments=True)
-    gen_text = gen(model.query, comments=True)
-
-    assert raw_text != gen_text, (
-        "gen_for_jinja and gen should differ for a JinjaQuery; "
-        "if they are equal the shim is a no-op and may be broken"
-    )
-
-    hash_data_expected = _mapping_schema_hash_data(model.mapping_schema)
-    hash_data_expected.append(raw_text)
-    hash_data_expected.append(str([gen(dd) for dd in model.macro_definitions]))
-    hash_data_expected.append(str([(k, v) for k, v in model.sorted_python_env]))
-    hash_data_expected.extend(model.jinja_macros.data_hash_values)
-    expected_name = f"{model.name}_{crc32(hash_data_expected)}"
-
-    hash_data_wrong = _mapping_schema_hash_data(model.mapping_schema)
-    hash_data_wrong.append(gen_text)
-    hash_data_wrong.append(str([gen(dd) for dd in model.macro_definitions]))
-    hash_data_wrong.append(str([(k, v) for k, v in model.sorted_python_env]))
-    hash_data_wrong.extend(model.jinja_macros.data_hash_values)
-    wrong_name = f"{model.name}_{crc32(hash_data_wrong)}"
-
-    assert expected_name != wrong_name, "Expected and wrong cache keys should differ"
-
-    cache = OptimizedQueryCache(tmp_path)
-    actual_name = cache._entry_name(model)  # type: ignore[arg-type]
-
-    assert actual_name == expected_name, (
-        f"Cache key {actual_name!r} should equal the gen_for_jinja-based key "
-        f"{expected_name!r}, not the gen()-based key {wrong_name!r}. "
-        "gen_for_jinja may have been replaced with gen() in cache.py"
-    )
 
 
 @pytest.mark.slow
