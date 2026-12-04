@@ -65,20 +65,21 @@ _DEV_ONLY_WARNED_CATEGORIES = {
 
 def _format_dev_only_warning(affected: t.List[str]) -> t.Tuple[str, t.Optional[str]]:
     """Returns the short warning message and, if the displayed list is truncated, the full one."""
-    message = (
-        "Models changed in production with `virtual_environment_mode: dev_only` are applied "
-        "going forward without a backfill, and existing rows are not updated. "
-        "Affected models: {models}. "
-        'To rebuild the data, run `sqlmesh plan --restate-model "<model>"`.'
-    )
+
+    def format_message(models: t.List[str]) -> str:
+        return (
+            "Models changed in production with `virtual_environment_mode: dev_only` are applied "
+            "going forward without a backfill, and existing rows are not updated.\n"
+            "Affected models:\n"
+            + "\n".join(f"- {model}" for model in models)
+            + '\n\nTo rebuild the data, run `sqlmesh plan --restate-model "<model>"`.'
+        )
+
     shown = affected[:MAX_WARNED_MODELS]
     hidden = len(affected) - len(shown)
     if not hidden:
-        return message.format(models=", ".join(shown)), None
-    return (
-        message.format(models=f"{', '.join(shown)} and {hidden} more"),
-        message.format(models=", ".join(affected)),
-    )
+        return format_message(shown), None
+    return format_message([*shown, f"... and {hidden} more"]), format_message(affected)
 
 
 class PlanBuilder:

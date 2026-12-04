@@ -107,7 +107,7 @@ def test_virtual_environment_mode_dev_only(
     ]
     assert len(dev_only_warnings) == 1
     assert "without a backfill" in dev_only_warnings[0]
-    assert "Affected models: sushi.waiter_revenue_by_day (breaking)." in dev_only_warnings[0]
+    assert "- sushi.waiter_revenue_by_day (breaking)\n" in dev_only_warnings[0]
     # Views have no data to backfill, so the downstream view is not listed.
     assert "top_waiters" not in dev_only_warnings[0]
     context.apply(plan_prod)

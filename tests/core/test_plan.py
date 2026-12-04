@@ -4590,8 +4590,10 @@ class _DevOnlyWarning(t.NamedTuple):
     long: t.Optional[str]
 
     @property
-    def models(self) -> str:
-        return self.short.split("Affected models: ")[1].split(". To rebuild")[0]
+    def models(self) -> t.List[str]:
+        """The listed models, one entry per line of the list."""
+        lines = self.short.split("Affected models:\n")[1].split("\n\n")[0].splitlines()
+        return [line.removeprefix("- ") for line in lines]
 
 
 @pytest.fixture
@@ -4669,8 +4671,8 @@ def test_dev_only_prod_directly_modified_warns(dev_only_warning, choice, expecte
     warning = dev_only_warning([_dev_only_change()], choice)
     assert warning == (
         "Models changed in production with `virtual_environment_mode: dev_only` are applied "
-        "going forward without a backfill, and existing rows are not updated. "
-        f"Affected models: db.a ({expected_category}). "
+        "going forward without a backfill, and existing rows are not updated.\n"
+        f"Affected models:\n- db.a ({expected_category})\n\n"
         'To rebuild the data, run `sqlmesh plan --restate-model "<model>"`.',
         None,
     )
@@ -4693,9 +4695,9 @@ def test_dev_only_prod_warning_is_not_repeated(dev_only_plan_builder):
 @pytest.mark.parametrize(
     "choice, expected_models",
     [
-        (SnapshotChangeCategory.BREAKING, "db.a (breaking), db.b (indirect breaking)"),
+        (SnapshotChangeCategory.BREAKING, ["db.a (breaking)", "db.b (indirect breaking)"]),
         # Indirect non-breaking changes would not be backfilled under `full` mode either.
-        (SnapshotChangeCategory.NON_BREAKING, "db.a (non-breaking)"),
+        (SnapshotChangeCategory.NON_BREAKING, ["db.a (non-breaking)"]),
     ],
 )
 def test_dev_only_prod_downstream_models(dev_only_warning, choice, expected_models):
@@ -4727,12 +4729,12 @@ def test_dev_only_prod_mixed_modes_only_lists_dev_only_models(dev_only_warning):
             _dev_only_change("db.c", virtual_environment_mode=VirtualEnvironmentMode.FULL),
         ]
     )
-    assert warning and warning.models == "db.a (breaking)"
+    assert warning and warning.models == ["db.a (breaking)"]
 
 
 def test_dev_only_prod_materialized_view_warns(dev_only_warning):
     warning = dev_only_warning([_dev_only_change(kind=ViewKind(materialized=True))])
-    assert warning and warning.models == "db.a (breaking)"
+    assert warning and warning.models == ["db.a (breaking)"]
 
 
 def test_dev_only_prod_warns_without_forward_only_flag(dev_only_warning):
@@ -4746,7 +4748,7 @@ def test_dev_only_prod_warning_hides_default_catalog(dev_only_warning):
         [_dev_only_change("other_catalog.db.a"), _dev_only_change("main_catalog.db.b")],
         default_catalog="main_catalog",
     )
-    assert warning and warning.models == "db.b (breaking), other_catalog.db.a (breaking)"
+    assert warning and warning.models == ["db.b (breaking)", "other_catalog.db.a (breaking)"]
 
 
 def _no_warning_cases() -> t.List[t.Any]:
@@ -4839,7 +4841,8 @@ def test_dev_only_prod_warning_lists_all_models_up_to_cap(dev_only_warning):
     changes = [_dev_only_change(f"db.model_{i:02d}") for i in range(MAX_WARNED_MODELS)]
     warning = dev_only_warning(changes)
     assert warning
-    assert warning.models.endswith(f"db.model_{MAX_WARNED_MODELS - 1:02d} (breaking)")
+    assert len(warning.models) == MAX_WARNED_MODELS
+    assert warning.models[-1] == f"db.model_{MAX_WARNED_MODELS - 1:02d} (breaking)"
     assert "more" not in warning.short
     assert warning.long is None
 
@@ -4848,7 +4851,10 @@ def test_dev_only_prod_warning_truncates_models_above_cap(dev_only_warning):
     changes = [_dev_only_change(f"db.model_{i:02d}") for i in range(MAX_WARNED_MODELS + 2)]
     warning = dev_only_warning(changes)
     assert warning
-    assert warning.models.endswith(f"db.model_{MAX_WARNED_MODELS - 1:02d} (breaking) and 2 more")
+    assert warning.models[-2:] == [
+        f"db.model_{MAX_WARNED_MODELS - 1:02d} (breaking)",
+        "... and 2 more",
+    ]
     assert f"db.model_{MAX_WARNED_MODELS:02d}" not in warning.short
     # The full list goes to the log message.
     assert warning.long
