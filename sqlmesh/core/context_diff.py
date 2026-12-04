@@ -92,6 +92,10 @@ class ContextDiff(PydanticModel):
     """Whether the earlier versions of the stored parents of new indirectly modified snapshots were
     forward-only. A past version doesn't record this, so it is read from the snapshot stored for that
     version."""
+    prod_snapshots: t.Dict[str, SnapshotTableInfo] = {}
+    """Promoted snapshot table infos currently active in the `prod` environment."""
+    prod_kind_change_snapshots: t.Dict[SnapshotId, Snapshot] = {}
+    """Production snapshots needed to compare partitioning for incremental FULL models."""
 
     @classmethod
     def create(
@@ -235,6 +239,36 @@ class ContextDiff(PydanticModel):
         else:
             previous_plan_id = env.plan_id if env and not is_new_environment else None
 
+        if environment == c.PROD:
+            prod_env = existing_env
+        elif is_new_environment and create_from.lower() == c.PROD:
+            prod_env = env
+        else:
+            prod_env = state_reader.get_environment(c.PROD)
+
+        prod_snapshots: t.Dict[str, SnapshotTableInfo] = {}
+        if prod_env and not prod_env.expired:
+            prod_snapshot_infos = (
+                prod_env.promoted_snapshots
+                if not ensure_finalized_snapshots
+                else prod_env.finalized_or_current_snapshots
+            )
+            prod_snapshots = {s.name: s for s in prod_snapshot_infos}
+
+        prod_kind_change_ids = {
+            prod_info.snapshot_id
+            for name, snapshot in snapshots.items()
+            if (prod_info := prod_snapshots.get(name)) is not None
+            and prod_info.virtual_environment_mode.is_full
+            and snapshot.virtual_environment_mode.is_full
+            and prod_info.is_incremental
+            and snapshot.is_incremental
+            and prod_info.model_kind_name != snapshot.model_kind_name
+        }
+        missing_prod_kind_change_ids = prod_kind_change_ids.difference(stored)
+        if missing_prod_kind_change_ids:
+            stored.update(state_reader.get_snapshots(missing_prod_kind_change_ids))
+
         return ContextDiff(
             environment=environment,
             stored_parent_forward_only=_get_stored_parent_forward_only(
@@ -260,6 +294,12 @@ class ContextDiff(PydanticModel):
             environment_statements=environment_statements,
             previous_gateway_managed_virtual_layer=env.gateway_managed if env else False,
             gateway_managed_virtual_layer=gateway_managed_virtual_layer,
+            prod_snapshots=prod_snapshots,
+            prod_kind_change_snapshots={
+                snapshot_id: stored[snapshot_id]
+                for snapshot_id in prod_kind_change_ids
+                if snapshot_id in stored
+            },
         )
 
     @classmethod
@@ -279,6 +319,12 @@ class ContextDiff(PydanticModel):
 
         environment_statements = state_reader.get_environment_statements(environment)
         snapshots = state_reader.get_snapshots(env.snapshots)
+        prod_env = env if env.name == c.PROD else state_reader.get_environment(c.PROD)
+        prod_snapshots = (
+            {s.name: s for s in prod_env.promoted_snapshots}
+            if prod_env and not prod_env.expired
+            else {}
+        )
 
         return ContextDiff(
             environment=env.name,
@@ -301,6 +347,7 @@ class ContextDiff(PydanticModel):
             environment_statements=environment_statements,
             previous_gateway_managed_virtual_layer=env.gateway_managed,
             gateway_managed_virtual_layer=env.gateway_managed,
+            prod_snapshots=prod_snapshots,
         )
 
     @property
