@@ -11,7 +11,6 @@ from sqlglot.optimizer import Scope, build_scope, qualify
 
 from sqlmesh.core.dialect import normalize_mapping_schema, normalize_model_name
 
-# infer_schema was removed from qualify() in SQLGlot >=30.14; pass it only when present.
 _lineage_qualify_extra_kwargs: t.Dict[str, t.Any] = (
     {"infer_schema": True} if "infer_schema" in qualify.qualify.__code__.co_varnames else {}
 )

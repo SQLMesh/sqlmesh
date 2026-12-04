@@ -516,32 +516,17 @@ def _parse_types(
 
 
 def _parse_snowflake_stage_path(self: Parser, token: t.Any) -> exp.Expr:
-    """PRIMARY_PARSERS handler for Snowflake STAGE_PATH tokens (SQLGlot 30.34+).
-
-    In SQLGlot 30.34+, the Snowflake tokenizer renders '@identifier' as a single
-    STAGE_PATH token (e.g. '@If' becomes STAGE_PATH text='@If'). Real stage paths
-    contain path separators (/ or .) while SQLMesh macro names are plain identifiers.
-    When the token looks like a macro name and is followed by '(', synthesize a
-    MacroFunc so that patterns like `table(@get(x) OVER (...))` parse correctly.
-    """
+    # SQLGlot 30.34 tokenizes Snowflake `@name` as STAGE_PATH.
     text: str = token.text
     name = text[1:] if text.startswith(SQLMESH_MACRO_PREFIX) else ""
     if name and name.isidentifier():
         upper_name = name.upper()
         if self._curr and self._curr.token_type == TokenType.L_PAREN:
-            # Some macro names (e.g. @IF) have special parsers in NO_PAREN_FUNCTION_PARSERS
-            # that know how to handle DML statements (COPY INTO, ALTER TABLE, etc.) as
-            # arguments.  Delegate to that parser rather than the generic _parse_csv path so
-            # that the full argument—including any nested parentheses—is consumed correctly.
             no_paren_parser = self.NO_PAREN_FUNCTION_PARSERS.get(upper_name)
             if no_paren_parser is not None:
-                # The parser (e.g. _parse_if) consumes '(' itself and returns an Expr.
                 result = no_paren_parser(self)
-                # Wrap plain Anonymous nodes in MacroFunc so the macro evaluator sees them.
                 if isinstance(result, exp.Anonymous):
                     return self.expression(MacroFunc(this=result))
-                # For non-anonymous results (e.g. exp.If from a successful parse),
-                # build an Anonymous/MacroFunc wrapper to stay on the macro path.
                 if isinstance(result, exp.Func):
                     anon = self.expression(
                         exp.Anonymous(
@@ -551,12 +536,11 @@ def _parse_snowflake_stage_path(self: Parser, token: t.Any) -> exp.Expr:
                     )
                     return self.expression(MacroFunc(this=anon))
                 return result  # type: ignore[return-value]
-            self._advance()  # consume '('
+            self._advance()
             args = self._parse_csv(lambda: self._parse_lambda())
             field = self.expression(exp.Anonymous(this=name, expressions=args))
             result = self.expression(MacroFunc(this=field))
             self._match(TokenType.R_PAREN, expression=result)
-            # Handle OVER (...) for window function patterns like @func(x) OVER (...)
             return self._parse_window(result)  # type: ignore[return-value]
         return self.expression(MacroVar(this=name))
     return self.expression(exp.var(text), token)
@@ -606,10 +590,7 @@ def _parse_table_parts(
             )
         ):
             self._retreat(index)
-            # In SQLGlot 30.34+, the Snowflake tokenizer renders '@identifier' as a
-            # single STAGE_PATH token (e.g. '@If'). The base Parser._parse_table_parts
-            # doesn't handle STAGE_PATH tokens, so when the token at the retreat point
-            # is a macro-like STAGE_PATH we synthesize the MacroFunc directly.
+            # SQLGlot 30.34 tokenizes `@identifier` as STAGE_PATH; the base parser skips it.
             _stage_path = getattr(TokenType, "STAGE_PATH", None)
             if (
                 _stage_path is not None
@@ -618,8 +599,8 @@ def _parse_table_parts(
                 and self._curr.text.startswith(SQLMESH_MACRO_PREFIX)
                 and "/" not in self._curr.text
             ):
-                stage_text = self._curr.text  # e.g. '@If'
-                self._advance()  # move past the STAGE_PATH token to '('
+                stage_text = self._curr.text
+                self._advance()
                 macro_name = stage_text[1:].upper()
                 if self._curr and self._curr.token_type == TokenType.L_PAREN:
                     args = self._parse_wrapped_csv(self._parse_conjunction)
@@ -1562,13 +1543,7 @@ def extend_sqlglot() -> None:
     # DuckDB's prefix absolute power operator `@` clashes with the macro syntax
     DuckDB.Parser.NO_PAREN_FUNCTION_PARSERS.pop("@", None)
 
-    # In SQLGlot 30.34+, Postgres (and similar dialects) changed the tokenization of
-    # the `@` character from PARAMETER to AT_SIGN, which means the SQLMesh macro prefix
-    # `@` is no longer caught by PLACEHOLDER_PARSERS[PARAMETER] in those dialects.
-    # Instead it goes through UNARY_PARSERS[AT_SIGN] which treats it as an absolute
-    # value operator.  Patch every parser whose UNARY_PARSERS contains AT_SIGN so that
-    # `@<identifier>` is first interpreted as a macro; fall back to the original
-    # absolute-value behaviour only when not followed by an identifier token.
+    # SQLGlot 30.34 tokenizes `@` as AT_SIGN (absolute value); `@name` is still a macro.
     _at_sign_type = getattr(TokenType, "AT_SIGN", None)
     if _at_sign_type is not None:
         for _parser in parsers:
@@ -1579,9 +1554,6 @@ def extend_sqlglot() -> None:
                     _orig: t.Callable,
                 ) -> t.Callable:
                     def _parse_at_sign_or_macro(self: Parser) -> t.Optional[exp.Expr]:
-                        # `self._prev` is the AT_SIGN token (already consumed).
-                        # If the next token is an identifier it looks like a macro name;
-                        # try parsing as a SQLMesh macro first.
                         if self._curr and self._curr.token_type == TokenType.VAR:
                             result = _parse_macro(self)
                             if result is not None:
@@ -1595,9 +1567,6 @@ def extend_sqlglot() -> None:
                     _at_sign_type: _make_macro_or_abs_parser(_original_at_sign),
                 }
 
-    # In SQLGlot 30.34+, the Snowflake tokenizer renders '@identifier' as STAGE_PATH.
-    # Patch PRIMARY_PARSERS so that macro-like patterns in expression context (e.g.
-    # inside TABLE(...) or window functions) are synthesized as MacroVar/MacroFunc.
     _stage_path_type = getattr(TokenType, "STAGE_PATH", None)
     if _stage_path_type is not None and _stage_path_type in Snowflake.Parser.PRIMARY_PARSERS:
         for _parser in parsers:
@@ -1607,8 +1576,7 @@ def extend_sqlglot() -> None:
                     _stage_path_type: _parse_snowflake_stage_path,
                 }
 
-    # SQLGlot 30.17 stopped marking DuckDB divisions as safe. Keep the behavior
-    # used by earlier SQLGlot releases, where division by zero returns NULL.
+    # SQLGlot 30.17 stopped marking DuckDB divisions as safe; keep a / b.
     DuckDB.SAFE_DIVISION = True
 
 
@@ -1975,18 +1943,11 @@ def is_meta_expression(v: t.Any) -> bool:
     return isinstance(v, (Audit, Metric, Model))
 
 
-# SQLGlot 30.18+ changed exp.Drop from using `this=obj` to `tables=[obj]`.
-# Detect once at import time and provide a cross-version helper.
+# SQLGlot 30.18 renamed Drop's object argument from `this` to `tables`.
 _DROP_USES_TABLES: bool = "tables" in exp.Drop.arg_types
 
 
 def make_drop_exp(obj: exp.Expression, **kwargs: t.Any) -> exp.Drop:
-    """Create an exp.Drop expression compatible with SQLGlot >=30.14.
-
-    In SQLGlot 30.14–30.17 the object being dropped is passed as ``this=obj``.
-    From 30.18 onward the argument was renamed to ``tables=[obj]``.  This helper
-    detects which ABI is active at import time so callers stay version-agnostic.
-    """
     if _DROP_USES_TABLES:
         return exp.Drop(tables=[obj], **kwargs)
     return exp.Drop(this=obj, **kwargs)

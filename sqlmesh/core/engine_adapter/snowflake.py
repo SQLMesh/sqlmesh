@@ -96,8 +96,7 @@ class SnowflakeEngineAdapter(
         clustered_by: t.List[exp.Expr],
         **kwargs: t.Any,
     ) -> t.Optional[exp.Cluster]:
-        # Snowflake requires the clustering key to be parenthesized. SQLGlot 30.17
-        # no longer adds parentheses when Cluster contains bare expressions.
+        # SQLGlot 30.17 no longer parenthesizes bare Cluster expressions.
         return exp.Cluster(expressions=[exp.Tuple(expressions=[c.copy() for c in clustered_by])])
 
     @contextlib.contextmanager
