@@ -35,7 +35,7 @@ from sqlmesh.core.model.kind import (
     model_kind_validator,
     OnAdditiveChange,
 )
-from sqlmesh.core.node import _Node, str_or_exp_to_str
+from sqlmesh.core.node import _Node, description_to_str, str_or_exp_to_str
 from sqlmesh.core.reference import Reference
 from sqlmesh.utils.date import TimeLike
 from sqlmesh.utils.errors import ConfigError
@@ -305,6 +305,11 @@ class ModelMeta(_Node):
 
         return v
 
+    @field_validator("description", mode="before")
+    @classmethod
+    def _description_validator(cls, v: t.Any) -> t.Optional[str]:
+        return description_to_str(v)
+
     @field_validator("column_descriptions_", mode="before")
     def _column_descriptions_validator(
         cls, vs: t.Any, info: ValidationInfo
@@ -323,16 +328,17 @@ class ModelMeta(_Node):
 
         # Normalize each part while it is still an identifier, so that a quoted
         # column keeps its case on dialects where quoting makes it significant.
-        col_descriptions = (
-            {normalize_identifiers(k, dialect=dialect).name: v for k, v in vs.items()}
-            if isinstance(vs, dict)
-            else {
-                ".".join(
-                    normalize_identifiers(part, dialect=dialect).name for part in v.this.parts
-                ): v.expression.name
-                for v in vs
+        if isinstance(vs, dict):
+            col_descriptions = {
+                normalize_identifiers(k, dialect=dialect).name: v for k, v in vs.items()
             }
-        )
+        else:
+            col_descriptions = {}
+            for v in vs:
+                column = ".".join(
+                    normalize_identifiers(part, dialect=dialect).name for part in v.this.parts
+                )
+                col_descriptions[column] = description_to_str(v.expression, column=column)
 
         columns_to_types = data.get("columns_to_types_")
         if columns_to_types:

@@ -564,3 +564,34 @@ def str_or_exp_to_str(v: t.Any) -> t.Optional[str]:
     if isinstance(v, exp.Expr):
         return v.name
     return str(v) if v is not None else None
+
+
+def description_to_str(v: t.Any, column: t.Optional[str] = None) -> t.Optional[str]:
+    """Converts a description to a string, rejecting expressions whose text would be lost.
+
+    `.name` is "" for compound expressions such as `exp.Concat`, so this raises when an expression
+    would be stored as "" even though it contains a boolean or a non-empty string. Values that are
+    empty anyway, such as `''` or `N''`, still load.
+    """
+    if (
+        isinstance(v, exp.Expr)
+        and not v.name
+        and (
+            v.find(exp.Boolean) is not None
+            or any(
+                node.name
+                for node in v.find_all(
+                    exp.Literal,
+                    exp.National,
+                    exp.RawString,
+                    exp.ByteString,
+                    exp.HexString,
+                    exp.UnicodeString,
+                    exp.BitString,
+                )
+            )
+        )
+    ):
+        target = f"The description of column '{column}'" if column else "The model description"
+        raise ConfigError(f"{target} must be a single string literal, got: {v.sql()}")
+    return str_or_exp_to_str(v)
