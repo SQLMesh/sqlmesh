@@ -2005,8 +2005,9 @@ class AuditResult(PydanticModel):
     query: t.Optional[exp.Expr] = None
     """The rendered query used by the audit. This could be None if the audit was skipped."""
     skipped: bool = False
-    """Whether or not the audit was blocking. This can be overriden by the user."""
+    """Whether or not the audit was skipped."""
     blocking: bool = True
+    """Whether or not the audit was blocking. This can be overriden by the user."""
 
 
 class EvaluatableSignals(PydanticModel):

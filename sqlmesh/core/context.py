@@ -2571,7 +2571,9 @@ class GenericContext(BaseContext, t.Generic[C]):
                     self.console.log_status_update(f"{audit_id} ⏸️ SKIPPED.")
                     skipped_count += 1
                 elif audit_result.count:
-                    errors.append(audit_result)
+                    # The audit query ran on the model's gateway, not necessarily the default one
+                    adapter = self.snapshot_evaluator.get_adapter(snapshot.model_gateway)
+                    errors.append((audit_result, adapter.dialect))
                     self.console.log_status_update(
                         f"{audit_id} ❌ [red]FAIL [{audit_result.count}][/red]."
                     )
@@ -2582,15 +2584,13 @@ class GenericContext(BaseContext, t.Generic[C]):
             f"\nFinished with {len(errors)} audit error{'' if len(errors) == 1 else 's'} "
             f"and {skipped_count} audit{'' if skipped_count == 1 else 's'} skipped."
         )
-        for error in errors:
+        for error, error_dialect in errors:
             self.console.log_status_update(
                 f"\nFailure in audit {error.audit.name} ({error.audit._path})."
             )
             self.console.log_status_update(f"Got {error.count} results, expected 0.")
             if error.query:
-                self.console.show_sql(
-                    f"{error.query.sql(dialect=self.snapshot_evaluator.adapter.dialect)}"
-                )
+                self.console.show_sql(f"{error.query.sql(dialect=error_dialect)}")
 
         self.console.log_status_update("Done.")
         return not errors
