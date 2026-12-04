@@ -1431,5 +1431,5 @@ def test_macro_annotation_alias_coerces_after_serialization(tmp_path: Path) -> N
         )
     finally:
         for name in ("plain_sql_annotation", "alias_sql_annotation"):
-            macro.get_registry().pop(name, None)
+            macro.registry().pop(name, None)
         sys.modules.pop(module_name, None)
