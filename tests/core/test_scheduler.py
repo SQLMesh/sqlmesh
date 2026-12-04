@@ -8,11 +8,13 @@ from sqlglot.helper import first
 from sqlmesh.core.context import Context, ExecutionContext
 from sqlmesh.core.environment import EnvironmentNamingInfo
 from sqlmesh.core.macros import RuntimeStage
-from sqlmesh.core.model import load_sql_based_model
+from sqlmesh.core.model import ExternalModel, Seed, SeedModel, load_sql_based_model
 from sqlmesh.core.model.definition import AuditResult, SqlModel
 from sqlmesh.core.model.kind import (
+    ExternalKind,
     IncrementalByTimeRangeKind,
     IncrementalByUniqueKeyKind,
+    SeedKind,
     TimeColumn,
     SCDType2ByColumnKind,
 )
@@ -1020,6 +1022,98 @@ def test_before_all_environment_statements_called_first(mocker: MockerFixture, m
     execute_env_idx = call_order.index("execute_environment_statements")
     snapshots_to_create_idx = call_order.index("get_snapshots_to_create")
     assert env_statements_idx < execute_env_idx < snapshots_to_create_idx
+
+
+def test_representative_snapshot_without_intervals_is_created(mocker: MockerFixture, make_snapshot):
+    # A representative upstream snapshot that has no intervals to evaluate must still be
+    # passed to the evaluator's creation candidates, otherwise its physical table is never
+    # created and the downstream snapshot that references it fails with "Table not found".
+    snapshot_a = make_snapshot(SqlModel(name="a", query=parse_one("SELECT 1 AS id")))
+    snapshot_b = make_snapshot(SqlModel(name="b", query=parse_one("SELECT * FROM a")))
+    snapshot_b = snapshot_b.model_copy(update={"parents": (snapshot_a.snapshot_id,)})
+
+    snapshot_a.categorize_as(SnapshotChangeCategory.BREAKING)
+    snapshot_b.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    mock_snapshot_evaluator = mocker.MagicMock()
+    mock_snapshot_evaluator.get_snapshots_to_create.return_value = []
+
+    scheduler = Scheduler(
+        snapshots=[snapshot_a, snapshot_b],
+        snapshot_evaluator=mock_snapshot_evaluator,
+        state_sync=mocker.MagicMock(),
+        default_catalog=None,
+    )
+
+    # In prod plans every snapshot is considered representative, even the new version of A.
+    deployability_index = DeployabilityIndex.all_deployable()
+
+    merged_intervals = {
+        snapshot_b: [(to_timestamp("2023-01-01"), to_timestamp("2023-01-02"))],
+    }
+
+    scheduler.run_merged_intervals(
+        merged_intervals=merged_intervals,
+        deployability_index=deployability_index,
+        environment_naming_info=EnvironmentNamingInfo(name="prod"),
+        selected_snapshot_ids={snapshot_a.snapshot_id, snapshot_b.snapshot_id},
+    )
+
+    candidates = list(mock_snapshot_evaluator.get_snapshots_to_create.call_args.args[0])
+    assert snapshot_a in candidates
+
+
+def test_interval_less_seed_and_symbolic_snapshot_creation_candidates(
+    mocker: MockerFixture, make_snapshot
+):
+    hydrated_seed = make_snapshot(
+        SeedModel(
+            name="hydrated_seed",
+            kind=SeedKind(path="./seed.csv"),
+            seed=Seed(content="id\n1"),
+            column_hashes={"id": "hash"},
+            depends_on=set(),
+        )
+    )
+    # An unchanged seed is sourced from state without its content, so it cannot be created.
+    unhydrated_seed = make_snapshot(
+        SeedModel(
+            name="unhydrated_seed",
+            kind=SeedKind(path="./seed.csv"),
+            seed=Seed(content="id\n1"),
+            column_hashes={"id": "hash"},
+            depends_on=set(),
+        ).to_dehydrated()
+    )
+    symbolic_model = make_snapshot(ExternalModel(name="external", kind=ExternalKind()))
+
+    snapshots = [hydrated_seed, unhydrated_seed, symbolic_model]
+    for snapshot in snapshots:
+        snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    mock_snapshot_evaluator = mocker.MagicMock()
+    mock_snapshot_evaluator.get_snapshots_to_create.return_value = []
+
+    scheduler = Scheduler(
+        snapshots=snapshots,
+        snapshot_evaluator=mock_snapshot_evaluator,
+        state_sync=mocker.MagicMock(),
+        default_catalog=None,
+    )
+
+    scheduler.run_merged_intervals(
+        merged_intervals={},
+        deployability_index=DeployabilityIndex.all_deployable(),
+        environment_naming_info=EnvironmentNamingInfo(name="prod"),
+        selected_snapshot_ids={s.snapshot_id for s in snapshots},
+    )
+
+    candidate_ids = [
+        s.snapshot_id for s in mock_snapshot_evaluator.get_snapshots_to_create.call_args.args[0]
+    ]
+    assert hydrated_seed.snapshot_id in candidate_ids
+    assert unhydrated_seed.snapshot_id not in candidate_ids
+    assert symbolic_model.snapshot_id not in candidate_ids
 
 
 def test_dag_transitive_deps(mocker: MockerFixture, make_snapshot):
