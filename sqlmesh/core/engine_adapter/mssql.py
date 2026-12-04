@@ -485,7 +485,7 @@ class MSSQLEngineAdapter(
         return super().delete_from(table_name, where)
 
     def _build_create_comment_table_exp(
-        self, table: exp.Table, table_comment: str, table_kind: str = "TABLE"
+        self, table: exp.Table, table_comment: t.Optional[str], table_kind: str = "TABLE"
     ) -> exp.Comment | str:
         template = dedent("""
             DECLARE @comment sql_variant = {comment};
@@ -511,9 +511,9 @@ class MSSQLEngineAdapter(
                 END
         """)
         tsql_text = template.format(
-            comment=exp.Literal.string(table_comment or "NULL").sql(
-                dialect=self.dialect, identify=False
-            ),
+            comment=(
+                exp.Literal.string(table_comment) if table_comment is not None else exp.Null()
+            ).sql(dialect=self.dialect, identify=False),
             schema_name=exp.Literal.string(table.db or "dbo").sql(
                 dialect=self.dialect, identify=False
             ),

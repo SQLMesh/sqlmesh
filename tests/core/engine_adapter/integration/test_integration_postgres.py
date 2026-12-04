@@ -3,6 +3,7 @@ import uuid
 from contextlib import contextmanager
 import pytest
 from pytest import FixtureRequest
+from pytest_mock import MockerFixture
 from pathlib import Path
 from sqlmesh.core.engine_adapter import PostgresEngineAdapter
 from sqlmesh.core.config import Config, DuckDBConnectionConfig
@@ -16,6 +17,8 @@ from sqlmesh.core.context import Context
 from sqlmesh.core.state_sync import CachingStateSync, EngineAdapterStateSync
 from sqlmesh.core.snapshot.definition import SnapshotId
 from sqlmesh.utils import random_id
+from sqlmesh.utils.concurrency import NodeExecutionFailedError
+from sqlmesh.utils.errors import PlanError
 
 from tests.core.engine_adapter.integration import (
     TestContext,
@@ -727,6 +730,93 @@ def test_grants_metadata_only_changes(
         )
         assert set(updated_virtual_grants.get("SELECT", [])) == set(expected_grants["SELECT"])
         assert updated_virtual_grants.get("INSERT", []) == expected_grants["INSERT"]
+
+
+@pytest.mark.parametrize("target_layer", ["physical", "virtual"])
+@pytest.mark.parametrize("retry", [False, True])
+def test_metadata_grants_target_change_revokes_removed_layer(
+    engine_adapter: PostgresEngineAdapter,
+    ctx: TestContext,
+    tmp_path: Path,
+    mocker: MockerFixture,
+    target_layer: str,
+    retry: bool,
+):
+    with create_users(engine_adapter, "reader") as roles:
+        reader = roles["reader"]["username"]
+        (tmp_path / "models").mkdir()
+        (tmp_path / "models" / "v.sql").write_text(f"""
+        MODEL (
+            name test_schema.v, kind VIEW,
+            grants ('select' = ['{reader}']), grants_target_layer 'all'
+        );
+        SELECT 1 AS id;
+        """)
+        context = ctx.create_context(path=tmp_path)
+        initial = context.plan(auto_apply=True, no_prompts=True).new_snapshots[0]
+        tables = {
+            "physical": exp.to_table(initial.table_name()),
+            "virtual": exp.to_table("test_schema.v"),
+        }
+        assert all(
+            engine_adapter._get_current_grants_config(table) == {"SELECT": [reader]}
+            for table in tables.values()
+        )
+
+        from sqlmesh.core.model.meta import GrantsTargetLayer
+
+        oid_queries = {
+            layer: f"SELECT '{table.sql(dialect='postgres')}'::regclass::oid"
+            for layer, table in tables.items()
+        }
+        original_oids = {
+            layer: engine_adapter.fetchone(query) for layer, query in oid_queries.items()
+        }
+        context.upsert_model("test_schema.v", grants_target_layer=GrantsTargetLayer(target_layer))
+        if retry:
+            failure = RuntimeError("could not revoke grants")
+            revoke = mocker.patch.object(
+                PostgresEngineAdapter, "revoke_managed_grants", side_effect=failure
+            )
+            with pytest.raises((PlanError, NodeExecutionFailedError)) as exc_info:
+                context.plan(auto_apply=True, no_prompts=True)
+            assert str(failure) in str(exc_info.value) or exc_info.value.__cause__ is failure
+            revoke.assert_called_once()
+            mocker.stop(revoke)
+            failed_environment = context.state_sync.get_environment("prod")
+            assert failed_environment is not None and failed_environment.finalized_ts is None
+            assert failed_environment.previous_finalized_snapshots == [initial.table_info]
+
+        context.plan(auto_apply=True, no_prompts=True)
+        for layer, table in tables.items():
+            expected = {"SELECT": [reader]} if layer == target_layer else {}
+            assert engine_adapter._get_current_grants_config(table) == expected
+        assert {
+            layer: engine_adapter.fetchone(query) for layer, query in oid_queries.items()
+        } == original_oids
+
+
+def test_metadata_description_updates_dev_only_view_in_place(
+    engine_adapter: PostgresEngineAdapter, ctx: TestContext, tmp_path: Path
+):
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models" / "v.sql").write_text("""
+    MODEL (name test_schema.v, kind VIEW, virtual_environment_mode 'dev_only');
+    SELECT 1 AS id;
+    """)
+    context = ctx.create_context(path=tmp_path, config_mutator=_vde_dev_only_config)
+    initial = context.plan(auto_apply=True, no_prompts=True).new_snapshots[0]
+    table_name = initial.table_name()
+    table_oid_query = (
+        f"SELECT oid, obj_description(oid) FROM pg_class WHERE oid = '{table_name}'::regclass"
+    )
+    oid, _ = engine_adapter.fetchone(table_oid_query)
+    context.upsert_model("test_schema.v", description="Updated description")
+    context.plan(auto_apply=True, no_prompts=True)
+    assert engine_adapter.fetchone(table_oid_query) == (oid, "Updated description")
+    context.upsert_model("test_schema.v", description=None)
+    context.plan(auto_apply=True, no_prompts=True)
+    assert engine_adapter.fetchone(table_oid_query) == (oid, None)
 
 
 def _vde_dev_only_config(gateway: str, config: Config) -> None:

@@ -68,6 +68,7 @@ from sqlmesh.core.snapshot import (
     DeployabilityIndex,
     Intervals,
     Snapshot,
+    SnapshotChangeCategory,
     SnapshotId,
     SnapshotIdBatch,
     SnapshotInfoLike,
@@ -98,6 +99,7 @@ else:
     import importlib_metadata as metadata  # type: ignore
 
 if t.TYPE_CHECKING:
+    from sqlmesh.core.engine_adapter._typing import GrantsConfig
     from sqlmesh.core.engine_adapter._typing import DF, QueryOrDF
     from sqlmesh.core.engine_adapter.base import EngineAdapter
     from sqlmesh.core.environment import EnvironmentNamingInfo
@@ -281,6 +283,8 @@ class SnapshotEvaluator:
         snapshots: t.Optional[t.Dict[SnapshotId, Snapshot]] = None,
         table_mapping: t.Optional[t.Dict[str, str]] = None,
         on_complete: t.Optional[t.Callable[[SnapshotInfoLike], None]] = None,
+        previous_snapshots: t.Optional[t.Dict[SnapshotId, Snapshot]] = None,
+        virtual_grants_only: t.Optional[t.Set[SnapshotId]] = None,
     ) -> None:
         """Promotes the given collection of snapshots in the target environment by replacing a corresponding
         view with a physical table associated with the given snapshot.
@@ -333,6 +337,8 @@ class SnapshotEvaluator:
                     environment_naming_info=environment_naming_info,
                     deployability_index=deployability_index,  # type: ignore
                     on_complete=on_complete,
+                    previous_snapshot=(previous_snapshots or {}).get(s.snapshot_id),
+                    grants_only=bool(virtual_grants_only and s.snapshot_id in virtual_grants_only),
                 ),
                 self.ddl_concurrent_tasks,
                 context_factory=execution_context_factory(),
@@ -488,6 +494,8 @@ class SnapshotEvaluator:
         allow_destructive_snapshots: t.Optional[t.Set[str]] = None,
         allow_additive_snapshots: t.Optional[t.Set[str]] = None,
         deployability_index: t.Optional[DeployabilityIndex] = None,
+        metadata_only_snapshot_ids: t.Optional[t.Set[SnapshotId]] = None,
+        previous_snapshots: t.Optional[t.Dict[SnapshotId, Snapshot]] = None,
     ) -> None:
         """Alters a physical snapshot table to match its snapshot's schema for the given collection of snapshots.
 
@@ -497,11 +505,19 @@ class SnapshotEvaluator:
             allow_destructive_snapshots: Set of snapshots that are allowed to have destructive schema changes.
             allow_additive_snapshots: Set of snapshots that are allowed to have additive schema changes.
             deployability_index: Determines snapshots that are deployable in the context of this evaluation.
+            metadata_only_snapshot_ids: Optional set of snapshot IDs that only require in-place metadata
+                updates (e.g., physical grants) without DDL migration or view recreation.
         """
         deployability_index = deployability_index or DeployabilityIndex.all_deployable()
         target_data_objects = self._get_physical_data_objects(target_snapshots, deployability_index)
         if not target_data_objects:
-            return
+            target_snapshots = [
+                s
+                for s in target_snapshots
+                if _is_metadata_only_migration(s, metadata_only_snapshot_ids)
+            ]
+            if not target_snapshots:
+                return
 
         if not snapshots:
             snapshots = {s.snapshot_id: s for s in target_snapshots}
@@ -521,6 +537,8 @@ class SnapshotEvaluator:
                     allow_additive_snapshots,
                     self.get_adapter(s.model_gateway),
                     deployability_index,
+                    metadata_only=_is_metadata_only_migration(s, metadata_only_snapshot_ids),
+                    previous_snapshot=(previous_snapshots or {}).get(s.snapshot_id),
                 ),
                 self.ddl_concurrent_tasks,
                 context_factory=execution_context_factory(),
@@ -1164,6 +1182,8 @@ class SnapshotEvaluator:
         allow_additive_snapshots: t.Set[str],
         adapter: EngineAdapter,
         deployability_index: DeployabilityIndex,
+        metadata_only: bool = False,
+        previous_snapshot: t.Optional[Snapshot] = None,
     ) -> None:
         if not snapshot.is_model or snapshot.is_symbolic:
             return
@@ -1179,6 +1199,61 @@ class SnapshotEvaluator:
         update_execution(target=target_table_name, existed=target_data_object is not None)
 
         evaluation_strategy = _evaluation_strategy(snapshot, adapter)
+        if metadata_only and target_data_object is not None:
+            model = snapshot.model
+            previous_model = previous_snapshot.model if previous_snapshot else None
+            previous_grants = evaluation_strategy._grants_for_layer(
+                previous_model, GrantsTargetLayer.PHYSICAL, True
+            )
+            current_grants = evaluation_strategy._grants_for_layer(
+                model, GrantsTargetLayer.PHYSICAL, True
+            )
+            update_grants = current_grants != previous_grants
+            metadata_hooks = (
+                model.changed_metadata_post_statements(previous_model) if previous_model else []
+            )
+            comment_support = adapter.COMMENT_CREATION_VIEW
+            update_comment = (
+                snapshot.is_view
+                and previous_model is not None
+                and model.virtual_environment_mode.is_dev_only
+                and model.description != previous_model.description
+                and adapter.comments_enabled
+                and (
+                    comment_support.is_comment_command_only
+                    or comment_support.is_in_schema_def_and_commands
+                )
+            )
+            if not (update_grants or update_comment or metadata_hooks):
+                return
+
+            with (
+                adapter.transaction(),
+                adapter.session(model.render_session_properties(**render_kwargs)),
+            ):
+                if update_grants:
+                    evaluation_strategy._apply_grants(
+                        model,
+                        target_table_name,
+                        GrantsTargetLayer.PHYSICAL,
+                        True,
+                        previous_grants=previous_grants,
+                    )
+                if update_comment:
+                    kind = "MATERIALIZED VIEW" if snapshot.is_materialized_view else "VIEW"
+                    adapter._create_table_comment(target_table_name, model.description, kind)
+                transactional_hooks = [
+                    stmt for stmt in metadata_hooks if stmt.args.get("transaction", True)
+                ]
+                if transactional_hooks:
+                    adapter.execute(model._render_statements(transactional_hooks, **render_kwargs))
+            nontransactional_hooks = [
+                stmt for stmt in metadata_hooks if not stmt.args.get("transaction", True)
+            ]
+            if nontransactional_hooks:
+                adapter.execute(model._render_statements(nontransactional_hooks, **render_kwargs))
+            return
+
         evaluation_strategy.run_pre_statements(
             snapshot=snapshot, render_kwargs={**render_kwargs, "inside_transaction": False}
         )
@@ -1297,6 +1372,8 @@ class SnapshotEvaluator:
         execution_time: t.Optional[TimeLike] = None,
         snapshots: t.Optional[t.Dict[str, Snapshot]] = None,
         table_mapping: t.Optional[t.Dict[str, str]] = None,
+        previous_snapshot: t.Optional[Snapshot] = None,
+        grants_only: bool = False,
     ) -> None:
         if not snapshot.is_model:
             return
@@ -1325,19 +1402,34 @@ class SnapshotEvaluator:
             adapter.transaction(),
             adapter.session(snapshot.model.render_session_properties(**render_kwargs)),
         ):
-            _evaluation_strategy(snapshot, adapter).promote(
-                table_name=table_name,
-                view_name=view_name,
-                model=snapshot.model,
-                environment=environment_naming_info.name,
-                snapshots=snapshots,
-                snapshot=snapshot,
-                **render_kwargs,
-            )
+            strategy = _evaluation_strategy(snapshot, adapter)
+            previous_model = previous_snapshot.model if previous_snapshot else None
+            if grants_only and adapter.get_data_object(view_name) is not None:
+                deployable = deployability_index.is_deployable(snapshot)
+                strategy._apply_grants(
+                    snapshot.model,
+                    view_name,
+                    GrantsTargetLayer.VIRTUAL,
+                    deployable,
+                    previous_grants=strategy._grants_for_layer(
+                        previous_model, GrantsTargetLayer.VIRTUAL, deployable
+                    ),
+                )
+            else:
+                strategy.promote(
+                    table_name=table_name,
+                    view_name=view_name,
+                    model=snapshot.model,
+                    environment=environment_naming_info.name,
+                    snapshots=snapshots,
+                    snapshot=snapshot,
+                    previous_model=previous_model,
+                    **render_kwargs,
+                )
 
-            adapter.execute(
-                snapshot.model.render_on_virtual_update(snapshots=snapshots, **render_kwargs)
-            )
+                adapter.execute(
+                    snapshot.model.render_on_virtual_update(snapshots=snapshots, **render_kwargs)
+                )
 
         if on_complete is not None:
             on_complete(snapshot)
@@ -1893,29 +1985,29 @@ class EvaluationStrategy(abc.ABC):
             render_kwargs: Additional key-value arguments to pass when rendering the statements.
         """
 
+    @staticmethod
+    def _grants_for_layer(
+        model: t.Optional[Model], target_layer: GrantsTargetLayer, is_snapshot_deployable: bool
+    ) -> t.Optional[GrantsConfig]:
+        if model and (
+            model.grants_target_layer.is_all
+            or model.grants_target_layer == target_layer
+            or (is_snapshot_deployable and model.virtual_environment_mode.is_dev_only)
+        ):
+            return model.grants
+        return None
+
     def _apply_grants(
         self,
         model: Model,
         table_name: str,
         target_layer: GrantsTargetLayer,
         is_snapshot_deployable: bool = False,
+        previous_grants: t.Optional[GrantsConfig] = None,
     ) -> None:
-        """Apply grants for a model if grants are configured.
-
-        This method provides consistent grants application across all evaluation strategies.
-        It ensures that whenever a physical database object (table, view, materialized view)
-        is created or modified, the appropriate grants are applied.
-
-        Args:
-            model: The SQLMesh model containing grants configuration
-            table_name: The target table/view name to apply grants to
-            target_layer: The grants application layer (physical or virtual)
-            is_snapshot_deployable: Whether the snapshot is deployable (targeting production)
-        """
-        grants_config = model.grants
-        if grants_config is None:
+        """Synchronize configured grants, or revoke grants managed by the previous model."""
+        if model.grants is None and previous_grants is None:
             return
-
         if not self.adapter.SUPPORTS_GRANTS:
             logger.warning(
                 f"Engine {self.adapter.__class__.__name__} does not support grants. "
@@ -1923,35 +2015,21 @@ class EvaluationStrategy(abc.ABC):
             )
             return
 
-        model_grants_target_layer = model.grants_target_layer
         deployable_vde_dev_only = (
             is_snapshot_deployable and model.virtual_environment_mode.is_dev_only
         )
-
-        # table_type is always a VIEW in the virtual layer unless model is deployable and VDE is dev_only
-        # in which case we fall back to the model's model_grants_table_type
-        if target_layer == GrantsTargetLayer.VIRTUAL and not deployable_vde_dev_only:
-            model_grants_table_type = DataObjectType.VIEW
-        else:
-            model_grants_table_type = model.grants_table_type
-
-        if (
-            model_grants_target_layer.is_all
-            or model_grants_target_layer == target_layer
-            # Always apply grants in production when VDE is dev_only regardless of target_layer
-            # since only physical tables are created in production
-            or deployable_vde_dev_only
-        ):
+        model_grants_table_type = (
+            DataObjectType.VIEW
+            if target_layer == GrantsTargetLayer.VIRTUAL and not deployable_vde_dev_only
+            else model.grants_table_type
+        )
+        grants = self._grants_for_layer(model, target_layer, is_snapshot_deployable)
+        table = exp.to_table(table_name, dialect=self.adapter.dialect)
+        if grants is not None:
             logger.info(f"Applying grants for model {model.name} to table {table_name}")
-            self.adapter.sync_grants_config(
-                exp.to_table(table_name, dialect=self.adapter.dialect),
-                grants_config,
-                model_grants_table_type,
-            )
-        else:
-            logger.debug(
-                f"Skipping grants application for model {model.name} in {target_layer} layer"
-            )
+            self.adapter.sync_grants_config(table, grants, model_grants_table_type)
+        elif previous_grants:
+            self.adapter.revoke_managed_grants(table, previous_grants, model_grants_table_type)
 
 
 class SymbolicStrategy(EvaluationStrategy):
@@ -2073,7 +2151,15 @@ class PromotableStrategy(EvaluationStrategy, abc.ABC):
         )
 
         # Apply grants to the virtual layer (view) after promotion
-        self._apply_grants(model, view_name, GrantsTargetLayer.VIRTUAL, is_snapshot_deployable)
+        self._apply_grants(
+            model,
+            view_name,
+            GrantsTargetLayer.VIRTUAL,
+            is_snapshot_deployable,
+            previous_grants=self._grants_for_layer(
+                kwargs.get("previous_model"), GrantsTargetLayer.VIRTUAL, is_snapshot_deployable
+            ),
+        )
 
     def demote(self, view_name: str, **kwargs: t.Any) -> None:
         logger.info("Dropping view '%s'", view_name)
@@ -3458,3 +3544,29 @@ def _snapshot_to_data_object_type(snapshot: Snapshot) -> DataObjectType:
     if snapshot.is_materialized:
         return DataObjectType.TABLE
     return DataObjectType.UNKNOWN
+
+
+def _is_metadata_only_migration(
+    snapshot: Snapshot,
+    metadata_only_snapshot_ids: t.Optional[t.Set[SnapshotId]],
+) -> bool:
+    if metadata_only_snapshot_ids is not None:
+        return snapshot.snapshot_id in metadata_only_snapshot_ids
+    return (
+        snapshot.is_view
+        and snapshot.is_metadata
+        and not snapshot.is_forward_only
+        and snapshot.previous_version is not None
+        and snapshot.fingerprint.to_version() == snapshot.version
+        and snapshot.previous_version.fingerprint.to_version() == snapshot.version
+        and all(
+            v.is_new_version
+            and v.change_category
+            not in (
+                SnapshotChangeCategory.FORWARD_ONLY,
+                SnapshotChangeCategory.INDIRECT_NON_BREAKING,
+            )
+            for v in snapshot.previous_versions
+            if v.version == snapshot.version
+        )
+    )

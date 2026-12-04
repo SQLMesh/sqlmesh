@@ -3424,7 +3424,7 @@ class StarRocksEngineAdapter(
         return reordered
 
     def _build_create_comment_table_exp(
-        self, table: exp.Table, table_comment: str, table_kind: str = "TABLE"
+        self, table: exp.Table, table_comment: t.Optional[str], table_kind: str = "TABLE"
     ) -> str:
         """
         Build ALTER TABLE COMMENT SQL for table comment modification.
@@ -3449,7 +3449,7 @@ class StarRocksEngineAdapter(
             SQL string for ALTER TABLE COMMENT
         """
         table_sql = table.sql(dialect=self.dialect, identify=True)
-        comment_sql = exp.Literal.string(self._truncate_table_comment(table_comment)).sql(
+        comment_sql = exp.Literal.string(self._truncate_table_comment(table_comment or "")).sql(
             dialect=self.dialect
         )
         return f"ALTER TABLE {table_sql} COMMENT = {comment_sql}"

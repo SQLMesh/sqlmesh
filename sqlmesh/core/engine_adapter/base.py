@@ -2582,6 +2582,17 @@ class EngineAdapter:
         if dcl_exprs:
             self.execute(dcl_exprs)
 
+    def revoke_managed_grants(
+        self, table: exp.Table, previous_grants: GrantsConfig, table_type: DataObjectType
+    ) -> None:
+        """Revoke grants present both in the previous model and on the warehouse object."""
+        current = self._get_current_grants_config(table)
+        _, unmanaged = self._diff_grants_configs(previous_grants, current)
+        _, to_revoke = self._diff_grants_configs(unmanaged, current)
+        statements = self._revoke_grants_config_expr(table, to_revoke, table_type)
+        if statements:
+            self.execute(statements)
+
     @contextlib.contextmanager
     def transaction(
         self,
@@ -3061,16 +3072,20 @@ class EngineAdapter:
                 self.drop_table(temp_table)
 
     def _build_create_comment_table_exp(
-        self, table: exp.Table, table_comment: str, table_kind: str
+        self, table: exp.Table, table_comment: t.Optional[str], table_kind: str
     ) -> exp.Comment | str:
         return exp.Comment(
             this=table,
             kind=table_kind,
-            expression=exp.Literal.string(self._truncate_table_comment(table_comment)),
+            expression=(
+                exp.Literal.string(self._truncate_table_comment(table_comment))
+                if table_comment is not None
+                else exp.Null()
+            ),
         )
 
     def _create_table_comment(
-        self, table_name: TableName, table_comment: str, table_kind: str = "TABLE"
+        self, table_name: TableName, table_comment: t.Optional[str], table_kind: str = "TABLE"
     ) -> None:
         table = exp.to_table(table_name)
 
