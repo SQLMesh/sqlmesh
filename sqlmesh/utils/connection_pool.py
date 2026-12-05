@@ -76,6 +76,11 @@ class ConnectionPool(abc.ABC):
     def is_transaction_active(self) -> bool:
         """Returns True if there is an active transaction and False otherwise."""
 
+    @property
+    def transaction_token(self) -> t.Optional[object]:
+        """Identify the active transaction across repeated uses of a connection."""
+        return self.get_attribute("transaction_token") if self.is_transaction_active else None
+
     @abc.abstractmethod
     def close_cursor(self) -> None:
         """Closes the current cursor instance if exists."""
@@ -163,6 +168,7 @@ class _ThreadLocalBase(_TransactionManagementMixin):
 
     def begin(self) -> None:
         self._do_begin()
+        self.set_attribute("transaction_token", object())
         with self._thread_transactions_lock:
             self._thread_transactions.add(get_ident())
 
@@ -313,6 +319,7 @@ class SingletonConnectionPool(_TransactionManagementMixin):
 
     def begin(self) -> None:
         self._do_begin()
+        self.set_attribute("transaction_token", object())
         self._is_transaction_active = True
 
     def commit(self) -> None:
