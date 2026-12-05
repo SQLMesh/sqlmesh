@@ -9,18 +9,22 @@ import typing as t
 
 from sqlglot import exp, parse_one
 
-from sqlmesh.core.engine_adapter.base import EngineAdapter
+from sqlmesh.core.engine_adapter.base import EngineAdapter, _decoded_str
 from sqlmesh.core.engine_adapter.mysql import MySQLEngineAdapter
 from sqlmesh.core.engine_adapter.shared import (
+    CatalogSupport,
     CommentCreationView,
+    DataObject,
+    DataObjectType,
     set_catalog,
+    to_schema,
 )
 from sqlmesh.core.schema_diff import TableAlterOperation
 from sqlmesh.utils import columns_to_types_all_known
 from sqlmesh.utils.errors import SQLMeshError
 
 if t.TYPE_CHECKING:
-    from sqlmesh.core._typing import TableName
+    from sqlmesh.core._typing import SchemaName, TableName
     from sqlmesh.core.engine_adapter._typing import QueryOrDF
     from sqlmesh.core.engine_adapter.shared import SourceQuery
     from sqlmesh.core.node import IntervalUnit
@@ -48,6 +52,79 @@ class DorisEngineAdapter(MySQLEngineAdapter):
             exp.DataType.build("DATETIME", dialect=DIALECT).this: [(0,)],
         },
     }
+
+    # Override: Base EngineAdapter defaults to CatalogSupport.UNSUPPORTED; Doris supports
+    # 3-part catalog.database.table identifiers across internal and external catalogs.
+    @property
+    def catalog_support(self) -> CatalogSupport:
+        return CatalogSupport.FULL_SUPPORT
+
+    # Override: Base EngineAdapter raises NotImplementedError; Doris exposes the active
+    # catalog via CURRENT_CATALOG() (sqlglot's exp.func("current_catalog") omits parens).
+    def get_current_catalog(self) -> t.Optional[str]:
+        result = self.fetchone(exp.select(exp.Anonymous(this="CURRENT_CATALOG")))
+        if result and result[0] is not None:
+            return _decoded_str(result[0])
+        return None
+
+    # Override: Base EngineAdapter raises NotImplementedError; Doris switches the active
+    # catalog with `SWITCH <catalog>`.
+    def set_current_catalog(self, catalog: str) -> None:
+        catalog_sql = exp.to_identifier(catalog, quoted=True).sql(dialect=self.dialect)
+        self.execute(f"SWITCH {catalog_sql}")
+
+    # Override: MySQLEngineAdapter._get_data_objects queries unqualified
+    # information_schema.tables and returns catalog=None; Doris exposes per-catalog
+    # metadata via `<catalog>.information_schema.tables` and maps external tables as
+    # `EXTERNAL TABLE`.
+    def _get_data_objects(
+        self, schema_name: SchemaName, object_names: t.Optional[t.Set[str]] = None
+    ) -> t.List[DataObject]:
+        schema_exp = to_schema(schema_name)
+        catalog = schema_exp.catalog or self.get_current_catalog()
+        query = (
+            exp.select(
+                exp.column("table_name").as_("name"),
+                exp.column("table_schema").as_("schema_name"),
+                exp.case(exp.column("table_type"))
+                .when(
+                    exp.Literal.string("BASE TABLE"),
+                    exp.Literal.string("table"),
+                )
+                .when(
+                    exp.Literal.string("EXTERNAL TABLE"),
+                    exp.Literal.string("table"),
+                )
+                .when(
+                    exp.Literal.string("VIEW"),
+                    exp.Literal.string("view"),
+                )
+                .when(
+                    exp.Literal.string("SYSTEM VIEW"),
+                    exp.Literal.string("view"),
+                )
+                .when(
+                    exp.Literal.string("MATERIALIZED VIEW"),
+                    exp.Literal.string("materialized_view"),
+                )
+                .else_(exp.column("table_type"))
+                .as_("type"),
+            )
+            .from_(exp.table_("tables", db="information_schema", catalog=catalog))
+            .where(exp.column("table_schema").eq(schema_exp.db))
+        )
+        if object_names:
+            query = query.where(exp.column("table_name").isin(*object_names))
+        df = self.fetchdf(query)
+        return [
+            DataObject(
+                catalog=catalog,
+                schema=str(row.schema_name),
+                name=str(row.name),
+                type=DataObjectType.from_str(str(row.type)),
+            )
+            for row in df.itertuples()
+        ]
 
     # Override: No capability flag converts unconditional DELETE ... WHERE TRUE
     # (emitted by replace_query / SCD_TYPE_2 when SUPPORTS_REPLACE_TABLE = False) to
@@ -398,48 +475,62 @@ class DorisEngineAdapter(MySQLEngineAdapter):
         timeout_seconds: float = 60.0,
         poll_interval: float = 0.25,
     ) -> None:
-        db_clause = (
-            f" FROM {exp.to_identifier(table.db).sql(dialect=self.dialect, identify=True)}"
-            if table.db
-            else ""
-        )
-        table_literal = exp.Literal.string(table.name).sql(dialect=self.dialect)
-        status_sql = (
-            f"SHOW ALTER TABLE COLUMN{db_clause} "
-            f"WHERE TableName = {table_literal} ORDER BY CreateTime DESC LIMIT 1"
-        )
-        deadline = time.monotonic() + timeout_seconds
+        if table.catalog and table.catalog.lower() != "internal":
+            return
 
-        while True:
-            self.execute(status_sql)
-            row = self.cursor.fetchone()
-            if not row:
-                return
+        restore_catalog: t.Optional[str] = None
+        if table.catalog:
+            current_catalog = self.get_current_catalog()
+            if current_catalog and current_catalog.lower() != "internal":
+                self.set_current_catalog("internal")
+                restore_catalog = current_catalog
 
-            columns = [d[0].lower() for d in (self.cursor.description or []) if d]
-            if "state" in columns:
-                state_idx = columns.index("state")
-                msg_idx = columns.index("msg") if "msg" in columns else None
-            elif len(row) > 9:
-                state_idx = 9
-                msg_idx = 10 if len(row) > 10 else None
-            else:
-                return
+        try:
+            db_clause = (
+                f" FROM {exp.to_identifier(table.db).sql(dialect=self.dialect, identify=True)}"
+                if table.db
+                else ""
+            )
+            table_literal = exp.Literal.string(table.name).sql(dialect=self.dialect)
+            status_sql = (
+                f"SHOW ALTER TABLE COLUMN{db_clause} "
+                f"WHERE TableName = {table_literal} ORDER BY CreateTime DESC LIMIT 1"
+            )
+            deadline = time.monotonic() + timeout_seconds
 
-            state = str(row[state_idx]).upper()
-            if state == "FINISHED":
-                return
-            if state == "CANCELLED":
-                msg = row[msg_idx] if msg_idx is not None else ""
-                raise SQLMeshError(
-                    f"Doris schema change on table '{table.sql(dialect=self.dialect)}' was cancelled: {msg}"
-                )
-            if time.monotonic() >= deadline:
-                raise SQLMeshError(
-                    f"Timed out waiting for Doris schema change on table '{table.sql(dialect=self.dialect)}' "
-                    f"(last state: {state})."
-                )
-            time.sleep(poll_interval)
+            while True:
+                self.execute(status_sql)
+                row = self.cursor.fetchone()
+                if not row:
+                    return
+
+                columns = [d[0].lower() for d in (self.cursor.description or []) if d]
+                if "state" in columns:
+                    state_idx = columns.index("state")
+                    msg_idx = columns.index("msg") if "msg" in columns else None
+                elif len(row) > 9:
+                    state_idx = 9
+                    msg_idx = 10 if len(row) > 10 else None
+                else:
+                    return
+
+                state = str(row[state_idx]).upper()
+                if state == "FINISHED":
+                    return
+                if state == "CANCELLED":
+                    msg = row[msg_idx] if msg_idx is not None else ""
+                    raise SQLMeshError(
+                        f"Doris schema change on table '{table.sql(dialect=self.dialect)}' was cancelled: {msg}"
+                    )
+                if time.monotonic() >= deadline:
+                    raise SQLMeshError(
+                        f"Timed out waiting for Doris schema change on table '{table.sql(dialect=self.dialect)}' "
+                        f"(last state: {state})."
+                    )
+                time.sleep(poll_interval)
+        finally:
+            if restore_catalog is not None:
+                self.set_current_catalog(restore_catalog)
 
     def _extract_key_spec(
         self, table_properties: t.Mapping[str, t.Any]
