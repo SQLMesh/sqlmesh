@@ -1832,10 +1832,9 @@ class GenericContext(BaseContext, t.Generic[C]):
 
         expanded_restate_models = None
         if restate_models is not None:
-            # Restatements operate entirely against state. Build a dedicated
-            # selector over the union of local and environment models so that
-            # both name lookup and upstream expansion (e.g. ``-r '+model'``)
-            # reach dependencies that only exist in the target environment.
+            # Restatements operate entirely against state. Models can be selected by name from
+            # either the project or the target environment, but `+` follows the dependencies of
+            # the deployed models only.
             env_models_for_restate = model_selector._load_env_models(
                 environment,
                 fallback_env_name=create_from or c.PROD,
@@ -1845,7 +1844,7 @@ class GenericContext(BaseContext, t.Generic[C]):
             for fqn, model in {**env_models_for_restate, **self._models}.items():
                 restate_models_combined[fqn] = model
             restate_dag: DAG[str] = DAG()
-            for fqn, model in restate_models_combined.items():
+            for fqn, model in (env_models_for_restate or self._models).items():
                 restate_dag.add(fqn, model.depends_on)
             restate_selector = self._new_selector(models=restate_models_combined, dag=restate_dag)
             expanded_restate_models = restate_selector.expand_model_selections(restate_models)
