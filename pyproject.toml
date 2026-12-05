@@ -91,7 +91,7 @@ dev = [
     "mssql-python>=1.1.0;python_version>=\"3.10\"",
     "pyperf",
     "pyspark~=3.5.0",
-    "pytest",
+    "pytest<9.2",
     "pytest-asyncio",
     "pytest-mock",
     "pytest-rerunfailures",
@@ -116,6 +116,7 @@ db2 = [
     "ibm_db",
     "db2-sqlglot-dialect>=1.1.0;python_version>=\"3.10\""
 ]
+doris = ["pymysql"]
 duckdb = []
 fabric = ["pyodbc>=5.0.0"]
 fabric-mssql-python = ["mssql-python>=1.1.0;python_version>=\"3.10\""]
@@ -133,7 +134,7 @@ slack = ["slack_sdk"]
 snowflake = [
     "cryptography",
     "snowflake-connector-python[pandas,secure-local-storage]",
-    "snowflake-snowpark-python",
+    "snowflake-snowpark-python>=1.0.0",
 ]
 starrocks = ["pymysql"]
 trino = ["trino"]
@@ -291,6 +292,7 @@ markers = [
     "trino: test for Trino (all connectors)",
     "risingwave: test for Risingwave",
     "starrocks: test for StarRocks",
+    "doris: test for Apache Doris",
 
     # Other
     "set_default_connection",

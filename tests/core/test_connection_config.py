@@ -16,6 +16,7 @@ from sqlmesh.core.config.connection import (
     ClickhouseConnectionConfig,
     ConnectionConfig,
     DatabricksConnectionConfig,
+    DorisConnectionConfig,
     DuckDBAttachOptions,
     DuckDBConnectionConfig,
     FabricConnectionConfig,
@@ -1288,6 +1289,33 @@ def test_clickhouse(make_config):
     assert not config3._static_connection_kwargs["compress"]
 
 
+def test_clickhouse_insert_quorum_user_setting(make_config):
+    user_settings = {"insert_quorum": "0"}
+    config = make_config(
+        type="clickhouse",
+        host="localhost",
+        username="default",
+        password="default",
+        cluster="default",
+        connection_settings=user_settings,
+    )
+
+    # A user-provided insert_quorum is respected in cluster mode
+    assert config._static_connection_kwargs["insert_quorum"] == "0"
+    # Building the connection kwargs does not write SQLMesh's settings back into the config
+    assert config.connection_settings == {"insert_quorum": "0"}
+
+    # Without a user value, cluster mode still defaults to "auto"
+    config_default = make_config(
+        type="clickhouse",
+        host="localhost",
+        username="default",
+        password="default",
+        cluster="default",
+    )
+    assert config_default._static_connection_kwargs["insert_quorum"] == "auto"
+
+
 def test_athena(make_config):
     config = make_config(type="athena", work_group="primary")
     assert isinstance(config, AthenaConnectionConfig)
@@ -2558,3 +2586,65 @@ def test_starrocks(make_config):
     assert advanced_config.charset == "utf8mb4"
     assert advanced_config.ssl_disabled is True
     assert advanced_config.concurrent_tasks == 10
+
+
+def test_doris(make_config, monkeypatch):
+    """Test DorisConnectionConfig defaults, options, and state sync status."""
+    from sqlmesh.core.engine_adapter import DorisEngineAdapter
+
+    config = make_config(
+        type="doris",
+        host="doris-fe",
+        user="admin",
+        check_import=False,
+    )
+    assert isinstance(config, DorisConnectionConfig)
+    assert config.type_ == "doris"
+    assert config.port == 9030
+    assert config.password == ""
+    assert config.connect_timeout == 10
+    assert config.DIALECT == "doris"
+    assert config.DISPLAY_NAME == "Apache Doris"
+    assert config.DISPLAY_ORDER == 20
+    assert config.is_forbidden_for_state_sync is True
+    assert config.is_recommended_for_state_sync is False
+    monkeypatch.setattr(
+        DorisConnectionConfig,
+        "_connection_factory",
+        property(lambda self: lambda **kwargs: None),
+    )
+    assert isinstance(config.create_engine_adapter(), DorisEngineAdapter)
+
+    advanced_config = make_config(
+        type="doris",
+        host="doris-fe",
+        user="admin",
+        password="secret",
+        port=9031,
+        database="analytics",
+        charset="utf8mb4",
+        collation="utf8mb4_unicode_ci",
+        ssl_disabled=True,
+        connect_timeout=30,
+        concurrent_tasks=8,
+        check_import=False,
+    )
+    assert advanced_config.port == 9031
+    assert advanced_config.database == "analytics"
+    assert advanced_config.charset == "utf8mb4"
+    assert advanced_config.collation == "utf8mb4_unicode_ci"
+    assert advanced_config.ssl_disabled is True
+    assert advanced_config.connect_timeout == 30
+    assert advanced_config.concurrent_tasks == 8
+    assert {
+        "host",
+        "user",
+        "password",
+        "port",
+        "database",
+        "charset",
+        "collation",
+        "ssl_disabled",
+        "connect_timeout",
+        "local_infile",
+    }.issubset(advanced_config._connection_kwargs_keys)

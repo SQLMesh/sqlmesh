@@ -370,6 +370,141 @@ def test_plan_restate_model(runner, tmp_path):
     assert "Virtual layer updated" not in result.output
 
 
+@pytest.mark.parametrize(
+    "restate_args",
+    [
+        pytest.param(["--restate-model", "sqlmesh_example.full_model"], id="long-space"),
+        pytest.param(["--restate-model=sqlmesh_example.full_model"], id="long-equals"),
+        pytest.param(["-r", "sqlmesh_example.full_model"], id="short-space"),
+        pytest.param(["-rsqlmesh_example.full_model"], id="short-attached"),
+    ],
+)
+def test_plan_restate_model_without_local_definitions(runner, tmp_path, restate_args):
+    """`plan --restate-model` should work against state alone, like `run`.
+
+    Reproduces https://github.com/SQLMesh/sqlmesh/issues/3260. Each
+    parametrization covers one of the spellings Click accepts for the
+    option so the empty-project bypass tracks whatever form the user types.
+    """
+    create_example_project(tmp_path)
+    init_prod_and_backfill(runner, tmp_path)
+
+    # Wipe every local project directory, keeping only config.yaml + db.db.
+    for subdir in ("models", "seeds", "tests", "audits", "macros", ".cache"):
+        rmtree(tmp_path / subdir, ignore_errors=True)
+    assert not (tmp_path / "models").exists()
+
+    result = runner.invoke(
+        cli,
+        [
+            "--log-file-dir",
+            tmp_path,
+            "--paths",
+            tmp_path,
+            "plan",
+            *restate_args,
+            "--start",
+            "",
+            "--end",
+            "",
+            "--auto-apply",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "doesn't seem to have any models" not in result.output
+    assert "Models selected for restatement" in result.output
+    assert "sqlmesh_example.full_model" in result.output
+    assert_model_batches_executed(result)
+
+
+def test_plan_without_restate_and_no_local_models_still_errors(runner, tmp_path):
+    """A non-restatement plan against an empty project must still error out."""
+    create_example_project(tmp_path)
+    init_prod_and_backfill(runner, tmp_path)
+
+    for subdir in ("models", "seeds", "tests", "audits", "macros", ".cache"):
+        rmtree(tmp_path / subdir, ignore_errors=True)
+
+    result = runner.invoke(
+        cli,
+        ["--log-file-dir", tmp_path, "--paths", tmp_path, "plan"],
+    )
+    assert result.exit_code == 1
+    assert "doesn't seem to have any models" in result.output
+
+
+def test_plan_restate_upstream_models_without_local_definitions(runner, tmp_path):
+    """``-r '+<model>'`` should restate upstream deployed models even without local files."""
+    create_example_project(tmp_path)
+    init_prod_and_backfill(runner, tmp_path)
+
+    for subdir in ("models", "seeds", "tests", "audits", "macros", ".cache"):
+        rmtree(tmp_path / subdir, ignore_errors=True)
+
+    result = runner.invoke(
+        cli,
+        [
+            "--log-file-dir",
+            tmp_path,
+            "--paths",
+            tmp_path,
+            "plan",
+            "--restate-model",
+            "+sqlmesh_example.full_model",
+            "--start",
+            "",
+            "--end",
+            "",
+            "--auto-apply",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "Models selected for restatement" in result.output
+    # full_model depends on incremental_model, which depends on seed_model;
+    # a `+` selector must pick both upstream dependencies from state.
+    assert "sqlmesh_example.full_model" in result.output
+    assert "sqlmesh_example.incremental_model" in result.output
+    assert_model_batches_executed(result)
+
+
+def test_plan_restate_model_with_backfill_model_and_skip_linter(runner, tmp_path):
+    """Restatements with local models and ``--backfill-model`` must still expand selectors.
+
+    With local model files present, ``plan --skip-linter --restate-model X
+    --backfill-model Y`` has to run both selector expansions against the
+    local project. Keeping local loading enabled for restate plans is what
+    makes this case work.
+    """
+    create_example_project(tmp_path)
+    init_prod_and_backfill(runner, tmp_path)
+
+    result = runner.invoke(
+        cli,
+        [
+            "--log-file-dir",
+            tmp_path,
+            "--paths",
+            tmp_path,
+            "plan",
+            "--skip-linter",
+            "--restate-model",
+            "sqlmesh_example.full_model",
+            "--backfill-model",
+            "sqlmesh_example.*",
+            "--start",
+            "",
+            "--end",
+            "",
+            "--auto-apply",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "Selector did not return any models" not in result.output
+    assert "Models selected for restatement" in result.output
+    assert "sqlmesh_example.full_model" in result.output
+    assert_model_batches_executed(result)
+
+
 @pytest.mark.parametrize("flag", ["--skip-backfill", "--dry-run"])
 def test_plan_skip_backfill(runner, tmp_path, flag):
     create_example_project(tmp_path)
@@ -1585,6 +1720,128 @@ def test_lint(runner, tmp_path):
     assert result.exit_code == 1
 
 
+def test_lint_paths(runner, tmp_path):
+    create_example_project(tmp_path)
+
+    with open(tmp_path / "config.yaml", "a", encoding="utf-8") as f:
+        f.write(
+            """linter:
+    enabled: True
+    rules: "ALL"
+"""
+        )
+
+    # A single model file only lints that model.
+    result = runner.invoke(
+        cli, ["--paths", tmp_path, "lint", str(tmp_path / "models" / "seed_model.sql")]
+    )
+    assert result.output.count("Linter errors for") == 1
+    assert "seed_model.sql" in result.output.replace("\n", "")
+    assert result.exit_code == 1
+
+    # Multiple model files can be passed, as pre-commit does.
+    result = runner.invoke(
+        cli,
+        [
+            "--paths",
+            tmp_path,
+            "lint",
+            str(tmp_path / "models" / "seed_model.sql"),
+            str(tmp_path / "models" / "incremental_model.sql"),
+        ],
+    )
+    assert result.output.count("Linter errors for") == 2
+    assert result.exit_code == 1
+
+    # Paths and --model can be combined, and overlapping selections lint once.
+    result = runner.invoke(
+        cli,
+        [
+            "--paths",
+            tmp_path,
+            "lint",
+            "--model",
+            "sqlmesh_example.seed_model",
+            str(tmp_path / "models" / "seed_model.sql"),
+            str(tmp_path / "models" / "incremental_model.sql"),
+        ],
+    )
+    assert result.output.count("Linter errors for") == 2
+    assert result.exit_code == 1
+
+    # `--local` and `--use-project-index` keep working alongside paths.
+    result = runner.invoke(
+        cli,
+        [
+            "--paths",
+            tmp_path,
+            "lint",
+            "--local",
+            "--use-project-index",
+            str(tmp_path / "models" / "seed_model.sql"),
+        ],
+    )
+    assert result.output.count("Linter errors for") == 1
+    assert result.exit_code == 1
+
+
+def test_lint_relative_path(runner, tmp_path, monkeypatch):
+    create_example_project(tmp_path)
+
+    with open(tmp_path / "config.yaml", "a", encoding="utf-8") as f:
+        f.write(
+            """linter:
+    enabled: True
+    rules: "ALL"
+"""
+        )
+
+    # Relative paths resolve against the current working directory, not the project path.
+    # Running from elsewhere is what tells the two apart.
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    result = runner.invoke(cli, ["--paths", tmp_path, "lint", "models/seed_model.sql"])
+    assert result.exit_code == 1
+    assert "No models were found at the following path(s)" in result.output
+    assert "Linter errors for" not in result.output
+
+    # Path-based tools such as pre-commit run from the directory they pass paths relative to.
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(cli, ["--paths", tmp_path, "lint", "models/seed_model.sql"])
+    assert result.output.count("Linter errors for") == 1
+    assert "seed_model.sql" in result.output.replace("\n", "")
+    assert result.exit_code == 1
+
+
+def test_lint_unknown_path(runner, tmp_path):
+    create_example_project(tmp_path)
+
+    with open(tmp_path / "config.yaml", "a", encoding="utf-8") as f:
+        f.write(
+            """linter:
+    enabled: True
+    rules: "ALL"
+"""
+        )
+
+    # An unknown path errors out instead of falling back to linting the whole project.
+    result = runner.invoke(
+        cli, ["--paths", tmp_path, "lint", str(tmp_path / "models" / "missing.sql")]
+    )
+    assert result.exit_code == 1
+    assert "No models were found at the following path(s)" in result.output
+    assert "Linter errors for" not in result.output
+
+    # A directory says so, rather than claiming it contains no models.
+    result = runner.invoke(cli, ["--paths", tmp_path, "lint", str(tmp_path / "models")])
+    assert result.exit_code == 1
+    output = result.output.replace("\n", "")
+    assert "Expected model files but got directory" in output
+    assert "Pass the model files themselves." in output
+    assert "Linter errors for" not in result.output
+
+
 def test_lint_no_models(runner, tmp_path):
     with open(tmp_path / "config.yaml", "w", encoding="utf-8") as f:
         f.write("model_defaults:\n  dialect: duckdb\n")
@@ -1624,6 +1881,22 @@ def test_lint_model_scopes_validation_with_multiple_projects(runner, tmp_path):
             "--use-project-index",
             "--model",
             "selected",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+
+    # Selecting the same model by path scopes the load the same way.
+    result = runner.invoke(
+        cli,
+        [
+            "--paths",
+            project_a,
+            "--paths",
+            project_b,
+            "lint",
+            "--use-project-index",
+            str(project_a / "models" / "selected.sql"),
         ],
     )
 
@@ -2343,6 +2616,19 @@ GROUP BY
 """
 
     assert expected in cleaned_output
+
+    indexed_result = runner.invoke(
+        cli,
+        [
+            "--paths",
+            str(tmp_path),
+            "render",
+            "sqlmesh_example.full_model",
+            "--use-project-index",
+            "--no-format",
+        ],
+    )
+    assert indexed_result.exit_code == 0
 
 
 @time_machine.travel(FREEZE_TIME)
