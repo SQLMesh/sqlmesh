@@ -388,3 +388,117 @@ def test_alter_table_raises_on_timeout(
     )
     with pytest.raises(SQLMeshError, match="Timed out waiting for Doris schema change"):
         adapter.alter_table(add_ops)
+
+
+def test_columns_normalizes_doris_describe_types(make_mocked_engine_adapter: t.Callable):
+    adapter = make_mocked_engine_adapter(DorisEngineAdapter)
+    adapter.cursor.fetchall.return_value = [
+        ("flag", "tinyint(1)"),
+        ("tiny", "tinyint(4)"),
+        ("small", "smallint(6)"),
+        ("num", b"int(11)"),
+        ("big", "bigint(20)"),
+        ("huge", "largeint(40)"),
+        ("dec", "decimalv3(10, 2)"),
+        ("dt_only", "datev2"),
+        ("ts", "datetimev2(3)"),
+        ("doc", "jsonb"),
+        ("dyn", "variant"),
+        ("tags", "array<varchar(20)>"),
+        ("attrs", "map<text,int>"),
+        ("profile", "struct<`a`:int NULL,`b`:varchar(20) NULL>"),
+        ("# index info", ""),
+        ("ignored_after_hash", "int"),
+    ]
+
+    cols = adapter.columns("db.t")
+    rendered = {k: v.sql(dialect="doris") for k, v in cols.items()}
+    assert rendered == {
+        "flag": "BOOLEAN",
+        "tiny": "TINYINT",
+        "small": "SMALLINT",
+        "num": "INT",
+        "big": "BIGINT",
+        "huge": "LARGEINT",
+        "dec": "DECIMAL(10, 2)",
+        "dt_only": "DATE",
+        "ts": "DATETIME(3)",
+        "doc": "JSON",
+        "dyn": "VARIANT",
+        "tags": "ARRAY<VARCHAR(20)>",
+        "attrs": "MAP<STRING, INT>",
+        "profile": "STRUCT<a INT, b VARCHAR(20)>",
+    }
+    assert cols["huge"] == exp.DataType.build("LARGEINT", dialect="doris", udt=True)
+
+
+def test_create_table_complex_types(make_mocked_engine_adapter: t.Callable):
+    adapter = make_mocked_engine_adapter(DorisEngineAdapter)
+    adapter.create_table(
+        "db.complex_tbl",
+        {
+            "id": exp.DataType.build("BIGINT", dialect="doris"),
+            "huge": exp.DataType.build("LARGEINT", dialect="doris", udt=True),
+            "ids": exp.DataType.build("ARRAY<INT>", dialect="doris"),
+            "tags": exp.DataType.build("ARRAY<VARCHAR(20)>", dialect="doris"),
+            "attrs": exp.DataType.build("MAP<STRING, INT>", dialect="doris"),
+            "payload": exp.DataType.build("JSON", dialect="doris"),
+            "extra": exp.DataType.build("VARIANT", dialect="doris"),
+        },
+        table_properties={"duplicate_key": parse_one("id")},
+    )
+
+    assert to_sql_calls(adapter) == [
+        "CREATE TABLE IF NOT EXISTS `db`.`complex_tbl` "
+        "(`id` BIGINT, `huge` LARGEINT, `ids` ARRAY<INT>, `tags` ARRAY<VARCHAR(20)>, "
+        "`attrs` MAP<STRING, INT>, `payload` JSON, `extra` VARIANT) "
+        "DUPLICATE KEY (`id`)"
+    ]
+
+
+def test_schema_differ_type_widening(make_mocked_engine_adapter: t.Callable):
+    adapter = make_mocked_engine_adapter(DorisEngineAdapter)
+    widenings = [
+        ("c_tiny", "TINYINT", "INT"),
+        ("c_int", "INT", "BIGINT"),
+        ("c_big", "BIGINT", "LARGEINT"),
+        ("c_large", "LARGEINT", "STRING"),
+        ("c_flt", "FLOAT", "DOUBLE"),
+        ("c_dbl", "DOUBLE", "STRING"),
+        ("c_vch", "VARCHAR(20)", "STRING"),
+        ("c_chr", "CHAR(5)", "VARCHAR"),
+        ("c_date", "DATE", "DATETIME"),
+        ("c_dt0", "DATETIME(0)", "DATETIME(3)"),
+    ]
+    current = {col: exp.DataType.build(src, dialect="doris", udt=True) for col, src, _ in widenings}
+    target = {col: exp.DataType.build(dst, dialect="doris", udt=True) for col, _, dst in widenings}
+
+    ops = adapter.schema_differ.compare_columns("db.t", current, target)
+    assert len(ops) == len(widenings)
+    assert all(not op.is_destructive for op in ops)
+    assert [op.expression.sql(dialect="doris", identify=True) for op in ops] == [
+        "ALTER TABLE `db`.`t` MODIFY COLUMN `c_tiny` INT",
+        "ALTER TABLE `db`.`t` MODIFY COLUMN `c_int` BIGINT",
+        "ALTER TABLE `db`.`t` MODIFY COLUMN `c_big` LARGEINT",
+        "ALTER TABLE `db`.`t` MODIFY COLUMN `c_large` STRING",
+        "ALTER TABLE `db`.`t` MODIFY COLUMN `c_flt` DOUBLE",
+        "ALTER TABLE `db`.`t` MODIFY COLUMN `c_dbl` STRING",
+        "ALTER TABLE `db`.`t` MODIFY COLUMN `c_vch` STRING",
+        "ALTER TABLE `db`.`t` MODIFY COLUMN `c_chr` VARCHAR",
+        "ALTER TABLE `db`.`t` MODIFY COLUMN `c_date` DATETIME",
+        "ALTER TABLE `db`.`t` MODIFY COLUMN `c_dt0` DATETIME(3)",
+    ]
+
+    narrowing_ops = adapter.schema_differ.compare_columns(
+        "db.t",
+        {
+            "a": exp.DataType.build("BIGINT", dialect="doris"),
+            "b": exp.DataType.build("VARCHAR(100)", dialect="doris"),
+        },
+        {
+            "a": exp.DataType.build("INT", dialect="doris"),
+            "b": exp.DataType.build("VARCHAR(20)", dialect="doris"),
+        },
+    )
+    assert all(op.is_destructive for op in narrowing_ops)
+    assert len(narrowing_ops) == 4
