@@ -1677,6 +1677,13 @@ class EngineAdapter:
             table_name, source_queries, target_columns_to_types, where, **kwargs
         )
 
+    def requires_refresh_invalidation(self, table_name: TableName) -> bool:
+        """Whether time-range replacement can commit a DELETE before INSERT fails."""
+        return (
+            not self.SUPPORTS_TRANSACTIONS
+            and self.INSERT_OVERWRITE_STRATEGY == InsertOverwriteStrategy.DELETE_INSERT
+        )
+
     def _insert_overwrite_by_time_partition(
         self,
         table_name: TableName,
@@ -2611,7 +2618,16 @@ class EngineAdapter:
             self._connection_pool.rollback()
             raise e
         else:
-            self._connection_pool.commit()
+            try:
+                self._connection_pool.commit()
+            except Exception:
+                # This branch owns the transaction. COMMIT may have succeeded
+                # without an acknowledgement, so discard its connection, not its outcome.
+                try:
+                    self._connection_pool.close()
+                except Exception:
+                    logger.exception("Failed to close connection after COMMIT failure")
+                raise
 
     @contextlib.contextmanager
     def session(self, properties: SessionProperties) -> t.Iterator[None]:
