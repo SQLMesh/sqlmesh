@@ -1502,17 +1502,22 @@ class PostgresConnectionConfig(ConnectionConfig):
     def _connection_factory(self) -> t.Callable:
         from psycopg2 import connect
 
-        return connect
-
-    @property
-    def _cursor_init(self) -> t.Optional[t.Callable[[t.Any], None]]:
         if not self.role:
-            return None
+            return connect
 
-        def init(cursor: t.Any) -> None:
-            cursor.execute(f"SET ROLE {self.role}")
+        def connect_with_role(**kwargs: t.Any) -> t.Any:
+            connection = connect(**kwargs)
+            try:
+                # Initialize the session before the pool begins the model transaction.
+                with connection.cursor() as cursor:
+                    cursor.execute(f"SET ROLE {self.role}")
+                connection.commit()
+            except Exception:
+                connection.close()
+                raise
+            return connection
 
-        return init
+        return connect_with_role
 
 
 class MySQLConnectionConfig(ConnectionConfig):
