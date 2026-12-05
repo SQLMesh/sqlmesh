@@ -12,12 +12,11 @@ This guide is for maintainers with write access to `SQLMesh/sqlmesh`. It covers 
 
 The [`Release`](workflows/release.yaml) workflow runs when a tag that matches `v*.*.*` is pushed. The package version comes from the tag through `setuptools_scm`, so you don't edit a version number in the code.
 
-The workflow does four things:
+The workflow does three things:
 
 1. Builds the web UI and bundles it into the package.
 2. Publishes `sqlmesh` to PyPI with `make publish`.
-3. Publishes the test package to the private `tobiko-private` registry with `make publish-tests`.
-4. Creates a GitHub release with notes generated from the pull requests merged since the previous tag.
+3. Creates a GitHub release with notes generated from the pull requests merged since the previous tag.
 
 Each step publishes immediately and there's no approval gate. Check `main` before you tag.
 
@@ -32,6 +31,14 @@ Each step publishes immediately and there's no approval gate. Check `main` befor
     ```
 
     Replace `<sqlmesh-remote>` with your remote for `SQLMesh/sqlmesh`.
+
+    Release a new minor version if any of these changed since the last release. Otherwise, release a patch.
+
+    - There's a new file in `sqlmesh/migrations/`.
+    - The `sqlglot` version in `pyproject.toml` moved to a new minor version.
+    - A breaking change was merged (`!` in the title).
+
+    After a minor release, every user has to run `sqlmesh migrate`, so don't use one for anything else.
 
 3. Tag the commit and push the tag. Set `VERSION` to the version from step 2, for example `v0.236.5`:
 
