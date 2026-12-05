@@ -595,6 +595,7 @@ Please note the following tradeoffs when enabling this mode:
 
 - All data inserted in development environments is used only for [preview](../concepts/plans.md#data-preview-for-forward-only-changes) and will **not** be reused in production
 - Reverting a model to a previous version will be applied going forward and may require an explicit data restatement
+- Model changes deployed to production, including breaking changes, are applied going forward without a backfill. To rebuild the data, the model must be explicitly restated with `sqlmesh plan prod --restate-model "<model>"`.
 
 !!! warning
     Switching the mode for an existing project will result in a **complete rebuild** of all models in the project. Refer to the [Table Migration Guide](./table_migration.md) to migrate existing tables without rebuilding them from scratch.
