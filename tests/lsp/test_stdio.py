@@ -10,14 +10,16 @@ pytestmark = pytest.mark.slow
 
 
 @pytest.mark.parametrize(
-    "prelude",
+    "prelude, marker",
     [
-        'print("hello from config", flush=True)',
-        'import os; os.system("echo hello from subprocess")',
+        ('print("hello from config", flush=True)', b"hello from config"),
+        ('import os; os.system("echo hello from subprocess")', b"hello from subprocess"),
     ],
     ids=["print", "subprocess"],
 )
-def test_project_stdout_does_not_corrupt_rpc_stream(copy_to_temp_path, prelude: str) -> None:
+def test_project_stdout_does_not_corrupt_rpc_stream(
+    copy_to_temp_path, prelude: str, marker: bytes
+) -> None:
     project = copy_to_temp_path("examples/sushi")[0]
     config = project / "config.py"
     config.write_text(prelude + "\n" + config.read_text())
@@ -38,3 +40,6 @@ def test_project_stdout_does_not_corrupt_rpc_stream(copy_to_temp_path, prelude: 
         result.stdout[:200],
         result.stderr[-2000:],
     )
+    # The prelude must have run, and its output must reach stderr only.
+    assert marker in result.stderr, result.stderr[-2000:]
+    assert marker not in result.stdout, result.stdout[:2000]
