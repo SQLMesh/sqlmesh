@@ -977,7 +977,8 @@ TABLE db.menu_items (
 After the initial plan has been applied, use `sqlmesh run` to process the next
 eligible interval when the source data changes. A source data change does not
 require another model plan. Update the source's `updated_at` value when a
-record changes so the model can track the new version.
+record changes. The new timestamp must be strictly later than the stored
+timestamp for that row; an equal or earlier value does not create a new version.
 
 For example, suppose a source row for ID 1 has an `updated_at` of
 `2025-01-01 09:00:00` on the initial run. Update that row's non-key data and set
