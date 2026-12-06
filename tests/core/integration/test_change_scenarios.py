@@ -1682,8 +1682,7 @@ def test_stored_breaking_parent_with_new_forward_only_parent(init_and_plan_conte
 @time_machine.travel("2023-01-08 15:00:00 UTC")
 def test_stored_parent_history_with_two_forward_only_changes(init_and_plan_context: t.Callable):
     """Both breaking versions of the stored parent were applied forward-only, so the child is
-    forward-only and keeps its previous version. Only the latest version's flag is on the parent
-    itself, the earlier one has to be read from state: if it can't be found, the child is rebuilt."""
+    forward-only and keeps its previous version even if janitor removes the intermediate snapshot."""
     context, plan = init_and_plan_context("examples/sushi")
     context.apply(plan)
 
@@ -1701,7 +1700,16 @@ def test_stored_parent_history_with_two_forward_only_changes(init_and_plan_conte
         )
         context.apply(plan_builder.build())
         assert context.get_snapshot("sushi.orders", raise_if_missing=True).is_forward_only
+        if stamp == "1":
+            intermediate_parent_id = context.get_snapshot(
+                "sushi.orders", raise_if_missing=True
+            ).snapshot_id
     parent_a = context.get_snapshot("sushi.orders", raise_if_missing=True)
+
+    # The intermediate snapshot record is gone, but its provenance remains in the latest snapshot's
+    # serialized version history.
+    context.run_janitor(ignore_ttl=True)
+    assert intermediate_parent_id not in context.state_sync.get_snapshots({intermediate_parent_id})
 
     # The prod plan only creates a metadata change to the other parent.
     context.upsert_model("sushi.items", stamp="1")
@@ -1712,8 +1720,8 @@ def test_stored_parent_history_with_two_forward_only_changes(init_and_plan_conte
     plan = plan_builder.build()
 
     assert parent_a.snapshot_id not in plan.context_diff.new_snapshots
-    # The earlier forward-only version was read from state.
-    assert set(plan.context_diff.stored_parent_forward_only.values()) == {True}
+    # The earlier forward-only version is recovered from snapshot version provenance.
+    assert intermediate_parent_id not in plan.context_diff.stored_parent_forward_only
     child_after = plan.snapshots[context.get_snapshot("sushi.order_items").snapshot_id]
     assert child_after.change_category == SnapshotChangeCategory.INDIRECT_BREAKING
     assert child_after.is_forward_only
