@@ -10,6 +10,7 @@ from sqlmesh.core.schema_diff import (
     TableAlterColumnPosition,
     TableAlterOperation,
     get_schema_differ,
+    has_drop_alteration,
     TableAlterAddColumnOperation,
     TableAlterDropColumnOperation,
     TableAlterChangeColumnTypeOperation,
@@ -2366,3 +2367,61 @@ def test_drop_operation_missing_column_error():
         str(error_message.value)
         == "Cannot drop column 'missing_column' from table 'test_table' - column not found. This may indicate a mismatch between the expected and actual table schemas."
     )
+
+
+@pytest.mark.parametrize(
+    "current_type,new_type",
+    [
+        ("INT", "BIGINT"),
+        ("BIGINT", "INT"),
+        ("INTEGER", "BIGINT"),
+        ("SMALLINT", "BIGINT"),
+        ("TINYINT", "INTEGER"),
+        ("BYTEINT", "BIGINT"),
+        ("NUMBER(38, 0)", "INT"),
+        ("INT", "NUMBER(38, 0)"),
+        ("DECIMAL(38, 0)", "BIGINT"),
+        ("NUMBER", "BIGINT"),
+    ],
+)
+def test_snowflake_integer_synonyms_produce_no_alter(current_type: str, new_type: str):
+    differ = get_schema_differ("snowflake")
+    ops = differ.compare_columns(
+        "t",
+        {"c": exp.DataType.build(current_type, dialect="snowflake")},
+        {"c": exp.DataType.build(new_type, dialect="snowflake")},
+    )
+    assert ops == []
+
+
+def test_snowflake_integer_synonym_precision_widening_and_narrowing():
+    differ = get_schema_differ("snowflake")
+
+    # Widening NUMBER(10, 0) -> BIGINT (NUMBER(38, 0)) is a non-destructive type alter
+    widen_ops = differ.compare_columns(
+        "t",
+        {"c": exp.DataType.build("NUMBER(10, 0)", dialect="snowflake")},
+        {"c": exp.DataType.build("BIGINT", dialect="snowflake")},
+    )
+    assert len(widen_ops) == 1
+    assert isinstance(widen_ops[0], TableAlterChangeColumnTypeOperation)
+    assert not widen_ops[0].is_destructive
+
+    # Narrowing BIGINT (NUMBER(38, 0)) -> NUMBER(10, 0) remains destructive (DROP + ADD)
+    narrow_ops = differ.compare_columns(
+        "t",
+        {"c": exp.DataType.build("BIGINT", dialect="snowflake")},
+        {"c": exp.DataType.build("NUMBER(10, 0)", dialect="snowflake")},
+    )
+    assert len(narrow_ops) == 2
+    assert isinstance(narrow_ops[0], TableAlterDropColumnOperation)
+    assert isinstance(narrow_ops[1], TableAlterAddColumnOperation)
+    assert has_drop_alteration(narrow_ops)
+
+    # Incompatible change INT -> VARCHAR remains destructive
+    incompat_ops = differ.compare_columns(
+        "t",
+        {"c": exp.DataType.build("INT", dialect="snowflake")},
+        {"c": exp.DataType.build("VARCHAR", dialect="snowflake")},
+    )
+    assert has_drop_alteration(incompat_ops)
