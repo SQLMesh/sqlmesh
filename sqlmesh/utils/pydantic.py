@@ -316,15 +316,21 @@ def cron_validator(v: t.Any) -> str:
     if isinstance(v, exp.Expr):
         v = v.name
 
-    from croniter import CroniterBadCronError, croniter
+    from croniter import CroniterBadCronError, CroniterBadDateError, croniter
 
     if not isinstance(v, str):
         raise ValueError(f"Invalid cron expression '{v}'. Value must be a string.")
 
     try:
-        croniter(v)
+        cron = croniter(v)
     except CroniterBadCronError:
         raise ValueError(f"Invalid cron expression '{v}'")
+
+    try:
+        # A cron like '0 0 31 4 *' (April has no 31st) parses, but never matches a date
+        cron.get_next()
+    except CroniterBadDateError:
+        raise ValueError(f"Invalid cron expression '{v}'. It never matches a date.")
     return v
 
 
