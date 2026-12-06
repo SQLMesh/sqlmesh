@@ -179,10 +179,8 @@ def test_server_version(make_mocked_engine_adapter: t.Callable, mocker: MockerFi
     assert adapter.server_version == (15, 13)
 
 
-def _make_psycopg2_like_adapter(
-    make_mocked_engine_adapter: t.Callable, **kwargs: t.Any
-) -> PostgresEngineAdapter:
-    adapter = make_mocked_engine_adapter(PostgresEngineAdapter, pre_ping=True, **kwargs)
+def _make_psycopg2_like_adapter(make_mocked_engine_adapter: t.Callable) -> PostgresEngineAdapter:
+    adapter = make_mocked_engine_adapter(PostgresEngineAdapter, pre_ping=True)
     # psycopg2 has no `begin`: the first statement of a transaction starts it implicitly
     connection = adapter._connection_pool.get()
     del connection.begin
@@ -192,37 +190,47 @@ def _make_psycopg2_like_adapter(
     return adapter
 
 
-@pytest.mark.parametrize("role", [None, "test_role"])
-def test_pre_ping_commits_its_transaction(
-    make_mocked_engine_adapter: t.Callable, mocker: MockerFixture, role: t.Optional[str]
-):
-    adapter = _make_psycopg2_like_adapter(
-        make_mocked_engine_adapter,
-        cursor_init=(lambda cursor: cursor.execute(f"SET ROLE {role}")) if role else None,
+def _record_autocommit_on_execute(connection: t.Any) -> t.List[t.Tuple[str, bool]]:
+    """Records `connection.autocommit` when each statement is executed."""
+    executed: t.List[t.Tuple[str, bool]] = []
+    connection.cursor.return_value.execute.side_effect = lambda sql, *_, **__: executed.append(
+        (sql, connection.autocommit)
     )
+    return executed
+
+
+@pytest.mark.parametrize("autocommit", [False, True])
+def test_pre_ping_runs_in_autocommit_mode(
+    make_mocked_engine_adapter: t.Callable, mocker: MockerFixture, autocommit: bool
+):
+    adapter = _make_psycopg2_like_adapter(make_mocked_engine_adapter)
     connection = adapter._connection_pool.get()
+    connection.autocommit = autocommit
+    executed = _record_autocommit_on_execute(connection)
 
     adapter.execute("SELECT 'test'")
 
+    # The ping doesn't leave a transaction open, and the previous mode is restored afterwards
+    assert executed == [("SELECT 1", True), ("SELECT 'test'", autocommit)]
+    assert connection.autocommit is autocommit
     call = mocker.call
-    new_cursor = [call.cursor(), *([call.cursor().execute(f"SET ROLE {role}")] if role else [])]
+    # Same calls as without `pre_ping`, apart from the ping itself
     assert connection.mock_calls == [
-        *new_cursor,
+        call.cursor(),
         call.cursor().execute("SELECT 1"),
         call.cursor().close(),
-        # The ping closed the cursor, so `cursor_init` runs again before the commit
-        *new_cursor,
-        call.commit(),
+        call.cursor(),
         call.cursor().execute("SELECT 'test'"),
         call.commit(),
     ]
 
 
-def test_pre_ping_failure_reconnects_without_commit(
+def test_pre_ping_failure_closes_the_connection(
     make_mocked_engine_adapter: t.Callable, mocker: MockerFixture
 ):
     adapter = _make_psycopg2_like_adapter(make_mocked_engine_adapter)
     connection = adapter._connection_pool.get()
+    connection.autocommit = False
     connection.cursor.return_value.execute.side_effect = [RuntimeError("connection lost"), None]
 
     adapter.execute("SELECT 'test'")
@@ -239,29 +247,90 @@ def test_pre_ping_failure_reconnects_without_commit(
     ]
 
 
-def test_ping_inside_transaction_does_not_commit(
+def test_pre_ping_failure_is_not_masked_by_closed_connection(
+    make_mocked_engine_adapter: t.Callable, mocker: MockerFixture
+):
+    adapter = _make_psycopg2_like_adapter(make_mocked_engine_adapter)
+    connection = adapter._connection_pool.get()
+    connection.autocommit = False
+    closed = False
+
+    def execute(*_: t.Any, **__: t.Any) -> None:
+        nonlocal closed
+        closed = True
+        raise RuntimeError("terminating connection due to administrator command")
+
+    def access_autocommit(*value: bool) -> None:
+        # Only setting the attribute raises, like psycopg2 does on a closed connection
+        if value and closed:
+            raise RuntimeError("connection already closed")
+
+    connection.cursor.return_value.execute.side_effect = execute
+    type(connection).autocommit = mocker.PropertyMock(
+        return_value=False, side_effect=access_autocommit
+    )
+
+    with pytest.raises(RuntimeError, match="terminating connection"):
+        adapter.ping()
+
+    connection.close.assert_called_once()
+
+
+def test_ping_falls_back_to_plain_ping_if_autocommit_cannot_be_set(
     make_mocked_engine_adapter: t.Callable, mocker: MockerFixture
 ):
     adapter = _make_psycopg2_like_adapter(make_mocked_engine_adapter)
     connection = adapter._connection_pool.get()
 
+    def access_autocommit(*value: bool) -> bool:
+        # psycopg2 raises when `autocommit` is set while a transaction is open on the connection
+        if value:
+            raise RuntimeError("set_session cannot be used inside a transaction")
+        return False
+
+    type(connection).autocommit = mocker.PropertyMock(side_effect=access_autocommit)
+    executed = _record_autocommit_on_execute(connection)
+
+    adapter.ping()
+
+    assert executed == [("SELECT 1", False)]
+    connection.close.assert_not_called()
+
+
+def test_pre_ping_keyboard_interrupt_closes_the_connection(
+    make_mocked_engine_adapter: t.Callable,
+):
+    adapter = _make_psycopg2_like_adapter(make_mocked_engine_adapter)
+    connection = adapter._connection_pool.get()
+    connection.cursor.return_value.execute.side_effect = KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        adapter.ping()
+
+    connection.close.assert_called_once()
+
+
+def test_ping_inside_transaction_does_not_toggle_autocommit(
+    make_mocked_engine_adapter: t.Callable, mocker: MockerFixture
+):
+    adapter = _make_psycopg2_like_adapter(make_mocked_engine_adapter)
+    connection = adapter._connection_pool.get()
+    # psycopg2 raises when `autocommit` is set while a transaction is in progress
+    autocommit = mocker.PropertyMock(return_value=False)
+    type(connection).autocommit = autocommit
+    executed = _record_autocommit_on_execute(connection)
+
     with adapter.transaction():
+        # `transaction` pings before it begins, which is the only place `autocommit` is toggled
+        autocommit.reset_mock()
+
         adapter.ping()
         adapter.execute("SELECT 'test'")
 
-    call = mocker.call
-    assert connection.mock_calls == [
-        call.cursor(),
-        call.cursor().execute("SELECT 1"),
-        call.cursor().close(),
-        call.cursor(),
-        call.commit(),
-        call.cursor().execute("SELECT 1"),
-        call.cursor().close(),
-        call.cursor(),
-        call.cursor().execute("SELECT 'test'"),
-        call.commit(),
-    ]
+    # A set is recorded as a call with the value, a get as a call without arguments
+    assert [c for c in autocommit.mock_calls if c.args] == []
+    assert [sql for sql, _ in executed] == ["SELECT 1", "SELECT 1", "SELECT 'test'"]
+    assert connection.commit.call_count == 1
 
 
 def test_sync_grants_config(make_mocked_engine_adapter: t.Callable, mocker: MockerFixture):

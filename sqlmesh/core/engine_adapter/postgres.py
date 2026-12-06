@@ -73,12 +73,28 @@ class PostgresEngineAdapter(
     }
 
     def ping(self) -> None:
-        super().ping()
-        # The driver implicitly opens a transaction for the ping's `SELECT 1`. Commit it so that the
-        # session isn't idle in transaction until the next statement, e.g. while a Python model runs
-        # inside `transaction()`.
-        if not self._connection_pool.is_transaction_active:
-            self._connection_pool.commit()
+        if self._connection_pool.is_transaction_active:
+            super().ping()
+            return
+
+        # psycopg2 and pg8000 implicitly open a transaction on the first statement. Ping in autocommit
+        # mode so that it isn't the transaction `transaction()` hands to the model. A failed ping closes
+        # the connection, so that it is never returned to the pool in autocommit mode.
+        connection = self._connection_pool.get()
+        autocommit = connection.autocommit
+        try:
+            connection.autocommit = True
+        except Exception:
+            # The driver refuses, e.g. a transaction is already open on the connection: ping as is
+            super().ping()
+            return
+
+        try:
+            super().ping()
+            connection.autocommit = autocommit
+        except BaseException:
+            self._connection_pool.close()
+            raise
 
     def _fetch_native_df(
         self, query: t.Union[exp.Expr, str], quote_identifiers: bool = False

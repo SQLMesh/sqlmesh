@@ -1192,6 +1192,65 @@ def test_postgres(make_config):
     assert config.is_recommended_for_state_sync is True
 
 
+def test_postgres_role_is_set_once_per_connection(make_config):
+    config = make_config(
+        type="postgres",
+        host="host",
+        user="user",
+        password="password",
+        port=5432,
+        database="database",
+        role="test_role",
+    )
+    assert config._cursor_init is None
+
+    with patch("psycopg2.connect") as connect:
+        connection = config._connection_factory(host="host")
+
+    assert connection is connect.return_value
+    connect.assert_called_once_with(host="host")
+    cursor = connection.cursor.return_value.__enter__.return_value
+    cursor.execute.assert_called_once_with("SET ROLE test_role")
+    # The session must be left idle, so that `SET ROLE` doesn't start the model transaction
+    connection.commit.assert_called_once_with()
+    connection.close.assert_not_called()
+
+
+def test_postgres_connection_is_closed_if_setting_the_role_fails(make_config):
+    config = make_config(
+        type="postgres",
+        host="host",
+        user="user",
+        password="password",
+        port=5432,
+        database="database",
+        role="missing_role",
+    )
+
+    with patch("psycopg2.connect") as connect:
+        cursor = connect.return_value.cursor.return_value.__enter__.return_value
+        cursor.execute.side_effect = RuntimeError('role "missing_role" does not exist')
+        with pytest.raises(RuntimeError, match="does not exist"):
+            config._connection_factory(host="host")
+
+    connect.return_value.close.assert_called_once_with()
+    connect.return_value.commit.assert_not_called()
+
+
+def test_postgres_without_role_uses_the_plain_connect(make_config):
+    config = make_config(
+        type="postgres",
+        host="host",
+        user="user",
+        password="password",
+        port=5432,
+        database="database",
+    )
+
+    with patch("psycopg2.connect") as connect:
+        assert config._connection_factory is connect
+
+
 def test_gcp_postgres(make_config):
     config = make_config(
         type="gcp_postgres",
