@@ -2382,6 +2382,8 @@ def test_drop_operation_missing_column_error():
         ("INT", "NUMBER(38, 0)"),
         ("DECIMAL(38, 0)", "BIGINT"),
         ("NUMBER", "BIGINT"),
+        ("NUMBER(38)", "BIGINT"),
+        ("BIGINT", "NUMBER(38)"),
     ],
 )
 def test_snowflake_integer_synonyms_produce_no_alter(current_type: str, new_type: str):
@@ -2390,6 +2392,16 @@ def test_snowflake_integer_synonyms_produce_no_alter(current_type: str, new_type
         "t",
         {"c": exp.DataType.build(current_type, dialect="snowflake")},
         {"c": exp.DataType.build(new_type, dialect="snowflake")},
+    )
+    assert ops == []
+
+
+def test_snowflake_unparameterized_decimal_equals_bigint():
+    differ = get_schema_differ("snowflake")
+    ops = differ.compare_columns(
+        "t",
+        {"c": exp.DataType(this=exp.DType.DECIMAL)},
+        {"c": exp.DataType.build("BIGINT", dialect="snowflake")},
     )
     assert ops == []
 
@@ -2406,6 +2418,33 @@ def test_snowflake_integer_synonym_precision_widening_and_narrowing():
     assert len(widen_ops) == 1
     assert isinstance(widen_ops[0], TableAlterChangeColumnTypeOperation)
     assert not widen_ops[0].is_destructive
+
+    # Widening precision with unchanged scale NUMBER(10, 2) -> NUMBER(20, 2) stays non-destructive
+    same_scale_widen_ops = differ.compare_columns(
+        "t",
+        {"c": exp.DataType.build("NUMBER(10, 2)", dialect="snowflake")},
+        {"c": exp.DataType.build("NUMBER(20, 2)", dialect="snowflake")},
+    )
+    assert len(same_scale_widen_ops) == 1
+    assert isinstance(same_scale_widen_ops[0], TableAlterChangeColumnTypeOperation)
+    assert not same_scale_widen_ops[0].is_destructive
+
+    # Scale changes (INT -> NUMBER(38, 2), NUMBER(38, 0) -> NUMBER(38, 2), NUMBER(10, 0) -> NUMBER(20, 2))
+    # must stay destructive (DROP + ADD) because Snowflake rejects in-place scale alterations (error 040052)
+    for cur_t, new_t in [
+        ("INT", "NUMBER(38, 2)"),
+        ("NUMBER(38, 0)", "NUMBER(38, 2)"),
+        ("NUMBER(10, 0)", "NUMBER(20, 2)"),
+    ]:
+        scale_ops = differ.compare_columns(
+            "t",
+            {"c": exp.DataType.build(cur_t, dialect="snowflake")},
+            {"c": exp.DataType.build(new_t, dialect="snowflake")},
+        )
+        assert len(scale_ops) == 2
+        assert isinstance(scale_ops[0], TableAlterDropColumnOperation)
+        assert isinstance(scale_ops[1], TableAlterAddColumnOperation)
+        assert has_drop_alteration(scale_ops)
 
     # Narrowing BIGINT (NUMBER(38, 0)) -> NUMBER(10, 0) remains destructive (DROP + ADD)
     narrow_ops = differ.compare_columns(

@@ -90,6 +90,8 @@ class SnowflakeEngineAdapter(
             )
             for alias in ("INT", "INTEGER", "BIGINT", "SMALLINT", "TINYINT", "BYTEINT")
         },
+        # Snowflake rejects in-place ALTER COLUMN SET DATA TYPE when NUMBER scale changes (error 040052).
+        "fixed_scale_types": {exp.DataType.build("DECIMAL", dialect=DIALECT).this},
     }
     MANAGED_TABLE_KIND = "DYNAMIC TABLE"
     SNOWPARK = "snowpark"

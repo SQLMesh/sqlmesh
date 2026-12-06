@@ -353,6 +353,9 @@ class SchemaDiffer(PydanticModel):
         type_aliases: Mapping from unparameterized dialect alias types (as ``exp.DType``) to their canonical
             ``exp.DataType`` (e.g. Snowflake's ``INT``/``BIGINT``/``SMALLINT``/``TINYINT`` -> ``NUMBER(38, 0)``).
             Two column types whose resolved aliases are equal are treated as identical (no alter emitted).
+        fixed_scale_types: Parameterized numeric types (as ``exp.DType``) whose scale (second parameter) cannot
+            be changed in place via ``ALTER COLUMN`` (e.g. Snowflake ``NUMBER``/``DECIMAL``, where precision can
+            widen only when scale remains identical).
         treat_alter_data_type_as_destructive: The SchemaDiffer will only output change data type operations if it
             concludes the change is compatible and won't result in data loss. If this flag is set to True, it will
             flag these data type changes as destructive. This was added for dbt adapter support and likely shouldn't
@@ -373,6 +376,7 @@ class SchemaDiffer(PydanticModel):
     max_parameter_length: t.Dict[exp.DType, t.Union[int, float]] = {}
     types_with_unlimited_length: t.Dict[exp.DType, t.Set[exp.DType]] = {}
     type_aliases: t.Dict[exp.DType, exp.DataType] = {}
+    fixed_scale_types: t.Set[exp.DType] = set()
     treat_alter_data_type_as_destructive: bool = False
 
     _coerceable_types: t.Dict[exp.DataType, t.Set[exp.DataType]] = {}
@@ -394,6 +398,27 @@ class SchemaDiffer(PydanticModel):
         if not data_type.expressions and data_type.this in self.type_aliases:
             return self.type_aliases[data_type.this]
         return data_type
+
+    def _are_equivalent_types(self, current_type: exp.DataType, new_type: exp.DataType) -> bool:
+        if current_type == new_type:
+            return True
+        resolved_current = self._resolve_type_alias(current_type)
+        resolved_new = self._resolve_type_alias(new_type)
+        if resolved_current == resolved_new:
+            return True
+        if (
+            resolved_current.this == resolved_new.this
+            and not resolved_current.is_type(*exp.DataType.NESTED_TYPES)
+            and (resolved_current != current_type or resolved_new != new_type)
+            and resolved_current.this in self.parameterized_type_defaults
+        ):
+            try:
+                return self.get_type_parameters(resolved_current) == self.get_type_parameters(
+                    resolved_new
+                )
+            except ValueError:
+                return False
+        return False
 
     def _is_compatible_type(self, current_type: exp.DataType, new_type: exp.DataType) -> bool:
         resolved_current = self._resolve_type_alias(current_type)
@@ -448,6 +473,13 @@ class SchemaDiffer(PydanticModel):
             new_params = self.get_type_parameters(new_type)
 
             if len(current_params) != len(new_params):
+                return False
+
+            if (
+                current_type.this in self.fixed_scale_types
+                and len(current_params) >= 2
+                and current_params[1] != new_params[1]
+            ):
                 return False
 
             return all(new >= current for current, new in zip(current_params, new_params))
@@ -721,9 +753,7 @@ class SchemaDiffer(PydanticModel):
             _, new_type = _get_name_and_type(new_kwarg)
             _, current_type = _get_name_and_type(current_kwarg)
             columns = parent_columns + [TableAlterColumn.from_struct_kwarg(current_kwarg)]
-            if new_type == current_type or self._resolve_type_alias(
-                new_type
-            ) == self._resolve_type_alias(current_type):
+            if self._are_equivalent_types(current_type, new_type):
                 continue
             operations.extend(
                 self._alter_operation(
