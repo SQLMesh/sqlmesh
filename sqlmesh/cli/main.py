@@ -192,12 +192,7 @@ def cli(
             logger.exception("Failed to initialize SQLMesh context")
         raise
 
-    if (
-        load
-        and not context.models
-        and not restating
-        and not (ctx.invoked_subcommand == "render" and context.standalone_audits)
-    ):
+    if load and not context.models and not restating:
         raise click.ClickException(
             f"`{paths}` doesn't seem to have any models... cd into the proper directory or specify the path(s) with -p."
         )
@@ -310,7 +305,7 @@ Need help?
 @click.argument("model", required=False)
 @click.option(
     "--audit",
-    help="Render all invocations of this audit on MODEL, or a standalone audit without MODEL. Cannot be used with --expand.",
+    help="Render all invocations of this audit on MODEL, or a standalone audit without MODEL. Cannot be used with --expand or --use-project-index.",
 )
 @opt.start_time
 @opt.end_time
@@ -349,6 +344,8 @@ def render(
     if audit is not None:
         if expand:
             raise click.UsageError("--audit cannot be used with --expand.", ctx)
+        if use_project_index:
+            raise click.UsageError("--audit cannot be used with --use-project-index.", ctx)
         try:
             with redirect_stdout(sys.stderr):
                 queries = ctx.obj.render_audit(

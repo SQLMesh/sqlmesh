@@ -627,6 +627,55 @@ def test_render_audit_empty_render_keeps_audit_context(audit_render_context: Con
         context.render_audit("demo.orders", audit_name="empty_audit")
 
 
+def _write_render_audit_project(path: Path) -> None:
+    (path / "models").mkdir()
+    (path / "models" / "a.sql").write_text("MODEL (name demo.a, kind FULL);\nSELECT 1 AS id;")
+    (path / "models" / "b.sql").write_text(
+        "MODEL (name demo.b, kind FULL, audits (not_null(columns := (id))));\nSELECT 1 AS id;"
+    )
+    (path / "audits").mkdir()
+    (path / "audits" / "check_b.sql").write_text(
+        "AUDIT (name check_b, standalone TRUE);\nSELECT id FROM demo.b WHERE id < 0;"
+    )
+
+
+@pytest.mark.parametrize(
+    "model_name, audit_name, expected",
+    [
+        (
+            "demo.b",
+            "not_null",
+            'SELECT * FROM "memory"."demo"."b" AS "b" WHERE "id" IS NULL AND TRUE',
+        ),
+        (None, "check_b", 'SELECT "id" AS "id" FROM "memory"."demo"."b" AS "b" WHERE "id" < 0'),
+    ],
+)
+@pytest.mark.parametrize("scoped_render_first", [False, True])
+def test_render_audit_loads_project(
+    tmp_path: Path,
+    model_name: t.Optional[str],
+    audit_name: str,
+    expected: str,
+    scoped_render_first: bool,
+) -> None:
+    _write_render_audit_project(tmp_path)
+    config = Config(model_defaults=ModelDefaultsConfig(dialect="duckdb"))
+    if scoped_render_first:
+        # The first context builds the index so that the second one loads only demo.a.
+        Context(paths=tmp_path, config=config, load=False).render("demo.a", use_project_index=True)
+
+    context = Context(paths=tmp_path, config=config, load=False)
+    assert not context.models
+    if scoped_render_first:
+        context.render("demo.a", use_project_index=True)
+        assert set(context.models) == {'"memory"."demo"."a"'}
+
+    (query,) = context.render_audit(model_name, audit_name=audit_name)
+
+    assert query.sql(dialect="duckdb") == expected
+    assert {'"memory"."demo"."a"', '"memory"."demo"."b"'} <= set(context.models)
+
+
 @pytest.mark.slow
 def test_load_only_hydrates_remote_snapshots_missing_locally(sushi_context: Context) -> None:
     prod = sushi_context.state_reader.get_environment("prod")

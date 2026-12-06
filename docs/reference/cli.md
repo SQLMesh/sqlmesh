@@ -440,7 +440,7 @@ Usage: sqlmesh render [OPTIONS] [MODEL]
 Options:
   --audit TEXT                Render all invocations of this audit on MODEL,
                               or a standalone audit without MODEL. Cannot be
-                              used with --expand.
+                              used with --expand or --use-project-index.
   -s, --start TEXT            The start datetime of the interval for which
                               this command will be applied.
   -e, --end TEXT              The end datetime of the interval for which this

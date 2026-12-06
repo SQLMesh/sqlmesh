@@ -420,6 +420,7 @@ class GenericContext(BaseContext, t.Generic[C]):
         self._engine_adapter: t.Optional[EngineAdapter] = None
         self._linters: t.Dict[str, Linter] = {}
         self._loaded: bool = False
+        self._scoped_load: bool = False
         self._materializations_loaded: bool = False
         self._load_state: bool = load_state
         self._uncached_model_names: t.Set[str] = set()
@@ -817,6 +818,7 @@ class GenericContext(BaseContext, t.Generic[C]):
         )
 
         self._loaded = True
+        self._scoped_load = bool(use_project_index and (model_fqns or model_paths))
         self._materializations_loaded = True
         return self
 
@@ -1371,6 +1373,10 @@ class GenericContext(BaseContext, t.Generic[C]):
 
         Rendering can read column metadata, and user macros retain their normal execution behavior.
         """
+        if not self._loaded or self._scoped_load:
+            # Audits can reference any model, so a scoped load isn't enough.
+            self.load()
+
         audit_name = audit_name.lower()
         model = (
             self.get_model(model_or_snapshot, raise_if_missing=True)

@@ -2744,6 +2744,18 @@ def test_render_audit_unattached_custom_audit_requires_model(
     assert "Model-attached audits require MODEL" in result.stderr
 
 
+def test_render_audit_with_configured_project_index(runner: CliRunner, render_audit_project: Path):
+    with open(render_audit_project / "config.yaml", "a", encoding="utf-8") as f:
+        f.write("\nrender:\n  use_project_index: true\n")
+
+    result = runner.invoke(
+        cli,
+        ["--paths", str(render_audit_project), "render", "demo.orders", "--audit", "not_null"],
+    )
+    assert result.exit_code == 0, result.output
+    assert "-- Audit: not_null" in result.stdout
+
+
 @pytest.mark.parametrize(
     "arguments,message",
     [
@@ -2754,6 +2766,7 @@ def test_render_audit_unattached_custom_audit_requires_model(
         (["missing", "--audit", "minimum_id"], "Cannot find model"),
         (["demo.orders", "--audit", "minimum_id", "--expand", "True"], "--expand"),
         (["demo.orders", "--audit", "minimum_id", "--expand", "demo.orders"], "--expand"),
+        (["demo.orders", "--audit", "minimum_id", "--use-project-index"], "--use-project-index"),
     ],
 )
 def test_render_audit_errors(runner: CliRunner, render_audit_project: Path, arguments, message):
@@ -2793,10 +2806,16 @@ def test_render_audit_later_render_failure_has_no_output(
 def test_render_audit_later_serialization_failure_has_no_output(
     runner: CliRunner, render_audit_project: Path, mocker
 ):
-    query = exp.select("1")
     invalid_query = mocker.Mock(spec=exp.Query)
     invalid_query.sql.side_effect = ValueError("cannot serialize second invocation")
-    mocker.patch.object(Context, "render_audit", return_value=[query, invalid_query])
+    render_audit = Context.render_audit
+
+    def render_audit_with_invalid_query(self, *args, **kwargs):
+        return [render_audit(self, *args, **kwargs)[0], invalid_query]
+
+    mocker.patch.object(
+        Context, "render_audit", autospec=True, side_effect=render_audit_with_invalid_query
+    )
     result = runner.invoke(
         cli,
         [
