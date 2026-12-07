@@ -112,7 +112,9 @@ def test_validation_error_message_with_list_index_location() -> None:
     assert "Invalid field 'items.0.x'" in message
 
 
-@pytest.mark.parametrize("cron", ["@daily", "0 0 29 2 *", "0 0 31 4,5 *", "0 0 31 4 1"])
+@pytest.mark.parametrize(
+    "cron", ["@daily", "0 0 29 2 *", "0 0 31 4,5 *", "0 0 31 4 1", "0 * * * * 0 2025"]
+)
 def test_cron_validator_valid(cron: str) -> None:
     class Test(PydanticModel):
         cron: SQLGlotCron
