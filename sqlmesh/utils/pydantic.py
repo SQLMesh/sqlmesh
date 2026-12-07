@@ -324,7 +324,8 @@ def cron_validator(v: t.Any) -> str:
     try:
         # Search from a fixed start across croniter's whole year range (1970-2099), so the
         # result doesn't depend on the current time and schedules limited to past years stay valid.
-        cron = croniter(v, datetime(1970, 1, 1), max_years_between_matches=130)
+        # get_next() excludes the start, so begin one second before 1970.
+        cron = croniter(v, datetime(1969, 12, 31, 23, 59, 59), max_years_between_matches=130)
     except CroniterBadCronError:
         raise ValueError(f"Invalid cron expression '{v}'")
 
