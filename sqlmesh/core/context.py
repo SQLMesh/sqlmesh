@@ -1254,6 +1254,7 @@ class GenericContext(BaseContext, t.Generic[C]):
         end: t.Optional[TimeLike] = None,
         execution_time: t.Optional[TimeLike] = None,
         expand: t.Union[bool, t.Iterable[str]] = False,
+        use_project_index: t.Optional[bool] = None,
         **kwargs: t.Any,
     ) -> exp.Expr:
         """Renders a model's query, expanding macros with provided kwargs, and optionally expanding referenced models.
@@ -1266,11 +1267,31 @@ class GenericContext(BaseContext, t.Generic[C]):
             expand: Whether or not to use expand materialized models, defaults to False.
                 If True, all referenced models are expanded as raw queries.
                 If a list, only referenced models are expanded as raw queries.
+            use_project_index: Whether to use the persistent project index to load and
+                render only the target model and its transitive upstream dependencies. If
+                omitted, the value of ``render.use_project_index`` is used.
 
         Returns:
             The rendered expression.
         """
         execution_time = execution_time or now()
+        use_project_index = (
+            self.config.render.use_project_index if use_project_index is None else use_project_index
+        )
+
+        target_fqns = None
+        scope_missing = False
+        if use_project_index:
+            target_fqn = self._node_or_snapshot_to_fqn(model_or_snapshot)
+            target_fqns = {target_fqn}
+            # A previous scoped load may have left the project loaded without the target
+            # model or some of its upstream dependencies, so reload when anything is missing.
+            scope_missing = target_fqn not in self._models or any(
+                dependency not in self._models for dependency in self.dag.upstream(target_fqn)
+            )
+
+        if not self._loaded or scope_missing:
+            self.load(model_fqns=target_fqns, use_project_index=use_project_index)
 
         model = self.get_model(model_or_snapshot, raise_if_missing=True)
 
@@ -1300,7 +1321,19 @@ class GenericContext(BaseContext, t.Generic[C]):
             )
             return next(pandas_to_sql(t.cast(pd.DataFrame, df), model.columns_to_types))
 
-        snapshots = self.snapshots
+        if use_project_index:
+            # Only the target model and its transitive upstream dependencies can be referenced
+            # by the rendered query, so there is no need to create snapshots for the rest.
+            upstream_fqns = {model.fqn, *self.dag.upstream(model.fqn)}
+            upstream_models: UniqueKeyDict[str, Model] = UniqueKeyDict(
+                "models", {fqn: m for fqn, m in self._models.items() if fqn in upstream_fqns}
+            )
+            snapshots = self._snapshots(
+                upstream_models,
+                include_standalone_audits=False,
+            )
+        else:
+            snapshots = self.snapshots
         deployability_index = DeployabilityIndex.create(snapshots.values(), start=start)
 
         return model.render_query_or_raise(
@@ -1799,10 +1832,9 @@ class GenericContext(BaseContext, t.Generic[C]):
 
         expanded_restate_models = None
         if restate_models is not None:
-            # Restatements operate entirely against state. Build a dedicated
-            # selector over the union of local and environment models so that
-            # both name lookup and upstream expansion (e.g. ``-r '+model'``)
-            # reach dependencies that only exist in the target environment.
+            # Restatements operate entirely against state. Models can be selected by name from
+            # either the project or the target environment, but `+` follows the dependencies of
+            # the deployed models only.
             env_models_for_restate = model_selector._load_env_models(
                 environment,
                 fallback_env_name=create_from or c.PROD,
@@ -1812,7 +1844,7 @@ class GenericContext(BaseContext, t.Generic[C]):
             for fqn, model in {**env_models_for_restate, **self._models}.items():
                 restate_models_combined[fqn] = model
             restate_dag: DAG[str] = DAG()
-            for fqn, model in restate_models_combined.items():
+            for fqn, model in (env_models_for_restate or self._models).items():
                 restate_dag.add(fqn, model.depends_on)
             restate_selector = self._new_selector(models=restate_models_combined, dag=restate_dag)
             expanded_restate_models = restate_selector.expand_model_selections(restate_models)
@@ -3147,9 +3179,13 @@ class GenericContext(BaseContext, t.Generic[C]):
         return self.engine_adapter
 
     def _snapshots(
-        self, models_override: t.Optional[UniqueKeyDict[str, Model]] = None
+        self,
+        models_override: t.Optional[UniqueKeyDict[str, Model]] = None,
+        include_standalone_audits: bool = True,
     ) -> t.Dict[str, Snapshot]:
-        nodes = {**(models_override or self._models), **self._standalone_audits}
+        nodes: t.Dict[str, Node] = dict(models_override or self._models)
+        if include_standalone_audits:
+            nodes.update(self._standalone_audits)
         snapshots = self._nodes_to_snapshots(nodes)
         stored_snapshots = self.state_reader.get_snapshots(snapshots.values())
 
