@@ -1,5 +1,7 @@
 # type: ignore
 
+import threading
+import time
 import typing as t
 
 import pandas as pd  # noqa: TID253
@@ -9,9 +11,11 @@ from pytest_mock import MockerFixture
 from sqlglot import exp, parse_one
 
 from sqlmesh.core.engine_adapter import FabricEngineAdapter
+from sqlmesh.core.engine_adapter import fabric as fabric_module
 from sqlmesh.core.engine_adapter.fabric import FabricHttpClient
 from tests.core.engine_adapter import to_sql_calls
-from sqlmesh.core.engine_adapter.shared import DataObject, DataObjectType
+from sqlmesh.core.engine_adapter.shared import CatalogSupport, DataObject, DataObjectType
+from sqlmesh.utils.errors import SQLMeshError
 
 pytestmark = [pytest.mark.engine, pytest.mark.fabric]
 
@@ -19,6 +23,12 @@ pytestmark = [pytest.mark.engine, pytest.mark.fabric]
 @pytest.fixture
 def adapter(make_mocked_engine_adapter: t.Callable) -> FabricEngineAdapter:
     return make_mocked_engine_adapter(FabricEngineAdapter)
+
+
+@pytest.fixture(autouse=True)
+def _reset_last_warehouse_drop(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The timestamp is process-wide, so keep it from leaking between tests.
+    monkeypatch.setattr(fabric_module, "_last_warehouse_drop", None)
 
 
 @pytest.fixture
@@ -182,6 +192,308 @@ def test_default_catalog_after_non_default_catalog_reconnects(
     assert adapter.get_current_catalog() == "core"
 
 
+@pytest.mark.parametrize(
+    ("source_catalog", "target_catalog"),
+    [("default_catalog", "other_catalog"), ("other_catalog", "default_catalog")],
+)
+def test_set_current_catalog_rejects_reconnect_in_active_transaction(
+    make_mocked_engine_adapter: t.Callable,
+    source_catalog: str,
+    target_catalog: str,
+):
+    adapter = make_mocked_engine_adapter(FabricEngineAdapter, default_catalog="default_catalog")
+    adapter.set_current_catalog(source_catalog)
+    pool = adapter._connection_pool
+    connection = pool.get()
+    # The fixture reuses the same mock after the setup switch closes it.
+    connection.reset_mock()
+    # Use DB-API connection methods rather than the cursor mock's generated methods.
+    del adapter.cursor.commit
+    del adapter.cursor.rollback
+    connection.autocommit = False
+    catalog_state = (adapter._target_catalog, adapter._connected_catalog)
+
+    with pytest.raises(RuntimeError, match="abort transaction"):
+        with adapter.transaction():
+            adapter.execute("INSERT INTO db.tbl VALUES (1)")
+            with pytest.raises(
+                SQLMeshError, match=f"'{source_catalog}' to '{target_catalog}'.*active transaction"
+            ):
+                adapter.set_current_catalog(target_catalog)
+            assert pool.is_transaction_active
+            assert (adapter._target_catalog, adapter._connected_catalog) == catalog_state
+            raise RuntimeError("abort transaction")
+
+    connection.commit.assert_not_called()
+    connection.close.assert_not_called()
+    connection.rollback.assert_called_once_with()
+
+
+def test_set_current_catalog_switches_in_autocommit_transaction(mocker: MockerFixture):
+    # Each statement has already committed, so a switch cannot split a transaction.
+    connections: t.Dict[t.Optional[str], t.Any] = {}
+
+    def connect(target_catalog: t.Optional[str] = None) -> t.Any:
+        connections[target_catalog] = mocker.Mock(autocommit=True)
+        return connections[target_catalog]
+
+    adapter = FabricEngineAdapter(
+        mocker.Mock(side_effect=connect), default_catalog="default_catalog"
+    )
+
+    with adapter.transaction(catalog="other_catalog"):
+        adapter.set_current_catalog("third_catalog")
+        adapter.execute("SELECT 1")
+        assert adapter._resolved_catalog() == "third_catalog"
+
+    connections["other_catalog"].close.assert_called_once_with()
+    connections["other_catalog"].cursor.return_value.execute.assert_not_called()
+    connections["third_catalog"].cursor.return_value.execute.assert_called_once_with("SELECT 1")
+
+
+def test_catalog_scoped_transaction_closes_stale_source_without_committing(mocker: MockerFixture):
+    source = mocker.Mock()
+    del source.cursor.return_value.commit
+    source.commit.side_effect = RuntimeError("source connection lost")
+    destination = mocker.Mock()
+    connection_factory = mocker.Mock(side_effect=[source, destination])
+    adapter = FabricEngineAdapter(
+        connection_factory, default_catalog="default_catalog", pre_ping=True
+    )
+    assert adapter.cursor is source.cursor.return_value
+
+    with adapter.transaction(catalog="other_catalog"):
+        assert adapter.cursor is destination.cursor.return_value
+        assert adapter._connection_pool.is_transaction_active
+
+    connection_factory.assert_called_with(target_catalog="other_catalog")
+    source.commit.assert_not_called()
+    source.close.assert_called_once_with()
+    destination.cursor.return_value.execute.assert_called_once_with("SELECT 1")
+    destination.cursor.return_value.commit.assert_called_once_with()
+
+
+def test_catalog_scoped_transaction_reconnects_to_target_after_failed_ping(mocker: MockerFixture):
+    connection = mocker.Mock()
+    connection.cursor.return_value.execute.side_effect = RuntimeError("connection lost")
+    connection_factory = mocker.Mock(return_value=connection)
+    adapter = FabricEngineAdapter(
+        connection_factory, default_catalog="default_catalog", pre_ping=True
+    )
+
+    with adapter.transaction(catalog="other_catalog"):
+        connection_factory.assert_called_with(target_catalog="other_catalog")
+        assert adapter._target_catalog == adapter._connected_catalog == "other_catalog"
+
+    assert adapter._target_catalog is None
+    assert adapter._connected_catalog == "other_catalog"
+
+
+def test_catalog_scoped_transaction_restores_after_rollback(make_mocked_engine_adapter: t.Callable):
+    adapter = make_mocked_engine_adapter(FabricEngineAdapter, default_catalog="default_catalog")
+    adapter.set_current_catalog("other_catalog")
+    cursor = adapter.cursor
+
+    def check_rollback_catalog():
+        assert adapter._resolved_catalog() == "default_catalog"
+        assert adapter._connection_pool.is_transaction_active
+
+    cursor.rollback.side_effect = check_rollback_catalog
+    with pytest.raises(RuntimeError, match="abort transaction"):
+        with adapter.transaction(catalog="default_catalog"):
+            assert adapter._resolved_catalog() == "default_catalog"
+            raise RuntimeError("abort transaction")
+
+    cursor.rollback.assert_called_once_with()
+    assert adapter._target_catalog == adapter._connected_catalog == "other_catalog"
+
+
+@pytest.mark.parametrize("previous_catalog", [None, "other_catalog"])
+def test_catalog_scoped_transaction_discards_connection_after_failed_rollback(
+    mocker: MockerFixture, previous_catalog: t.Optional[str]
+):
+    source = mocker.Mock()
+    destination = mocker.Mock()
+    connection_factory = mocker.Mock(
+        side_effect=lambda target_catalog: destination
+        if target_catalog == "third_catalog"
+        else source
+    )
+    adapter = FabricEngineAdapter(connection_factory, default_catalog="default_catalog")
+    adapter.set_current_catalog(previous_catalog)
+    destination_cursor = destination.cursor.return_value
+    del destination_cursor.commit
+    del destination_cursor.rollback
+    destination.rollback.side_effect = RuntimeError("rollback failed")
+
+    with pytest.raises(RuntimeError, match="rollback failed"):
+        with adapter.transaction(catalog="third_catalog"):
+            adapter.execute("INSERT INTO db.tbl VALUES (1)")
+            raise RuntimeError("abort transaction")
+
+    destination_cursor.execute.assert_called_once_with("INSERT INTO db.tbl VALUES (1)")
+    destination.rollback.assert_called_once_with()
+    destination.commit.assert_not_called()
+    destination.close.assert_called_once_with()
+    assert adapter._target_catalog == previous_catalog
+    assert adapter._connection_pool.get() is source
+    connection_factory.assert_called_with(target_catalog=previous_catalog)
+
+
+def test_catalog_scoped_transaction_leaves_outer_connection_open_on_nested_error(
+    make_mocked_engine_adapter: t.Callable,
+):
+    adapter = make_mocked_engine_adapter(FabricEngineAdapter, default_catalog="default_catalog")
+    connection = adapter._connection_pool.get()
+    cursor = adapter.cursor
+
+    with adapter.transaction(catalog="default_catalog"):
+        with pytest.raises(RuntimeError, match="nested error"):
+            with adapter.transaction(catalog="default_catalog"):
+                raise RuntimeError("nested error")
+        assert adapter._connection_pool.is_transaction_active
+        connection.close.assert_not_called()
+        cursor.commit.assert_not_called()
+        cursor.rollback.assert_not_called()
+
+    cursor.commit.assert_called_once_with()
+
+
+def _scd_type_2_adapter(
+    mocker: MockerFixture,
+) -> t.Tuple[FabricEngineAdapter, t.Any, t.Dict[t.Optional[str], t.Any]]:
+    connections: t.Dict[t.Optional[str], t.Any] = {}
+
+    def connect(target_catalog: t.Optional[str] = None) -> t.Any:
+        return connections.setdefault(target_catalog, mocker.Mock(autocommit=False))
+
+    connection_factory = mocker.Mock(side_effect=connect)
+    adapter = FabricEngineAdapter(
+        connection_factory,
+        default_catalog="default_catalog",
+        catalog_support=CatalogSupport.REQUIRES_SET_CATALOG,
+    )
+    # An existing target makes the self-referencing SCD2 query copy it into a scratch table.
+    mocker.patch.object(
+        adapter,
+        "get_data_object",
+        return_value=DataObject(schema="sqlmesh__db", name="history", type=DataObjectType.TABLE),
+    )
+    return adapter, connection_factory, connections
+
+
+def _scd_type_2_by_column(adapter: FabricEngineAdapter, table_name: str) -> None:
+    adapter.scd_type_2_by_column(
+        table_name,
+        exp.select("id", "status").from_("db.source"),
+        unique_key=[exp.column("id")],
+        valid_from_col=exp.column("valid_from"),
+        valid_to_col=exp.column("valid_to"),
+        execution_time="2026-12-03",
+        check_columns=[exp.column("status")],
+        target_columns_to_types={
+            "id": exp.DataType.build("INT"),
+            "status": exp.DataType.build("INT"),
+            "valid_from": exp.DataType.build("DATETIME2(6)", dialect="fabric"),
+            "valid_to": exp.DataType.build("DATETIME2(6)", dialect="fabric"),
+        },
+    )
+
+
+@pytest.mark.parametrize("in_transaction", [True, False])
+@pytest.mark.parametrize("catalog", ["default_catalog", "other_catalog"])
+def test_scd_type_2_scratch_table_stays_in_target_catalog(
+    mocker: MockerFixture, catalog: str, in_transaction: bool
+):
+    adapter, connection_factory, connections = _scd_type_2_adapter(mocker)
+    table_name = f"{catalog}.sqlmesh__db.history"
+    target_catalog = None if catalog == "default_catalog" else catalog
+
+    if in_transaction:
+        with adapter.transaction(catalog=catalog):
+            _scd_type_2_by_column(adapter, table_name)
+    else:
+        _scd_type_2_by_column(adapter, table_name)
+
+    # Outside a transaction, the public switch may first open an idle default connection
+    # to commit it. No SQL may run on any connection other than the target warehouse.
+    assert connection_factory.call_args == mocker.call(target_catalog=target_catalog)
+    for connection_catalog, other_connection in connections.items():
+        if connection_catalog != target_catalog:
+            other_connection.cursor.return_value.execute.assert_not_called()
+    connection = connections[target_catalog]
+    connection.close.assert_not_called()
+    cursor = connection.cursor.return_value
+    cursor.rollback.assert_not_called()
+    sql = "\n".join(call.args[0] for call in cursor.execute.call_args_list)
+    scratch_table = f"[{catalog}].[sqlmesh__db].[__temp_history_"
+    assert f"SELECT * INTO {scratch_table}" in sql
+    assert f"FROM {scratch_table}" in sql
+
+
+def test_explicit_cross_catalog_temp_table_is_rejected_in_transaction(mocker: MockerFixture):
+    adapter, connection_factory, connections = _scd_type_2_adapter(mocker)
+
+    with pytest.raises(
+        SQLMeshError, match="from 'other_catalog' to 'default_catalog'.*active transaction"
+    ):
+        with adapter.transaction(catalog="other_catalog"):
+            with adapter.temp_table(
+                exp.select("1 AS id"), name="default_catalog.sqlmesh__db.history"
+            ):
+                pytest.fail("The cross-catalog temp table should not be created")
+
+    connection_factory.assert_called_once_with(target_catalog="other_catalog")
+    cursor = connections["other_catalog"].cursor.return_value
+    cursor.commit.assert_not_called()
+    cursor.rollback.assert_called_once_with()
+
+
+def test_temp_table_without_selected_catalog_uses_default_catalog(mocker: MockerFixture):
+    adapter, _, connections = _scd_type_2_adapter(mocker)
+    # A lookup restores the default lazily, leaving the connection on other_catalog.
+    adapter.set_current_catalog("other_catalog")
+    other_catalog_cursor = adapter.cursor
+    adapter.set_current_catalog(None)
+
+    with adapter.temp_table(exp.select("1 AS id"), name="sqlmesh_temp.diff") as table:
+        assert table.catalog == "default_catalog"
+
+    other_catalog_cursor.execute.assert_not_called()
+    sql = "\n".join(
+        call.args[0] for call in connections[None].cursor.return_value.execute.call_args_list
+    )
+    assert "SELECT * INTO [default_catalog].[sqlmesh_temp].[__temp_diff_" in sql
+
+
+def test_temp_table_reconnects_to_selected_catalog_after_failed_ping(mocker: MockerFixture):
+    opened: t.List[t.Tuple[t.Optional[str], t.Any]] = []
+
+    def connect(target_catalog: t.Optional[str] = None) -> t.Any:
+        connection = mocker.Mock(autocommit=False)
+        if target_catalog == "other_catalog" and all(c != "other_catalog" for c, _ in opened):
+            connection.cursor.return_value.execute.side_effect = RuntimeError("connection lost")
+        opened.append((target_catalog, connection))
+        return connection
+
+    adapter = FabricEngineAdapter(
+        mocker.Mock(side_effect=connect),
+        default_catalog="default_catalog",
+        catalog_support=CatalogSupport.REQUIRES_SET_CATALOG,
+        pre_ping=True,
+    )
+    adapter.set_current_catalog("other_catalog")
+
+    with adapter.temp_table(exp.select("1 AS id"), name="sqlmesh_temp.diff") as table:
+        assert table.catalog == "other_catalog"
+
+    catalog, connection = opened[-1]
+    assert catalog == "other_catalog"
+    sql = "\n".join(call.args[0] for call in connection.cursor.return_value.execute.call_args_list)
+    assert "SELECT * INTO [other_catalog].[sqlmesh_temp].[__temp_diff_" in sql
+    connection.cursor.return_value.commit.assert_called_once_with()
+
+
 def test_repeated_same_catalog_reuses_connection(
     make_mocked_engine_adapter: t.Callable,
     mocker: MockerFixture,
@@ -196,7 +508,10 @@ def test_repeated_same_catalog_reuses_connection(
     adapter.cursor.fetchone.return_value = (1,)
 
     adapter.table_exists("planning.db.table")
-    adapter.table_exists("planning.db.table")
+    with adapter.transaction():
+        adapter.table_exists("planning.db.table")
+        assert adapter._connection_pool.is_transaction_active
+        assert adapter._target_catalog is None
 
     # Only the very first switch (None→planning) should close.
     # The restore to neutral keeps the connection alive and the second
@@ -732,3 +1047,389 @@ def test_drop_data_object_default_catalog_reconnects_when_connected_elsewhere(
     assert adapter.get_current_catalog() == "planning"
     assert close.call_count == 2
     assert "DROP VIEW IF EXISTS [dbo].[v];" in to_sql_calls(adapter)
+
+
+@pytest.mark.parametrize("restore_to_default", [False, True])
+def test_drop_catalog_closes_connections_held_by_other_threads(
+    make_mocked_engine_adapter: t.Callable,
+    mocker: MockerFixture,
+    restore_to_default: bool,
+):
+    """Another thread's connection or target on the dropped warehouse must not survive."""
+    adapter = make_mocked_engine_adapter(
+        FabricEngineAdapter,
+        default_catalog="core",
+        database="core",
+        multithreaded=True,
+    )
+    pool = adapter._connection_pool
+
+    def worker() -> None:
+        pool.get()
+        adapter.set_current_catalog("core__dev")
+        if restore_to_default:
+            # Lazy restore: target goes back to default, connection stays on core__dev.
+            adapter.set_current_catalog(None)
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+    assert "core__dev" in pool.get_all_attributes("connected_catalog")
+
+    # The calling thread is on the default catalog and does not reference core__dev.
+    assert adapter._connected_catalog is None
+    assert adapter.get_current_catalog() == "core"
+
+    api_client = mocker.MagicMock()
+    pool.set_attribute("api_client", api_client)
+    adapter._drop_catalog(exp.to_identifier("core__dev"))
+
+    api_client.delete_warehouse.assert_called_once_with("core__dev")
+    assert "core__dev" not in pool.get_all_attributes("connected_catalog")
+    assert "core__dev" not in pool.get_all_attributes("target_catalog")
+
+
+def test_drop_catalog_keeps_connections_when_unreferenced(
+    make_mocked_engine_adapter: t.Callable,
+    mocker: MockerFixture,
+):
+    adapter = make_mocked_engine_adapter(
+        FabricEngineAdapter,
+        default_catalog="core",
+        database="core",
+        multithreaded=True,
+    )
+    pool = adapter._connection_pool
+
+    def worker() -> None:
+        pool.get()
+        adapter.set_current_catalog("planning")
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+
+    pool.set_attribute("api_client", mocker.MagicMock())
+    close_all_spy = mocker.spy(pool, "close_all")
+
+    adapter._drop_catalog(exp.to_identifier("core__dev"))
+
+    close_all_spy.assert_not_called()
+    assert "planning" in pool.get_all_attributes("connected_catalog")
+
+
+def test_drop_catalog_clears_target_only_state_of_other_threads(mocker: MockerFixture):
+    """A dead thread whose target names the dropped warehouse must not leak into new connections."""
+    targets: t.List[t.Optional[str]] = []
+
+    def factory(*args: t.Any, **kwargs: t.Any) -> t.Any:
+        targets.append(kwargs.get("target_catalog"))
+        return mocker.NonCallableMock()
+
+    adapter = FabricEngineAdapter(
+        factory,
+        dialect="fabric",
+        default_catalog="core",
+        database="core",
+        multithreaded=True,
+    )
+    pool = adapter._connection_pool
+
+    def worker() -> None:
+        # Switching closes this thread's connection and leaves only the target set.
+        adapter.set_current_catalog("core__dev")
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+    assert "core__dev" in pool.get_all_attributes("target_catalog")
+
+    pool.set_attribute("api_client", mocker.MagicMock())
+    adapter._drop_catalog(exp.to_identifier("core__dev"))
+
+    assert "core__dev" not in pool.get_all_attributes("target_catalog")
+    assert "core__dev" not in pool.get_all_attributes("connected_catalog")
+
+    targets.clear()
+    pool.get()
+    assert targets == [None]
+
+
+def test_drop_catalog_of_default_warehouse_closes_for_fresh_thread(
+    make_mocked_engine_adapter: t.Callable,
+    mocker: MockerFixture,
+):
+    adapter = make_mocked_engine_adapter(
+        FabricEngineAdapter,
+        default_catalog="core",
+        database="core",
+        multithreaded=True,
+    )
+    pool = adapter._connection_pool
+    pool.set_attribute("api_client", mocker.MagicMock())
+    close_all_spy = mocker.spy(pool, "close_all")
+
+    adapter._drop_catalog(exp.to_identifier("core"))
+
+    assert close_all_spy.call_count == 1
+
+
+def test_drop_catalog_closes_when_thread_state_cannot_be_inspected(
+    make_mocked_engine_adapter: t.Callable,
+    mocker: MockerFixture,
+):
+    adapter = make_mocked_engine_adapter(
+        FabricEngineAdapter,
+        default_catalog="core",
+        database="core",
+        multithreaded=True,
+    )
+    pool = adapter._connection_pool
+    pool.set_attribute("api_client", mocker.MagicMock())
+    mocker.patch.object(
+        pool, "get_all_attributes", side_effect=RuntimeError("dictionary changed size")
+    )
+    close_all_spy = mocker.spy(pool, "close_all")
+
+    adapter._drop_catalog(exp.to_identifier("core__dev"))
+
+    assert close_all_spy.call_count == 1
+
+
+def test_connection_factory_failure_logs_target_warehouse(caplog: pytest.LogCaptureFixture):
+    def factory(*args: t.Any, **kwargs: t.Any) -> t.Any:
+        raise RuntimeError("boom")
+
+    adapter = FabricEngineAdapter(
+        factory, dialect="fabric", default_catalog="core", database="core"
+    )
+    adapter._target_catalog = "core__dev"
+
+    with caplog.at_level("WARNING"), pytest.raises(RuntimeError, match="boom"):
+        adapter._connection_pool.get()
+
+    assert "core__dev" in caplog.text
+
+
+LOGIN_REJECTED = RuntimeError(
+    "('28000', '[28000] [Microsoft][ODBC Driver 18 for SQL Server][SQL Server]Could not login "
+    "because the authentication failed. (18456) (SQLDriverConnect)')"
+)
+
+
+def _adapter_with_factory(factory: t.Callable) -> FabricEngineAdapter:
+    return FabricEngineAdapter(factory, dialect="fabric", default_catalog="core", database="core")
+
+
+def _drop_warehouse(client: FabricHttpClient, mocker: MockerFixture) -> None:
+    client.session.get.return_value = _warehouses_response(mocker, ("core__dev", "id"))
+    client.session.delete.return_value = _delete_response(mocker, 200)
+    client.delete_warehouse("core__dev")
+
+
+def test_login_rejection_is_retried_after_recent_drop_from_another_adapter(
+    fabric_http_client: FabricHttpClient,
+    mocker: MockerFixture,
+):
+    sleep = mocker.patch("time.sleep")
+    _drop_warehouse(fabric_http_client, mocker)
+    factory = mocker.MagicMock(side_effect=[LOGIN_REJECTED, LOGIN_REJECTED, "connection"])
+    adapter = _adapter_with_factory(factory)
+
+    assert adapter._connection_pool.get() == "connection"
+    assert factory.call_count == 3
+    assert sleep.call_count == 2
+
+
+def test_login_rejection_is_not_retried_without_recent_drop(mocker: MockerFixture):
+    sleep = mocker.patch("time.sleep")
+    factory = mocker.MagicMock(side_effect=LOGIN_REJECTED)
+    adapter = _adapter_with_factory(factory)
+
+    with pytest.raises(RuntimeError, match="18456"):
+        adapter._connection_pool.get()
+
+    assert factory.call_count == 1
+    sleep.assert_not_called()
+
+
+def test_login_rejection_is_not_retried_after_drop_expires(
+    fabric_http_client: FabricHttpClient, mocker: MockerFixture
+):
+    mocker.patch("time.sleep")
+    _drop_warehouse(fabric_http_client, mocker)
+    mocker.patch("time.monotonic", return_value=time.monotonic() + 3600)
+    factory = mocker.MagicMock(side_effect=LOGIN_REJECTED)
+    adapter = _adapter_with_factory(factory)
+
+    with pytest.raises(RuntimeError, match="18456"):
+        adapter._connection_pool.get()
+
+    assert factory.call_count == 1
+
+
+def test_other_connection_errors_are_not_retried_after_drop(
+    fabric_http_client: FabricHttpClient, mocker: MockerFixture
+):
+    sleep = mocker.patch("time.sleep")
+    _drop_warehouse(fabric_http_client, mocker)
+    factory = mocker.MagicMock(side_effect=RuntimeError("network unreachable"))
+    adapter = _adapter_with_factory(factory)
+
+    with pytest.raises(RuntimeError, match="network unreachable"):
+        adapter._connection_pool.get()
+
+    assert factory.call_count == 1
+    sleep.assert_not_called()
+
+
+def test_login_rejection_is_retried_after_dropped_warehouse_is_recreated(
+    fabric_http_client: FabricHttpClient, mocker: MockerFixture
+):
+    mocker.patch("time.sleep")
+    _drop_warehouse(fabric_http_client, mocker)
+    factory = mocker.MagicMock(side_effect=[LOGIN_REJECTED, "connection"])
+    adapter = _adapter_with_factory(factory)
+    adapter._connection_pool.set_attribute("api_client", mocker.MagicMock())
+    adapter._create_catalog(exp.to_identifier("core__dev"))
+
+    assert adapter._connection_pool.get() == "connection"
+    assert factory.call_count == 2
+
+
+def test_login_rejection_is_not_retried_when_there_was_no_warehouse_to_drop(
+    fabric_http_client: FabricHttpClient, mocker: MockerFixture
+):
+    fabric_http_client.session.get.return_value = _warehouses_response(mocker)
+    fabric_http_client.delete_warehouse("core__dev")
+    factory = mocker.MagicMock(side_effect=LOGIN_REJECTED)
+    adapter = _adapter_with_factory(factory)
+
+    with pytest.raises(RuntimeError, match="18456"):
+        adapter._connection_pool.get()
+
+    assert factory.call_count == 1
+
+
+def test_login_rejection_is_raised_when_retries_run_out(
+    fabric_http_client: FabricHttpClient, mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+):
+    mocker.patch("time.sleep")
+    _drop_warehouse(fabric_http_client, mocker)
+    factory = mocker.MagicMock(side_effect=LOGIN_REJECTED)
+    adapter = _adapter_with_factory(factory)
+    adapter._target_catalog = "other"
+
+    with caplog.at_level("WARNING"), pytest.raises(RuntimeError) as exc_info:
+        adapter._connection_pool.get()
+
+    assert exc_info.value is LOGIN_REJECTED
+    assert factory.call_count > 1
+    assert "other" in caplog.text
+
+
+def _warehouses_response(mocker: MockerFixture, *warehouses: t.Tuple[str, str]) -> t.Any:
+    resp = mocker.MagicMock()
+    resp.json.return_value = {"value": [{"displayName": n, "id": i} for n, i in warehouses]}
+    return resp
+
+
+def _delete_response(mocker: MockerFixture, status_code: int) -> t.Any:
+    resp = mocker.MagicMock()
+    resp.status_code = status_code
+    if status_code >= 400:
+        resp.raise_for_status.side_effect = requests.HTTPError(response=resp)
+    return resp
+
+
+def test_delete_warehouse_tries_every_id_with_the_name(
+    fabric_http_client: FabricHttpClient, mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+) -> None:
+    mocker.patch("time.sleep")
+    session = fabric_http_client.session
+    session.get.return_value = _warehouses_response(mocker, ("wh", "stale-id"), ("wh", "new-id"))
+    session.delete.side_effect = [_delete_response(mocker, 404), _delete_response(mocker, 200)]
+
+    with caplog.at_level("INFO"):
+        fabric_http_client.delete_warehouse("wh")
+
+    assert [c.args[0].rsplit("/", 1)[1] for c in session.delete.call_args_list] == [
+        "stale-id",
+        "new-id",
+    ]
+    assert "Successfully deleted Fabric warehouse: wh" in caplog.text
+    assert "200" in caplog.text
+
+
+def test_delete_warehouse_relists_when_only_stale_id_is_listed(
+    fabric_http_client: FabricHttpClient, mocker: MockerFixture
+) -> None:
+    sleep = mocker.patch("time.sleep")
+    session = fabric_http_client.session
+    session.get.side_effect = [
+        _warehouses_response(mocker, ("wh", "stale-id")),
+        _warehouses_response(mocker),
+        _warehouses_response(mocker, ("wh", "new-id")),
+    ]
+    session.delete.side_effect = [_delete_response(mocker, 404), _delete_response(mocker, 202)]
+
+    fabric_http_client.delete_warehouse("wh")
+
+    assert session.delete.call_count == 2
+    assert session.delete.call_args.args[0].endswith("/new-id")
+    assert sleep.call_count == 2
+
+
+def test_delete_warehouse_succeeds_when_name_stays_absent_after_404(
+    fabric_http_client: FabricHttpClient, mocker: MockerFixture
+) -> None:
+    mocker.patch("time.sleep")
+    session = fabric_http_client.session
+    session.get.side_effect = [
+        _warehouses_response(mocker, ("wh", "stale-id")),
+        *[_warehouses_response(mocker)] * (fabric_module._DELETE_ATTEMPTS - 1),
+    ]
+    session.delete.return_value = _delete_response(mocker, 404)
+
+    fabric_http_client.delete_warehouse("wh")
+
+    assert session.delete.call_count == 1
+
+
+def test_delete_warehouse_raises_naming_warehouse_when_never_resolved(
+    fabric_http_client: FabricHttpClient, mocker: MockerFixture
+) -> None:
+    mocker.patch("time.sleep")
+    session = fabric_http_client.session
+    session.get.return_value = _warehouses_response(mocker, ("wh", "stale-id"))
+    session.delete.return_value = _delete_response(mocker, 404)
+
+    with pytest.raises(SQLMeshError, match="wh"):
+        fabric_http_client.delete_warehouse("wh")
+
+
+def test_delete_warehouse_non_404_error_raises_immediately(
+    fabric_http_client: FabricHttpClient, mocker: MockerFixture
+) -> None:
+    sleep = mocker.patch("time.sleep")
+    session = fabric_http_client.session
+    session.get.return_value = _warehouses_response(mocker, ("wh", "id-1"), ("wh", "id-2"))
+    session.delete.return_value = _delete_response(mocker, 500)
+
+    with pytest.raises(requests.HTTPError):
+        fabric_http_client.delete_warehouse("wh")
+
+    assert session.delete.call_count == 1
+    sleep.assert_not_called()
+
+
+def test_delete_warehouse_missing_name_respects_if_exists(
+    fabric_http_client: FabricHttpClient, mocker: MockerFixture
+) -> None:
+    fabric_http_client.session.get.return_value = _warehouses_response(mocker, ("other", "id"))
+
+    fabric_http_client.delete_warehouse("wh")
+    with pytest.raises(SQLMeshError):
+        fabric_http_client.delete_warehouse("wh", if_exists=False)
+
+    fabric_http_client.session.delete.assert_not_called()
