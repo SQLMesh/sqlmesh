@@ -151,7 +151,6 @@ class Scheduler:
         end_override_per_model: t.Optional[t.Dict[str, datetime]] = None,
         ignore_cron: bool = False,
         end_bounded: bool = False,
-        audit_only: bool = False,
         selected_snapshots: t.Optional[t.Set[str]] = None,
     ) -> SnapshotToIntervals:
         """Find the largest contiguous date interval parameters based only on what is missing.
@@ -885,7 +884,6 @@ class Scheduler:
             end_override_per_model=end_override_per_model,
             ignore_cron=ignore_cron,
             end_bounded=end_bounded,
-            audit_only=audit_only,
             selected_snapshots=selected_snapshots,
         )
         if not merged_intervals:
@@ -1063,7 +1061,6 @@ def merged_missing_intervals(
     end_override_per_model: t.Optional[t.Dict[str, datetime]] = None,
     ignore_cron: bool = False,
     end_bounded: bool = False,
-    audit_only: bool = False,
 ) -> SnapshotToIntervals:
     """Find the largest contiguous date interval parameters based only on what is missing.
 
@@ -1103,7 +1100,7 @@ def merged_missing_intervals(
         end_bounded=end_bounded,
     )
 
-    if snapshots and not audit_only:
+    if snapshots:
         snapshots_to_intervals = {
             snapshot: interval
             for snapshot, interval in snapshots_to_intervals.items()
