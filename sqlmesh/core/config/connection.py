@@ -60,6 +60,7 @@ FORBIDDEN_STATE_SYNC_ENGINES = {
     # Nullable types are problematic
     "clickhouse",
     "starrocks",
+    "doris",
     # Db2 rejects table names starting with underscore (_versions, _snapshots,
     # _environments, _intervals). Use a separate state_connection (e.g., DuckDB).
     "db2",
@@ -2643,6 +2644,79 @@ class StarRocksConnectionConfig(ConnectionConfig):
     @property
     def _engine_adapter(self) -> t.Type[EngineAdapter]:
         return engine_adapter.StarRocksEngineAdapter
+
+    @property
+    def _connection_factory(self) -> t.Callable:
+        from pymysql import connect
+
+        return connect
+
+
+class DorisConnectionConfig(ConnectionConfig):
+    """
+    Configuration for Apache Doris using MySQL protocol (PyMySQL).
+
+    Args:
+        host: The hostname of the Doris FE node.
+        user: The username to use for authentication.
+        password: The password to use for authentication. Default is empty string.
+        port: The query port number of the Doris FE node. Default is 9030.
+        database: The optional database name.
+        charset: The optional character set.
+        collation: The optional collation.
+        ssl_disabled: Whether to disable SSL connection.
+        connect_timeout: Connection timeout in seconds. Default is 10.
+        concurrent_tasks: The maximum number of tasks that can use this connection concurrently.
+        register_comments: Whether or not to register model comments with the SQL engine.
+        local_infile: Whether or not to allow local file access.
+        pre_ping: Whether or not to pre-ping the connection before starting a new transaction.
+    """
+
+    host: str
+    user: str
+    password: str = ""
+    port: t.Optional[int] = 9030
+    database: t.Optional[str] = None
+    charset: t.Optional[str] = None
+    collation: t.Optional[str] = None
+    ssl_disabled: t.Optional[bool] = None
+    connect_timeout: t.Optional[int] = 10
+
+    concurrent_tasks: int = 4
+    register_comments: bool = True
+    local_infile: bool = False
+    pre_ping: bool = True
+
+    type_: t.Literal["doris"] = Field(alias="type", default="doris")
+    DIALECT: t.ClassVar[t.Literal["doris"]] = "doris"
+    DISPLAY_NAME: t.ClassVar[t.Literal["Apache Doris"]] = "Apache Doris"
+    DISPLAY_ORDER: t.ClassVar[t.Literal[20]] = 20
+
+    _engine_import_validator = _get_engine_import_validator("pymysql", "doris")
+
+    @property
+    def _static_connection_kwargs(self) -> t.Dict[str, t.Any]:
+        return {"autocommit": True}
+
+    @property
+    def _connection_kwargs_keys(self) -> t.Set[str]:
+        connection_keys = {"host", "user", "password"}
+        for field in (
+            "port",
+            "database",
+            "charset",
+            "collation",
+            "ssl_disabled",
+            "connect_timeout",
+            "local_infile",
+        ):
+            if getattr(self, field) is not None:
+                connection_keys.add(field)
+        return connection_keys
+
+    @property
+    def _engine_adapter(self) -> t.Type[EngineAdapter]:
+        return engine_adapter.DorisEngineAdapter
 
     @property
     def _connection_factory(self) -> t.Callable:
