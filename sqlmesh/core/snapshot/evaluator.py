@@ -29,6 +29,12 @@ import sys
 from collections import defaultdict
 from contextlib import contextmanager
 from functools import reduce
+from sqlmesh.core.execution_observation import (
+    action,
+    observe_snapshot,
+    update_execution,
+    execution_context_factory,
+)
 
 from sqlglot import exp, select
 from sqlglot.executor import execute
@@ -329,6 +335,7 @@ class SnapshotEvaluator:
                     on_complete=on_complete,
                 ),
                 self.ddl_concurrent_tasks,
+                context_factory=execution_context_factory(),
             )
 
     def demote(
@@ -357,6 +364,7 @@ class SnapshotEvaluator:
                     table_mapping=table_mapping,
                 ),
                 self.ddl_concurrent_tasks,
+                context_factory=execution_context_factory(),
             )
 
     def create(
@@ -467,6 +475,7 @@ class SnapshotEvaluator:
                     on_complete=on_complete,
                 ),
                 self.ddl_concurrent_tasks,
+                context_factory=execution_context_factory(),
                 raise_on_error=False,
             )
             if errors:
@@ -514,6 +523,7 @@ class SnapshotEvaluator:
                     deployability_index,
                 ),
                 self.ddl_concurrent_tasks,
+                context_factory=execution_context_factory(),
             )
 
     def cleanup(
@@ -558,6 +568,7 @@ class SnapshotEvaluator:
                     on_complete,
                 ),
                 self.ddl_concurrent_tasks,
+                context_factory=execution_context_factory(),
                 reverse_order=True,
                 raise_on_error=False,
             )
@@ -636,8 +647,11 @@ class SnapshotEvaluator:
                 # so that we can fall back to the audit's setting, which we override to blocking: False
                 audit = audit.model_copy(update={"blocking": False})
 
-            results.append(
-                self._audit(
+            # Observe before calling _audit: query exceptions need a terminal
+            # event even when no AuditResult exists. Preserve completed audits
+            # before later aggregate handling or WAP publication can fail.
+            with action("audit", "audit", audit_name=audit.name) as observation:
+                audit_result = self._audit(
                     audit=audit,
                     audit_args=audit_args,
                     snapshot=snapshot,
@@ -648,7 +662,9 @@ class SnapshotEvaluator:
                     deployability_index=deployability_index,
                     **kwargs,
                 )
-            )
+                if observation is not None:
+                    observation["audit_result"] = audit_result
+            results.append(audit_result)
 
         if wap_id is not None:
             logger.info(
@@ -778,7 +794,17 @@ class SnapshotEvaluator:
         )
 
         with (
-            adapter.transaction(),
+            # The first batch may create via CTAS instead of create_snapshot.
+            # Observe the materialization, including its transaction exit, so
+            # lazy creation is not missing from physical-layer history.
+            action(
+                "physical",
+                "materialize",
+                target=target_table_name,
+                creating=not target_table_exists,
+                snapshot=snapshot,
+            ),
+            adapter.transaction(catalog=exp.to_table(target_table_name).catalog or None),
             adapter.session(snapshot.model.render_session_properties(**render_statements_kwargs)),
         ):
             evaluation_strategy.run_pre_statements(
@@ -866,6 +892,7 @@ class SnapshotEvaluator:
 
         return wap_id
 
+    @observe_snapshot("physical", "create")
     def create_snapshot(
         self,
         snapshot: Snapshot,
@@ -889,6 +916,9 @@ class SnapshotEvaluator:
             return
 
         logger.info("Creating a physical table for snapshot %s", snapshot.snapshot_id)
+        is_table_deployable = deployability_index.is_deployable(snapshot)
+        target_table_name = snapshot.table_name(is_deployable=is_table_deployable)
+        update_execution(target=target_table_name)
 
         adapter = self.get_adapter(snapshot.model.gateway)
         create_render_kwargs: t.Dict[str, t.Any] = dict(
@@ -904,7 +934,7 @@ class SnapshotEvaluator:
         )
 
         with (
-            adapter.transaction(),
+            adapter.transaction(catalog=exp.to_table(target_table_name).catalog or None),
             adapter.session(snapshot.model.render_session_properties(**create_render_kwargs)),
         ):
             rendered_physical_properties = snapshot.model.render_physical_properties(
@@ -923,10 +953,9 @@ class SnapshotEvaluator:
                     run_pre_post_statements=True,
                 )
             else:
-                is_table_deployable = deployability_index.is_deployable(snapshot)
                 self._execute_create(
                     snapshot=snapshot,
-                    table_name=snapshot.table_name(is_deployable=is_table_deployable),
+                    table_name=target_table_name,
                     is_table_deployable=is_table_deployable,
                     deployability_index=deployability_index,
                     create_render_kwargs=create_render_kwargs,
@@ -1124,6 +1153,7 @@ class SnapshotEvaluator:
             adapter.drop_table(target_table_name)
             raise
 
+    @observe_snapshot("physical", "schema_migration")
     def _migrate_snapshot(
         self,
         snapshot: Snapshot,
@@ -1145,6 +1175,7 @@ class SnapshotEvaluator:
             deployability_index=deployability_index,
         )
         target_table_name = snapshot.table_name()
+        update_execution(target=target_table_name, existed=target_data_object is not None)
 
         evaluation_strategy = _evaluation_strategy(snapshot, adapter)
         evaluation_strategy.run_pre_statements(
@@ -1152,7 +1183,7 @@ class SnapshotEvaluator:
         )
 
         with (
-            adapter.transaction(),
+            adapter.transaction(catalog=exp.to_table(target_table_name).catalog or None),
             adapter.session(snapshot.model.render_session_properties(**render_kwargs)),
         ):
             table_exists = target_data_object is not None
@@ -1180,7 +1211,7 @@ class SnapshotEvaluator:
             else:
                 self._execute_create(
                     snapshot=snapshot,
-                    table_name=snapshot.table_name(is_deployable=True),
+                    table_name=target_table_name,
                     is_table_deployable=True,
                     deployability_index=deployability_index,
                     create_render_kwargs=render_kwargs,
@@ -1253,6 +1284,7 @@ class SnapshotEvaluator:
             if snapshot.is_materialized:
                 adapter.drop_table(tmp_table_name)
 
+    @observe_snapshot("virtual", "promote")
     def _promote_snapshot(
         self,
         snapshot: Snapshot,
@@ -1277,6 +1309,7 @@ class SnapshotEvaluator:
         view_name = snapshot.qualified_view_name.for_environment(
             environment_naming_info, dialect=adapter.dialect
         )
+        update_execution(target=view_name, source_table=table_name)
         render_kwargs: t.Dict[str, t.Any] = dict(
             start=start,
             end=end,
@@ -1288,7 +1321,7 @@ class SnapshotEvaluator:
         )
 
         with (
-            adapter.transaction(),
+            adapter.transaction(catalog=exp.to_table(view_name).catalog or None),
             adapter.session(snapshot.model.render_session_properties(**render_kwargs)),
         ):
             _evaluation_strategy(snapshot, adapter).promote(
@@ -1308,6 +1341,7 @@ class SnapshotEvaluator:
         if on_complete is not None:
             on_complete(snapshot)
 
+    @observe_snapshot("virtual", "demote")
     def _demote_snapshot(
         self,
         snapshot: Snapshot,
@@ -1327,8 +1361,9 @@ class SnapshotEvaluator:
         view_name = snapshot.qualified_view_name.for_environment(
             environment_naming_info, dialect=adapter.dialect
         )
+        update_execution(target=view_name)
         with (
-            adapter.transaction(),
+            adapter.transaction(catalog=exp.to_table(view_name).catalog or None),
             adapter.session(
                 snapshot.model.render_session_properties(
                     engine_adapter=adapter,
@@ -1477,6 +1512,7 @@ class SnapshotEvaluator:
                 list(unique_schemas),
                 lambda item: _create_schema(item[0], item[1], item[2]),
                 self.ddl_concurrent_tasks,
+                context_factory=execution_context_factory(),
             )
 
     def get_adapter(self, gateway: t.Optional[str] = None) -> EngineAdapter:
@@ -1651,6 +1687,7 @@ class SnapshotEvaluator:
                         schema=s, object_names=tables_by_schema.get(s), gateway=gateway
                     ),
                     self.ddl_concurrent_tasks,
+                    context_factory=execution_context_factory(),
                 )
 
                 for schema, objs in zip(schema_list, results):

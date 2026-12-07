@@ -810,6 +810,8 @@ def test_insert_overwrite_by_time_partition(ctx_query_and_df: TestContext):
     table = ctx.table("test_table")
     if ctx.dialect == "bigquery":
         partitioned_by = ["DATE(ds)"]
+    elif ctx.dialect == "doris":
+        partitioned_by = None
     else:
         partitioned_by = ctx.partitioned_by  # type: ignore
     ctx.engine_adapter.create_table(
@@ -905,6 +907,8 @@ def test_insert_overwrite_by_time_partition_source_columns(ctx_query_and_df: Tes
     table = ctx.table("test_table")
     if ctx.dialect == "bigquery":
         partitioned_by = ["DATE(ds)"]
+    elif ctx.dialect == "doris":
+        partitioned_by = None
     else:
         partitioned_by = ctx.partitioned_by  # type: ignore
     ctx.engine_adapter.create_table(
@@ -2025,6 +2029,12 @@ def test_sushi(
             "example uses cross-engine incremental/SCD models without a StarRocks primary_key, so "
             "this end-to-end test does not apply to StarRocks"
         )
+    if ctx.dialect == "doris":
+        pytest.skip(
+            "Doris requires incremental models to use a UNIQUE KEY table; the shared sushi "
+            "example uses cross-engine incremental models without a Doris unique_key, so this "
+            "end-to-end test does not apply to Doris"
+        )
     if ctx.dialect == "db2":
         pytest.skip(
             "Db2 does not support CREATE SCHEMA IF NOT EXISTS (SQL0104N). The test_sushi "
@@ -2439,6 +2449,12 @@ def test_init_project(ctx: TestContext, tmp_path: pathlib.Path):
             "project's incremental_model has no StarRocks primary_key, so this cross-engine test "
             "does not apply to StarRocks"
         )
+    if ctx.dialect == "doris":
+        pytest.skip(
+            "Doris requires incremental models to use a UNIQUE KEY table; the default example "
+            "project's incremental_model has no Doris unique_key, so this cross-engine test "
+            "does not apply to Doris"
+        )
 
     schema_name = ctx.add_test_suffix(TEST_SCHEMA)
     state_schema = ctx.add_test_suffix("sqlmesh_state")
@@ -2684,6 +2700,7 @@ def test_dialects(ctx: TestContext):
                 "spark": pd.Timestamp("2020-01-01 00:00:00"),
                 "databricks": pd.Timestamp("2020-01-01 00:00:00"),
                 "starrocks": pd.Timestamp("2020-01-01 00:00:00"),
+                "doris": pd.Timestamp("2020-01-01 00:00:00"),
             },
         ),
         (
@@ -3248,6 +3265,8 @@ def test_value_normalization(
             pytest.skip("Trino on Hive doesn't support TIMESTAMP WITH TIME ZONE fields")
         if ctx.dialect == "fabric":
             pytest.skip("Fabric doesn't support TIMESTAMP WITH TIME ZONE fields")
+        if ctx.dialect == "doris":
+            pytest.skip("Doris v1 maps TIMESTAMPTZ to naive DATETIME on sqlglot 30.8")
 
     if not isinstance(ctx.engine_adapter, RowDiffMixin):
         pytest.skip(
@@ -3258,7 +3277,7 @@ def test_value_normalization(
 
     # resolve dialect-specific types
     if column_type in (DATA_TYPE.DATETIME, DATA_TYPE.TIMESTAMP, DATA_TYPE.TIMESTAMPTZ):
-        if ctx.dialect in ("mysql", "trino"):
+        if ctx.dialect in ("mysql", "trino", "doris"):
             # MySQL needs DATETIME(6) instead of DATETIME or subseconds will be truncated.
             # It also needs TIMESTAMP(6) as the column type for CREATE TABLE or the truncation will occur
             full_column_type = exp.DataType.build(
@@ -3283,8 +3302,7 @@ def test_value_normalization(
         exp.to_table(ctx.table("test_value_normalization")), dialect=ctx.dialect
     )
     columns_to_types_normalized = {
-        normalize_identifiers(k, dialect=ctx.dialect).sql(dialect=ctx.dialect): v
-        for k, v in columns_to_types.items()
+        normalize_identifiers(k, dialect=ctx.dialect).name: v for k, v in columns_to_types.items()
     }
 
     ctx.engine_adapter.create_table(
@@ -3403,24 +3421,28 @@ def test_table_diff_grain_check_multiple_keys(ctx: TestContext):
 
     columns_to_types = {
         "key1": exp.DataType.build("int"),
-        "key2": exp.DataType.build("varchar"),
+        # text is VARCHAR(MAX) in T-SQL, where a plain VARCHAR column only holds one character
+        "key2": exp.DataType.build("text"),
         "value": exp.DataType.build("varchar"),
     }
 
     ctx.engine_adapter.create_table(src_table, columns_to_types)
     ctx.engine_adapter.create_table(target_table, columns_to_types)
 
+    # The key2 values only differ after the 30th character, so they collide if the
+    # join key truncates them (CAST(x AS VARCHAR) in T-SQL keeps 30 characters)
+    prefix = "a_key_part_longer_than_30_chars_"
     src_data = [
-        (1, 1, 1),
-        (7, 4, 2),
-        (None, 3, 3),
+        (1, f"{prefix}1", 1),
+        (7, f"{prefix}4", 2),
+        (None, f"{prefix}3", 3),
         (None, None, 3),
-        (1, 2, 2),
+        (1, f"{prefix}2", 2),
         (4, None, 3),
-        (2, 3, 2),
+        (2, f"{prefix}3", 2),
     ]
 
-    target_data = src_data + [(1, 6, 1), (1, 5, 3), (None, 2, 3)]
+    target_data = src_data + [(1, f"{prefix}6", 1), (1, f"{prefix}5", 3), (None, f"{prefix}2", 3)]
 
     ctx.engine_adapter.insert_append(
         src_table, next(select_from_values(src_data, columns_to_types)), columns_to_types
@@ -3796,6 +3818,12 @@ def test_janitor(
             "StarRocks requires incremental models to use a PRIMARY KEY table; the example project "
             "used here has an incremental_model without a StarRocks primary_key, so this "
             "cross-engine test does not apply to StarRocks"
+        )
+    if ctx.dialect == "doris":
+        pytest.skip(
+            "Doris requires incremental models to use a UNIQUE KEY table; the example project "
+            "used here has an incremental_model without a Doris unique_key, so this "
+            "cross-engine test does not apply to Doris"
         )
 
     schema = ctx.schema()  # catalog.schema
