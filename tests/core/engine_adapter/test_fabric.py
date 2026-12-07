@@ -14,7 +14,7 @@ from sqlmesh.core.engine_adapter import FabricEngineAdapter
 from sqlmesh.core.engine_adapter import fabric as fabric_module
 from sqlmesh.core.engine_adapter.fabric import FabricHttpClient
 from tests.core.engine_adapter import to_sql_calls
-from sqlmesh.core.engine_adapter.shared import DataObject, DataObjectType
+from sqlmesh.core.engine_adapter.shared import CatalogSupport, DataObject, DataObjectType
 from sqlmesh.utils.errors import SQLMeshError
 
 pytestmark = [pytest.mark.engine, pytest.mark.fabric]
@@ -192,6 +192,308 @@ def test_default_catalog_after_non_default_catalog_reconnects(
     assert adapter.get_current_catalog() == "core"
 
 
+@pytest.mark.parametrize(
+    ("source_catalog", "target_catalog"),
+    [("default_catalog", "other_catalog"), ("other_catalog", "default_catalog")],
+)
+def test_set_current_catalog_rejects_reconnect_in_active_transaction(
+    make_mocked_engine_adapter: t.Callable,
+    source_catalog: str,
+    target_catalog: str,
+):
+    adapter = make_mocked_engine_adapter(FabricEngineAdapter, default_catalog="default_catalog")
+    adapter.set_current_catalog(source_catalog)
+    pool = adapter._connection_pool
+    connection = pool.get()
+    # The fixture reuses the same mock after the setup switch closes it.
+    connection.reset_mock()
+    # Use DB-API connection methods rather than the cursor mock's generated methods.
+    del adapter.cursor.commit
+    del adapter.cursor.rollback
+    connection.autocommit = False
+    catalog_state = (adapter._target_catalog, adapter._connected_catalog)
+
+    with pytest.raises(RuntimeError, match="abort transaction"):
+        with adapter.transaction():
+            adapter.execute("INSERT INTO db.tbl VALUES (1)")
+            with pytest.raises(
+                SQLMeshError, match=f"'{source_catalog}' to '{target_catalog}'.*active transaction"
+            ):
+                adapter.set_current_catalog(target_catalog)
+            assert pool.is_transaction_active
+            assert (adapter._target_catalog, adapter._connected_catalog) == catalog_state
+            raise RuntimeError("abort transaction")
+
+    connection.commit.assert_not_called()
+    connection.close.assert_not_called()
+    connection.rollback.assert_called_once_with()
+
+
+def test_set_current_catalog_switches_in_autocommit_transaction(mocker: MockerFixture):
+    # Each statement has already committed, so a switch cannot split a transaction.
+    connections: t.Dict[t.Optional[str], t.Any] = {}
+
+    def connect(target_catalog: t.Optional[str] = None) -> t.Any:
+        connections[target_catalog] = mocker.Mock(autocommit=True)
+        return connections[target_catalog]
+
+    adapter = FabricEngineAdapter(
+        mocker.Mock(side_effect=connect), default_catalog="default_catalog"
+    )
+
+    with adapter.transaction(catalog="other_catalog"):
+        adapter.set_current_catalog("third_catalog")
+        adapter.execute("SELECT 1")
+        assert adapter._resolved_catalog() == "third_catalog"
+
+    connections["other_catalog"].close.assert_called_once_with()
+    connections["other_catalog"].cursor.return_value.execute.assert_not_called()
+    connections["third_catalog"].cursor.return_value.execute.assert_called_once_with("SELECT 1")
+
+
+def test_catalog_scoped_transaction_closes_stale_source_without_committing(mocker: MockerFixture):
+    source = mocker.Mock()
+    del source.cursor.return_value.commit
+    source.commit.side_effect = RuntimeError("source connection lost")
+    destination = mocker.Mock()
+    connection_factory = mocker.Mock(side_effect=[source, destination])
+    adapter = FabricEngineAdapter(
+        connection_factory, default_catalog="default_catalog", pre_ping=True
+    )
+    assert adapter.cursor is source.cursor.return_value
+
+    with adapter.transaction(catalog="other_catalog"):
+        assert adapter.cursor is destination.cursor.return_value
+        assert adapter._connection_pool.is_transaction_active
+
+    connection_factory.assert_called_with(target_catalog="other_catalog")
+    source.commit.assert_not_called()
+    source.close.assert_called_once_with()
+    destination.cursor.return_value.execute.assert_called_once_with("SELECT 1")
+    destination.cursor.return_value.commit.assert_called_once_with()
+
+
+def test_catalog_scoped_transaction_reconnects_to_target_after_failed_ping(mocker: MockerFixture):
+    connection = mocker.Mock()
+    connection.cursor.return_value.execute.side_effect = RuntimeError("connection lost")
+    connection_factory = mocker.Mock(return_value=connection)
+    adapter = FabricEngineAdapter(
+        connection_factory, default_catalog="default_catalog", pre_ping=True
+    )
+
+    with adapter.transaction(catalog="other_catalog"):
+        connection_factory.assert_called_with(target_catalog="other_catalog")
+        assert adapter._target_catalog == adapter._connected_catalog == "other_catalog"
+
+    assert adapter._target_catalog is None
+    assert adapter._connected_catalog == "other_catalog"
+
+
+def test_catalog_scoped_transaction_restores_after_rollback(make_mocked_engine_adapter: t.Callable):
+    adapter = make_mocked_engine_adapter(FabricEngineAdapter, default_catalog="default_catalog")
+    adapter.set_current_catalog("other_catalog")
+    cursor = adapter.cursor
+
+    def check_rollback_catalog():
+        assert adapter._resolved_catalog() == "default_catalog"
+        assert adapter._connection_pool.is_transaction_active
+
+    cursor.rollback.side_effect = check_rollback_catalog
+    with pytest.raises(RuntimeError, match="abort transaction"):
+        with adapter.transaction(catalog="default_catalog"):
+            assert adapter._resolved_catalog() == "default_catalog"
+            raise RuntimeError("abort transaction")
+
+    cursor.rollback.assert_called_once_with()
+    assert adapter._target_catalog == adapter._connected_catalog == "other_catalog"
+
+
+@pytest.mark.parametrize("previous_catalog", [None, "other_catalog"])
+def test_catalog_scoped_transaction_discards_connection_after_failed_rollback(
+    mocker: MockerFixture, previous_catalog: t.Optional[str]
+):
+    source = mocker.Mock()
+    destination = mocker.Mock()
+    connection_factory = mocker.Mock(
+        side_effect=lambda target_catalog: destination
+        if target_catalog == "third_catalog"
+        else source
+    )
+    adapter = FabricEngineAdapter(connection_factory, default_catalog="default_catalog")
+    adapter.set_current_catalog(previous_catalog)
+    destination_cursor = destination.cursor.return_value
+    del destination_cursor.commit
+    del destination_cursor.rollback
+    destination.rollback.side_effect = RuntimeError("rollback failed")
+
+    with pytest.raises(RuntimeError, match="rollback failed"):
+        with adapter.transaction(catalog="third_catalog"):
+            adapter.execute("INSERT INTO db.tbl VALUES (1)")
+            raise RuntimeError("abort transaction")
+
+    destination_cursor.execute.assert_called_once_with("INSERT INTO db.tbl VALUES (1)")
+    destination.rollback.assert_called_once_with()
+    destination.commit.assert_not_called()
+    destination.close.assert_called_once_with()
+    assert adapter._target_catalog == previous_catalog
+    assert adapter._connection_pool.get() is source
+    connection_factory.assert_called_with(target_catalog=previous_catalog)
+
+
+def test_catalog_scoped_transaction_leaves_outer_connection_open_on_nested_error(
+    make_mocked_engine_adapter: t.Callable,
+):
+    adapter = make_mocked_engine_adapter(FabricEngineAdapter, default_catalog="default_catalog")
+    connection = adapter._connection_pool.get()
+    cursor = adapter.cursor
+
+    with adapter.transaction(catalog="default_catalog"):
+        with pytest.raises(RuntimeError, match="nested error"):
+            with adapter.transaction(catalog="default_catalog"):
+                raise RuntimeError("nested error")
+        assert adapter._connection_pool.is_transaction_active
+        connection.close.assert_not_called()
+        cursor.commit.assert_not_called()
+        cursor.rollback.assert_not_called()
+
+    cursor.commit.assert_called_once_with()
+
+
+def _scd_type_2_adapter(
+    mocker: MockerFixture,
+) -> t.Tuple[FabricEngineAdapter, t.Any, t.Dict[t.Optional[str], t.Any]]:
+    connections: t.Dict[t.Optional[str], t.Any] = {}
+
+    def connect(target_catalog: t.Optional[str] = None) -> t.Any:
+        return connections.setdefault(target_catalog, mocker.Mock(autocommit=False))
+
+    connection_factory = mocker.Mock(side_effect=connect)
+    adapter = FabricEngineAdapter(
+        connection_factory,
+        default_catalog="default_catalog",
+        catalog_support=CatalogSupport.REQUIRES_SET_CATALOG,
+    )
+    # An existing target makes the self-referencing SCD2 query copy it into a scratch table.
+    mocker.patch.object(
+        adapter,
+        "get_data_object",
+        return_value=DataObject(schema="sqlmesh__db", name="history", type=DataObjectType.TABLE),
+    )
+    return adapter, connection_factory, connections
+
+
+def _scd_type_2_by_column(adapter: FabricEngineAdapter, table_name: str) -> None:
+    adapter.scd_type_2_by_column(
+        table_name,
+        exp.select("id", "status").from_("db.source"),
+        unique_key=[exp.column("id")],
+        valid_from_col=exp.column("valid_from"),
+        valid_to_col=exp.column("valid_to"),
+        execution_time="2026-12-03",
+        check_columns=[exp.column("status")],
+        target_columns_to_types={
+            "id": exp.DataType.build("INT"),
+            "status": exp.DataType.build("INT"),
+            "valid_from": exp.DataType.build("DATETIME2(6)", dialect="fabric"),
+            "valid_to": exp.DataType.build("DATETIME2(6)", dialect="fabric"),
+        },
+    )
+
+
+@pytest.mark.parametrize("in_transaction", [True, False])
+@pytest.mark.parametrize("catalog", ["default_catalog", "other_catalog"])
+def test_scd_type_2_scratch_table_stays_in_target_catalog(
+    mocker: MockerFixture, catalog: str, in_transaction: bool
+):
+    adapter, connection_factory, connections = _scd_type_2_adapter(mocker)
+    table_name = f"{catalog}.sqlmesh__db.history"
+    target_catalog = None if catalog == "default_catalog" else catalog
+
+    if in_transaction:
+        with adapter.transaction(catalog=catalog):
+            _scd_type_2_by_column(adapter, table_name)
+    else:
+        _scd_type_2_by_column(adapter, table_name)
+
+    # Outside a transaction, the public switch may first open an idle default connection
+    # to commit it. No SQL may run on any connection other than the target warehouse.
+    assert connection_factory.call_args == mocker.call(target_catalog=target_catalog)
+    for connection_catalog, other_connection in connections.items():
+        if connection_catalog != target_catalog:
+            other_connection.cursor.return_value.execute.assert_not_called()
+    connection = connections[target_catalog]
+    connection.close.assert_not_called()
+    cursor = connection.cursor.return_value
+    cursor.rollback.assert_not_called()
+    sql = "\n".join(call.args[0] for call in cursor.execute.call_args_list)
+    scratch_table = f"[{catalog}].[sqlmesh__db].[__temp_history_"
+    assert f"SELECT * INTO {scratch_table}" in sql
+    assert f"FROM {scratch_table}" in sql
+
+
+def test_explicit_cross_catalog_temp_table_is_rejected_in_transaction(mocker: MockerFixture):
+    adapter, connection_factory, connections = _scd_type_2_adapter(mocker)
+
+    with pytest.raises(
+        SQLMeshError, match="from 'other_catalog' to 'default_catalog'.*active transaction"
+    ):
+        with adapter.transaction(catalog="other_catalog"):
+            with adapter.temp_table(
+                exp.select("1 AS id"), name="default_catalog.sqlmesh__db.history"
+            ):
+                pytest.fail("The cross-catalog temp table should not be created")
+
+    connection_factory.assert_called_once_with(target_catalog="other_catalog")
+    cursor = connections["other_catalog"].cursor.return_value
+    cursor.commit.assert_not_called()
+    cursor.rollback.assert_called_once_with()
+
+
+def test_temp_table_without_selected_catalog_uses_default_catalog(mocker: MockerFixture):
+    adapter, _, connections = _scd_type_2_adapter(mocker)
+    # A lookup restores the default lazily, leaving the connection on other_catalog.
+    adapter.set_current_catalog("other_catalog")
+    other_catalog_cursor = adapter.cursor
+    adapter.set_current_catalog(None)
+
+    with adapter.temp_table(exp.select("1 AS id"), name="sqlmesh_temp.diff") as table:
+        assert table.catalog == "default_catalog"
+
+    other_catalog_cursor.execute.assert_not_called()
+    sql = "\n".join(
+        call.args[0] for call in connections[None].cursor.return_value.execute.call_args_list
+    )
+    assert "SELECT * INTO [default_catalog].[sqlmesh_temp].[__temp_diff_" in sql
+
+
+def test_temp_table_reconnects_to_selected_catalog_after_failed_ping(mocker: MockerFixture):
+    opened: t.List[t.Tuple[t.Optional[str], t.Any]] = []
+
+    def connect(target_catalog: t.Optional[str] = None) -> t.Any:
+        connection = mocker.Mock(autocommit=False)
+        if target_catalog == "other_catalog" and all(c != "other_catalog" for c, _ in opened):
+            connection.cursor.return_value.execute.side_effect = RuntimeError("connection lost")
+        opened.append((target_catalog, connection))
+        return connection
+
+    adapter = FabricEngineAdapter(
+        mocker.Mock(side_effect=connect),
+        default_catalog="default_catalog",
+        catalog_support=CatalogSupport.REQUIRES_SET_CATALOG,
+        pre_ping=True,
+    )
+    adapter.set_current_catalog("other_catalog")
+
+    with adapter.temp_table(exp.select("1 AS id"), name="sqlmesh_temp.diff") as table:
+        assert table.catalog == "other_catalog"
+
+    catalog, connection = opened[-1]
+    assert catalog == "other_catalog"
+    sql = "\n".join(call.args[0] for call in connection.cursor.return_value.execute.call_args_list)
+    assert "SELECT * INTO [other_catalog].[sqlmesh_temp].[__temp_diff_" in sql
+    connection.cursor.return_value.commit.assert_called_once_with()
+
+
 def test_repeated_same_catalog_reuses_connection(
     make_mocked_engine_adapter: t.Callable,
     mocker: MockerFixture,
@@ -206,7 +508,10 @@ def test_repeated_same_catalog_reuses_connection(
     adapter.cursor.fetchone.return_value = (1,)
 
     adapter.table_exists("planning.db.table")
-    adapter.table_exists("planning.db.table")
+    with adapter.transaction():
+        adapter.table_exists("planning.db.table")
+        assert adapter._connection_pool.is_transaction_active
+        assert adapter._target_catalog is None
 
     # Only the very first switch (None→planning) should close.
     # The restore to neutral keeps the connection alive and the second
