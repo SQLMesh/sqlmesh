@@ -7,7 +7,14 @@ import requests
 import time
 from functools import cached_property
 from sqlglot import exp
-from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_result
+from tenacity import (
+    Retrying,
+    retry,
+    retry_if_exception,
+    retry_if_result,
+    stop_after_attempt,
+    wait_exponential,
+)
 from sqlmesh.core.engine_adapter.mssql import MSSQLEngineAdapter
 from sqlmesh.core.dialect import to_schema
 from sqlmesh.core.engine_adapter.shared import (
@@ -26,6 +33,23 @@ logger = logging.getLogger(__name__)
 if t.TYPE_CHECKING:
     from sqlmesh.core._typing import TableName
     from sqlmesh.core.engine_adapter._typing import QueryOrDF
+
+
+# time.monotonic() of the last warehouse deletion by any adapter in this process.
+_last_warehouse_drop: t.Optional[float] = None
+# Fabric rejects new logins to other warehouses for a short while after a delete.
+_LOGIN_RETRY_WINDOW_SECONDS = 120
+_DELETE_ATTEMPTS = 5
+_DELETE_RETRY_WAIT_SECONDS = 5
+
+
+def _login_retryable(error: BaseException) -> bool:
+    # Match on text, since pyodbc and mssql-python raise different exception classes.
+    return (
+        "18456" in str(error)
+        and _last_warehouse_drop is not None
+        and time.monotonic() - _last_warehouse_drop < _LOGIN_RETRY_WINDOW_SECONDS
+    )
 
 
 class FabricEngineAdapter(MSSQLEngineAdapter):
@@ -50,9 +74,30 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
         if not isinstance(connection_factory_or_pool, ConnectionPool):
             original_connection_factory = connection_factory_or_pool
 
-            connection_factory_or_pool = lambda *args, **kwargs: original_connection_factory(
-                target_catalog=self._target_catalog, *args, **kwargs
-            )
+            def connection_factory(*args: t.Any, **kwargs: t.Any) -> t.Any:
+                target_catalog = self._target_catalog
+                try:
+                    # Retries only apply right after this process dropped a warehouse,
+                    # so bad credentials still fail on the first attempt. Keep the total wait
+                    # short (about 30 seconds), because the pool holds its lock meanwhile.
+                    for attempt in Retrying(
+                        retry=retry_if_exception(_login_retryable),
+                        wait=wait_exponential(multiplier=2, max=15),
+                        stop=stop_after_attempt(5),
+                        reraise=True,
+                    ):
+                        with attempt:
+                            return original_connection_factory(
+                                target_catalog=target_catalog, *args, **kwargs
+                            )
+                except Exception:
+                    logger.warning(
+                        "Failed to create Fabric connection to warehouse '%s'",
+                        self._catalog_state_label(target_catalog),
+                    )
+                    raise
+
+            connection_factory_or_pool = connection_factory
 
         super().__init__(connection_factory_or_pool, *args, **kwargs)
 
@@ -148,16 +193,42 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
         self.api_client.delete_warehouse(warehouse_name)
 
         # Close all connections if any thread may be using the dropped warehouse.
-        # We must check both the logical target and the physical connection catalog
-        # (falling back to the configured default when either is neutral) because
         # Fabric validates the DATABASE= connection argument and raises
         # 'Authentication Failed' when it points at a non-existent warehouse.
+        # A thread that switched to this warehouse and lazily restored keeps its
+        # connection open on it, and a thread's logical target can still name it.
+        # Both are thread-local, so inspect the attributes of every thread, not
+        # only the calling one. Neutral values fall back to the configured default.
+        # The calling thread's current catalog is also checked because a thread with
+        # no attributes yet still resolves to the default warehouse.
+        # Closing resets every thread's catalog state, which is acceptable because
+        # warehouses are only dropped during janitor / environment cleanup.
         default_db = self._extra_config.get("database")
-        in_use = {
-            self.get_current_catalog() or default_db,
-            self._normalize_catalog(self._connected_catalog) or default_db,
-        }
-        if warehouse_name in in_use:
+        matched: t.List[str] = []
+        if self.get_current_catalog() == warehouse_name:
+            matched.append("current_catalog")
+        try:
+            for key in ("target_catalog", "connected_catalog"):
+                if any(
+                    (self._normalize_catalog(catalog) or default_db) == warehouse_name
+                    for catalog in self._connection_pool.get_all_attributes(key)
+                ):
+                    matched.append(key)
+        except RuntimeError:
+            # get_all_attributes iterates without a lock, so a thread starting up
+            # can resize the dict mid-iteration. Be conservative and close.
+            logger.info(
+                "Could not inspect all threads' catalog state; closing connections "
+                "after dropping Fabric warehouse '%s'",
+                warehouse_name,
+            )
+            matched.append("unknown")
+        if matched:
+            logger.info(
+                "Closing all connections after dropping Fabric warehouse '%s' (matched: %s)",
+                warehouse_name,
+                ", ".join(matched),
+            )
             self.close()
 
     def _get_current_catalog_for_set_catalog(self) -> t.Optional[str]:
@@ -574,36 +645,56 @@ class FabricHttpClient:
 
     def delete_warehouse(self, warehouse_name: str, if_exists: bool = True) -> None:
         """Drop a catalog (warehouse) in Microsoft Fabric via REST API."""
+        global _last_warehouse_drop
+
         logger.info(f"Deleting Fabric warehouse: {warehouse_name}")
 
-        # Get the warehouse ID by listing warehouses
         # TODO: handle continuationUri for pagination, ref: https://learn.microsoft.com/en-us/rest/api/fabric/warehouse/items/list-warehouses?tabs=HTTP#warehouses
-        response = self.session.get(self._endpoint_url("warehouses"))
-        response.raise_for_status()
+        # After a delete + re-create with the same name, the listing can hold the old
+        # (already deleted) id, so try every id and re-list until a DELETE is accepted.
+        # The new id can take a while to be listed, so one listing without the name
+        # doesn't prove that the warehouse is gone.
+        for attempt in range(_DELETE_ATTEMPTS):
+            if attempt > 0:
+                time.sleep(_DELETE_RETRY_WAIT_SECONDS)
 
-        warehouse_name_to_id = {
-            warehouse.get("displayName"): warehouse.get("id")
-            for warehouse in response.json().get("value", [])
-        }
+            response = self.session.get(self._endpoint_url("warehouses"))
+            response.raise_for_status()
+            warehouses = response.json().get("value", [])
+            warehouse_ids = [
+                w.get("id") for w in warehouses if w.get("displayName") == warehouse_name
+            ]
 
-        warehouse_id = warehouse_name_to_id.get(warehouse_name, None)
+            if not warehouse_ids and attempt == 0:
+                available = ", ".join(str(w.get("displayName")) for w in warehouses)
+                logger.warning(
+                    f"Fabric warehouse does not exist: {warehouse_name}\n(available warehouses: {available})"
+                )
+                if if_exists:
+                    return
 
-        if not warehouse_id:
-            logger.warning(
-                f"Fabric warehouse does not exist: {warehouse_name}\n(available warehouses: {', '.join(warehouse_name_to_id)})"
-            )
-            if if_exists:
+                raise SQLMeshError(
+                    f"Unable to delete Fabric warehouse {warehouse_name} as it doesnt exist"
+                )
+
+            for warehouse_id in warehouse_ids:
+                response = self.session.delete(self._endpoint_url(f"warehouses/{warehouse_id}"))
+                if response.status_code == 404:
+                    continue
+                response.raise_for_status()
+                _last_warehouse_drop = time.monotonic()
+                logger.info(
+                    f"Successfully deleted Fabric warehouse: {warehouse_name} (status: {response.status_code})"
+                )
                 return
 
-            raise SQLMeshError(
-                f"Unable to delete Fabric warehouse {warehouse_name} as it doesnt exist"
-            )
+        if not warehouse_ids:
+            logger.info(f"Fabric warehouse is already gone: {warehouse_name}")
+            return
 
-        # Delete the warehouse by ID
-        response = self.session.delete(self._endpoint_url(f"warehouses/{warehouse_id}"))
-        response.raise_for_status()
-
-        logger.info(f"Successfully deleted Fabric warehouse: {warehouse_name}")
+        raise SQLMeshError(
+            f"Unable to delete Fabric warehouse {warehouse_name}: Fabric kept returning 404 for its id"
+        )
 
     @cached_property
     def session(self) -> requests.Session:
