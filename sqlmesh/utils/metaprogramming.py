@@ -280,6 +280,18 @@ def normalize_source(obj: t.Any) -> str:
     return ast.unparse(root_node).strip()
 
 
+def _is_importable_builtin_function(obj: t.Any) -> bool:
+    """Checks if the object is a module-level function implemented in C, e.g. math.sqrt.
+
+    Bound methods of builtin objects (e.g. [].append) have the same type, but can't be imported.
+    """
+    if not isinstance(obj, types.BuiltinFunctionType) or not inspect.ismodule(obj.__self__):
+        return False
+
+    module = sys.modules.get(getattr(obj, "__module__", None) or "")
+    return getattr(module, obj.__name__, None) is obj
+
+
 def build_env(
     obj: t.Any,
     *,
@@ -329,6 +341,11 @@ def build_env(
                 # We only need to add the undecorated code of @macro() functions in env, which
                 # is accessible through the `__wrapped__` attribute added by functools.wraps
                 obj = obj.__wrapped__
+            elif _is_importable_builtin_function(obj):
+                # Functions implemented in C (e.g. math.sqrt) can't be walked, but they can be
+                # imported from their module like any other library function
+                env[name] = (obj, is_metadata)
+                return
             elif callable(obj) and not isinstance(obj, SERIALIZABLE_CALLABLES):
                 obj = getattr(obj, "__wrapped__", None)
                 name = getattr(obj, "__name__", "")
@@ -549,8 +566,10 @@ def serialize_env(env: t.Dict[str, t.Any], path: Path) -> t.Dict[str, Executable
                     is_metadata=is_metadata,
                 )
             else:
+                # The code refers to the object as `k`, e.g. `from json import dumps as to_json`
+                alias = f" as {k}" if name != k and k.isidentifier() else ""
                 serialized[k] = Executable(
-                    payload=f"from {_resolve_import_module(v, name)} import {name}",
+                    payload=f"from {_resolve_import_module(v, name)} import {name}{alias}",
                     kind=ExecutableKind.IMPORT,
                     is_metadata=is_metadata,
                 )
