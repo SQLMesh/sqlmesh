@@ -2941,8 +2941,27 @@ class NotebookMagicConsole(TerminalConsole):
         )
         self.missing_dates_output = widgets.Output()
         self.dynamic_options_after_categorization_output = widgets.VBox()
+        self._no_prompts = False
 
         self.dialect = dialect
+
+    def plan(
+        self,
+        plan_builder: PlanBuilder,
+        auto_apply: bool,
+        default_catalog: t.Optional[str],
+        no_diff: bool = False,
+        no_prompts: bool = False,
+    ) -> None:
+        # The category widgets redraw the remaining options when their value changes
+        self._no_prompts = no_prompts
+        super().plan(
+            plan_builder,
+            auto_apply,
+            default_catalog,
+            no_diff=no_diff,
+            no_prompts=no_prompts,
+        )
 
     def _show_missing_dates(self, plan: Plan, default_catalog: t.Optional[str]) -> None:
         self._add_to_dynamic_options(self.missing_dates_output)
@@ -3144,7 +3163,7 @@ class NotebookMagicConsole(TerminalConsole):
         def radio_button_selected(change: t.Dict[str, t.Any]) -> None:
             plan_builder.set_choice(snapshot, choices[change["owner"].index])
             self._show_options_after_categorization(
-                plan_builder, auto_apply, default_catalog, no_prompts=False
+                plan_builder, auto_apply, default_catalog, no_prompts=self._no_prompts
             )
 
         radio = widgets.RadioButtons(
