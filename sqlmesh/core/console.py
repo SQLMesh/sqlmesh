@@ -1885,7 +1885,6 @@ class TerminalConsole(Console):
             plan_builder,
             auto_apply,
             no_diff=no_diff,
-            no_prompts=no_prompts,
             default_catalog=default_catalog,
         )
 
@@ -2030,7 +2029,6 @@ class TerminalConsole(Console):
         plan_builder: PlanBuilder,
         auto_apply: bool,
         no_diff: bool,
-        no_prompts: bool,
         default_catalog: t.Optional[str],
     ) -> None:
         """Get the user's change category for the directly modified models."""
@@ -2103,10 +2101,9 @@ class TerminalConsole(Console):
                 indirect_tree = self._limit_model_names(indirect_tree, self.verbosity)
 
             self._print(tree)
-            if not no_prompts:
-                self._get_snapshot_change_category(
-                    snapshot, plan_builder, auto_apply, default_catalog
-                )
+            # The plan can't be applied without a category, so this prompt is
+            # shown even if the other prompts are disabled.
+            self._get_snapshot_change_category(snapshot, plan_builder, auto_apply, default_catalog)
 
     def _show_categorized_snapshots(self, plan: Plan, default_catalog: t.Optional[str]) -> None:
         context_diff = plan.context_diff

@@ -4135,19 +4135,21 @@ def test_prompt_if_uncategorized_snapshot(mocker: MockerFixture, tmp_path: Path)
         query_=ParsableSql(sql=new_incremental_model_query.sql(dialect=incremental_model.dialect)),
     )
 
-    mock_console = mocker.Mock()
-    spy_plan = mocker.spy(mock_console, "plan")
-    context.console = mock_console
+    console = TerminalConsole()
+    prompt_category = mocker.patch.object(console, "_get_snapshot_change_category")
+    prompt = mocker.patch.object(console, "_prompt")
+    mocker.patch.object(console, "_confirm", return_value=False)
+    context.console = console
 
     context.plan()
 
-    calls = spy_plan.mock_calls
-    assert len(calls) == 1
-
-    # Show that the presence of uncategorized snapshots forces no_prompts to
-    # False instead of respecting the default plan config value, which is True
-    assert calls[0].kwargs["no_prompts"] == False
+    # Show that the category of an uncategorized snapshot is prompted for even
+    # though the default plan config value of no_prompts is True, and that the
+    # other prompts remain disabled
     assert context.config.plan.no_prompts == True
+    assert prompt_category.call_count == 1
+    assert prompt_category.call_args.args[0].name == incremental_model.fqn
+    prompt.assert_not_called()
 
 
 def test_plan_skip_tests_and_test_changed_only(sushi_context: Context) -> None:

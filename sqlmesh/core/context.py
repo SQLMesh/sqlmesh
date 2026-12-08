@@ -1616,11 +1616,6 @@ class GenericContext(BaseContext, t.Generic[C]):
 
         self._warn_if_virtual_catalog_rematerialization(plan)
 
-        if no_auto_categorization or plan.uncategorized:
-            # Prompts are required if the auto categorization is disabled
-            # or if there are any uncategorized snapshots in the plan
-            no_prompts = False
-
         if explain:
             auto_apply = True
 
