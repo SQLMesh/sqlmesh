@@ -389,10 +389,11 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
 
     def _reset_connection_for_transaction(self, catalog: t.Optional[str]) -> None:
         # Closing the pool clears the catalog attributes used to open the next connection,
-        # so restore them. Without an explicit catalog, keep this thread's selected warehouse
+        # so restore them. Without an explicit catalog, keep the warehouse this thread's
+        # statements were hitting (which a lazy restore can leave different from the target)
         # rather than reconnecting to the default one.
         selected_catalog = self._normalize_catalog(
-            self._target_catalog if catalog is None else catalog
+            self._resolved_catalog() if catalog is None else catalog
         )
         super()._reset_connection_for_transaction(catalog)
         self._target_catalog = self._connected_catalog = selected_catalog

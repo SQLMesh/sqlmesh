@@ -348,6 +348,44 @@ def test_failed_ping_after_catalog_switch_reconnects_to_selected_catalog(mocker:
     assert adapter._target_catalog == "other_catalog"
 
 
+def _lazily_restored_adapter(mocker: MockerFixture) -> t.Tuple[FabricEngineAdapter, t.Any]:
+    """An autocommit-off adapter whose target is the default but whose open connection is on
+    other_catalog, with a pre-ping that fails once."""
+    connection_factory = mocker.Mock(side_effect=lambda target_catalog: mocker.Mock())
+    adapter = FabricEngineAdapter(
+        connection_factory, default_catalog="default_catalog", autocommit=False, pre_ping=True
+    )
+    adapter.set_current_catalog("other_catalog")
+    connection = adapter._connection_pool.get()
+    adapter.set_current_catalog(None)
+    assert adapter._target_catalog is None
+    assert adapter._connected_catalog == "other_catalog"
+    connection.cursor.return_value.execute.side_effect = RuntimeError("connection lost")
+    connection_factory.reset_mock()
+    return adapter, connection_factory
+
+
+def test_failed_ping_after_lazy_restore_reconnects_to_connected_catalog(mocker: MockerFixture):
+    adapter, connection_factory = _lazily_restored_adapter(mocker)
+
+    adapter.execute("SELECT 1")
+
+    assert connection_factory.call_args_list == [mocker.call(target_catalog="other_catalog")]
+    assert adapter._resolved_catalog() == "other_catalog"
+
+
+def test_catalog_call_after_failed_ping_in_lazily_restored_state_keeps_connection(
+    mocker: MockerFixture,
+):
+    adapter, connection_factory = _lazily_restored_adapter(mocker)
+
+    with adapter.transaction():
+        adapter.set_current_catalog("other_catalog")
+        adapter.execute("SELECT 2")
+
+    assert connection_factory.call_args_list == [mocker.call(target_catalog="other_catalog")]
+
+
 def test_failed_catalog_scoped_transaction_from_default_does_not_poison_catalog_state(
     mocker: MockerFixture,
 ):
