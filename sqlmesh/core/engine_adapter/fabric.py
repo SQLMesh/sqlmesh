@@ -59,7 +59,7 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
 
     DIALECT = "fabric"
     SUPPORTS_INDEXES = False
-    # Overridden per instance in __init__, since it depends on the connection's autocommit mode.
+    # Set per instance in __init__.
     SUPPORTS_TRANSACTIONS = False
     SUPPORTS_CREATE_DROP_CATALOG = True
     INSERT_OVERWRITE_STRATEGY = InsertOverwriteStrategy.DELETE_INSERT
@@ -390,7 +390,7 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
     def _reset_connection_for_transaction(self, catalog: t.Optional[str]) -> None:
         # Closing the pool clears the catalog attributes used to open the next connection,
         # so restore them. Without an explicit catalog, keep this thread's selected warehouse
-        # rather than silently reconnecting to the default one.
+        # rather than reconnecting to the default one.
         selected_catalog = self._normalize_catalog(
             self._target_catalog if catalog is None else catalog
         )
