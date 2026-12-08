@@ -12,6 +12,7 @@ import sys
 import textwrap
 import types
 import typing as t
+from abc import ABCMeta
 from dataclasses import dataclass
 from enum import Enum
 from numbers import Number
@@ -354,9 +355,20 @@ def build_env(
                 for base in obj.__bases__:
                     walk(base, base.__qualname__, is_metadata)
 
+                is_enum = issubclass(obj, Enum)
+                is_abc = isinstance(obj, ABCMeta)
+
                 for k, v in obj.__dict__.items():
                     # skip dunder methods bar __init__ as it might contain user defined logic with cross class references
                     if k.startswith("__") and k != "__init__":
+                        continue
+
+                    # skip what the enum and abc machinery adds to a class when it's defined, i.e. the enum
+                    # members, the names reserved by enum (e.g. _member_map_) and the abc caches (_abc_impl).
+                    # None of them can be serialized and they are created again when the class is hydrated
+                    if is_enum and (isinstance(v, obj) or (k.startswith("_") and k.endswith("_"))):
+                        continue
+                    if is_abc and k.startswith("_abc_"):
                         continue
 
                     # Traverse methods in a class to find global references

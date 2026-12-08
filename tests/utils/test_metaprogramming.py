@@ -1,7 +1,9 @@
 import ast
 import typing as t
+from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from tenacity import retry, stop_after_attempt
 
@@ -51,7 +53,7 @@ def test_print_exception(mocker: MockerFixture):
     except Exception as ex:
         print_exception(ex, test_env, out_mock)
 
-    expected_message = r"""  File ".*?.tests.utils.test_metaprogramming\.py", line 50, in test_print_exception
+    expected_message = r"""  File ".*?.tests.utils.test_metaprogramming\.py", line 52, in test_print_exception
     eval\("test_fun\(\)", env\).*
 
   File '/test/path.py' \(or imported file\), line 2, in test_fun
@@ -518,6 +520,99 @@ def test_serialize_env_with_enum_import_appearing_in_two_functions() -> None:
     }
 
     assert serialized_env == expected_env
+
+
+class Color(Enum):
+    RED = "red"
+    BLUE = "blue"
+
+
+def enum_func() -> str:
+    return Color.RED.value
+
+
+def test_serialize_env_with_enum_class() -> None:
+    path = Path("tests/utils")
+    env: t.Dict[str, t.Tuple[t.Any, t.Optional[bool]]] = {}
+
+    build_env(enum_func, env=env, name="enum_func", path=path)
+
+    serialized_env = serialize_env(env, path=path)  # type: ignore
+    assert serialized_env == {
+        "Enum": Executable(payload="from enum import Enum", kind=ExecutableKind.IMPORT),
+        "Color": Executable(
+            payload="""class Color(Enum):
+    RED = 'red'
+    BLUE = 'blue'""",
+            name="Color",
+            path="test_metaprogramming.py",
+        ),
+        "enum_func": Executable(
+            payload="""def enum_func():
+    return Color.RED.value""",
+            name="enum_func",
+            path="test_metaprogramming.py",
+        ),
+    }
+
+    prepared_env = prepare_env(serialized_env)
+    assert eval("enum_func()", prepared_env) == "red"
+
+
+class Shape(ABC):
+    @abstractmethod
+    def sides(self) -> int:
+        pass
+
+
+class Square(Shape):
+    def sides(self) -> int:
+        return 4
+
+
+def abc_func() -> int:
+    return Square().sides()
+
+
+def test_serialize_env_with_abstract_class() -> None:
+    path = Path("tests/utils")
+    env: t.Dict[str, t.Tuple[t.Any, t.Optional[bool]]] = {}
+
+    build_env(abc_func, env=env, name="abc_func", path=path)
+
+    serialized_env = serialize_env(env, path=path)  # type: ignore
+    assert serialized_env == {
+        "ABC": Executable(payload="from abc import ABC", kind=ExecutableKind.IMPORT),
+        "abstractmethod": Executable(
+            payload="from abc import abstractmethod", kind=ExecutableKind.IMPORT
+        ),
+        "Shape": Executable(
+            payload="""class Shape(ABC):
+
+    @abstractmethod
+    def sides(self):
+        pass""",
+            name="Shape",
+            path="test_metaprogramming.py",
+        ),
+        "Square": Executable(
+            payload="""class Square(Shape):
+
+    def sides(self):
+        return 4""",
+            name="Square",
+            path="test_metaprogramming.py",
+        ),
+        "abc_func": Executable(
+            payload="""def abc_func():
+    return Square().sides()""",
+            name="abc_func",
+            path="test_metaprogramming.py",
+        ),
+    }
+
+    prepared_env = prepare_env(serialized_env)
+    assert eval("abc_func()", prepared_env) == 4
 
 
 def test_dict_sort_basic_types():
