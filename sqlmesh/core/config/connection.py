@@ -1953,6 +1953,7 @@ class FabricConnectionConfig(MSSQLConnectionConfig):
             "tenant_id": self.tenant_id,
             "user": self.user,
             "password": self.password,
+            "autocommit": self.autocommit,
         }
 
 

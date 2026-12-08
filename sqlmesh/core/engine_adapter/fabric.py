@@ -59,7 +59,8 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
 
     DIALECT = "fabric"
     SUPPORTS_INDEXES = False
-    SUPPORTS_TRANSACTIONS = True
+    # Overridden per instance in __init__, since it depends on the connection's autocommit mode.
+    SUPPORTS_TRANSACTIONS = False
     SUPPORTS_CREATE_DROP_CATALOG = True
     INSERT_OVERWRITE_STRATEGY = InsertOverwriteStrategy.DELETE_INSERT
     # There is no standard method to handle comments in Fabric for now, so we disable it.
@@ -100,6 +101,10 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
             connection_factory_or_pool = connection_factory
 
         super().__init__(connection_factory_or_pool, *args, **kwargs)
+        # With autocommit each statement commits on its own, so begin / rollback do nothing.
+        # A missing setting means autocommit is off, which is the MSSQL driver default.
+        # Connection configs always pass the setting explicitly.
+        self.SUPPORTS_TRANSACTIONS = not self._extra_config.get("autocommit")
 
     @property
     def _target_catalog(self) -> t.Optional[str]:
@@ -355,7 +360,13 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
         *,
         catalog: t.Optional[str] = None,
     ) -> t.Iterator[None]:
-        if catalog is None:
+        if (
+            catalog is None
+            or not self.SUPPORTS_TRANSACTIONS
+            or (condition is not None and not condition)
+        ):
+            # Without a transaction there is nothing to keep on one warehouse, and the
+            # @set_catalog methods select the warehouse they need themselves.
             with super().transaction(condition):
                 yield
             return
@@ -369,16 +380,22 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
         except BaseException:
             if not was_active:
                 # A failed rollback can leave pending writes even after the pool clears its flag.
-                self._reset_connection_for_transaction(previous_catalog)
+                # Closing also clears the catalog state, and no connection is open now, so the
+                # finally block below restores the previous target on its own.
+                self._connection_pool.close()
             raise
         finally:
             self._set_current_catalog(previous_catalog, commit_before_close=False)
 
     def _reset_connection_for_transaction(self, catalog: t.Optional[str]) -> None:
+        # Closing the pool clears the catalog attributes used to open the next connection,
+        # so restore them. Without an explicit catalog, keep this thread's selected warehouse
+        # rather than silently reconnecting to the default one.
+        selected_catalog = self._normalize_catalog(
+            self._target_catalog if catalog is None else catalog
+        )
         super()._reset_connection_for_transaction(catalog)
-        if catalog is not None:
-            # Closing the pool clears the catalog attributes used to open the next connection.
-            self._target_catalog = self._connected_catalog = self._normalize_catalog(catalog)
+        self._target_catalog = self._connected_catalog = selected_catalog
 
     @contextlib.contextmanager
     def temp_table(
