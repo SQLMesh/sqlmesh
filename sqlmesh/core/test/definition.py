@@ -270,19 +270,31 @@ class ModelTest(unittest.TestCase):
         """Compare two DataFrames"""
         import numpy as np
         import pandas as pd
-        from pandas.api.types import is_object_dtype
+        from pandas.api.types import is_float_dtype, is_integer_dtype, is_object_dtype
 
         if partial:
             intersection = actual[actual.columns.intersection(expected.columns)]
             if len(intersection.columns) > 0:
                 actual = intersection
 
+        actual_types = actual.dtypes.to_dict()
+
+        # Casting a float to an integer dtype truncates it, so an expected 2.5 would compare
+        # equal to an actual 2. Expected values with a fractional part are compared as they are.
+        cast_types = {
+            col: dtype
+            for col, dtype in actual_types.items()
+            if not (
+                is_integer_dtype(dtype)
+                and col in expected
+                and is_float_dtype(expected[col])
+                and (expected[col] % 1).fillna(0).any()
+            )
+        }
+
         # Two astypes are necessary, pandas converts strings to times as NS,
         # but if the actual is US, it doesn't take effect until the 2nd try!
-        actual_types = actual.dtypes.to_dict()
-        expected = expected.astype(actual_types, errors="ignore").astype(
-            actual_types, errors="ignore"
-        )
+        expected = expected.astype(cast_types, errors="ignore").astype(cast_types, errors="ignore")
 
         # The `actual` df's dtypes will almost always be pd.Timestamp for datetime values,
         # but in some scenarios (e.g., DuckDB >=0.10.2) it will be a pandas `object` type
