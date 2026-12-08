@@ -248,7 +248,7 @@ def decorator_vars(func: t.Callable, root_node: t.Optional[ast.Module] = None) -
 
 
 def _class_body_vars(cls: type) -> t.List[str]:
-    """Returns the names referenced by the assignments in the body of a class."""
+    """Returns the global names referenced by the assignments in the body of a class."""
     try:
         root_node = parse_source(cls)
     except (OSError, TypeError, SyntaxError):
@@ -258,13 +258,26 @@ def _class_body_vars(cls: type) -> t.List[str]:
     if not class_node:
         return []
 
-    return unique(
-        n.id
-        for statement in class_node.body
-        if isinstance(statement, (ast.Assign, ast.AnnAssign)) and statement.value
-        for n in ast.walk(statement.value)
-        if isinstance(n, ast.Name)
-    )
+    class_vars: t.Set[str] = set()
+    referenced: t.List[str] = []
+
+    for statement in class_node.body:
+        if not isinstance(statement, (ast.Assign, ast.AnnAssign)) or not statement.value:
+            continue
+
+        # A name which was assigned earlier in the class body refers to that class attribute
+        referenced.extend(
+            n.id
+            for n in ast.walk(statement.value)
+            if isinstance(n, ast.Name) and n.id not in class_vars
+        )
+
+        targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+        class_vars.update(
+            n.id for target in targets for n in ast.walk(target) if isinstance(n, ast.Name)
+        )
+
+    return unique(referenced)
 
 
 def normalize_source(obj: t.Any) -> str:

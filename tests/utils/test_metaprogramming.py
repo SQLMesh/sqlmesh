@@ -537,7 +537,7 @@ LARGE_SIZE = "l"
 
 class Size(Enum):
     SMALL = auto()
-    MEDIUM = FALLBACK_SIZE
+    MEDIUM = "m"
     LARGE = LARGE_SIZE
 
     @classmethod
@@ -572,6 +572,32 @@ def test_serialize_env_with_enum_class_dependencies() -> None:
 
     prepared_env = prepare_env(serialized_env)
     assert eval("enum_dependencies_func()", prepared_env) == (1, "l", "MEDIUM")
+
+
+FIRST = object()
+
+
+class Order(Enum):
+    FIRST = 1
+    SECOND = FIRST + 1
+
+
+def enum_class_var_func() -> int:
+    return Order.SECOND.value
+
+
+def test_serialize_env_with_enum_class_var() -> None:
+    path = Path("tests/utils")
+    env: t.Dict[str, t.Tuple[t.Any, t.Optional[bool]]] = {}
+
+    build_env(enum_class_var_func, env=env, name="enum_class_var_func", path=path)
+
+    # FIRST refers to the member which is defined in the class body, not to the global
+    serialized_env = serialize_env(env, path=path)  # type: ignore
+    assert set(serialized_env) == {"Enum", "Order", "enum_class_var_func"}
+
+    prepared_env = prepare_env(serialized_env)
+    assert eval("enum_class_var_func()", prepared_env) == 2
 
 
 class BaseEnum(Enum):
