@@ -1667,7 +1667,7 @@ class EngineAdapter:
             for dt in make_inclusive(start, end, self.dialect)
         ]
         if isinstance(time_column, TimeColumn):
-            time_column = time_column.column
+            time_column = time_column.column_for_schema(target_columns_to_types)
         where = exp.Between(
             this=exp.to_column(time_column) if isinstance(time_column, str) else time_column,
             low=low,

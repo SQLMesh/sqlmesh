@@ -512,6 +512,46 @@ def test_macro(model: Model):
     assert model.render_audit_query(audit_jinja).sql() == expected_query
 
 
+@pytest.mark.parametrize("audit_dialect", ["", "snowflake"])
+@pytest.mark.parametrize(
+    "audit_query",
+    [
+        "SELECT * FROM @this_model",
+        "JINJA_QUERY_BEGIN; SELECT * FROM {{ this_model }}; JINJA_END;",
+    ],
+)
+def test_audit_time_column_uses_physical_name(mocker, audit_dialect, audit_query):
+    model = load_sql_based_model(
+        parse(
+            """
+            MODEL (
+                name my_schema.my_model,
+                kind INCREMENTAL_BY_TIME_RANGE(time_column CreatedAtUtc),
+                dialect 'tsql,normalization_strategy=case_insensitive'
+            );
+            SELECT src.CreatedAtUtc, src.Id FROM upstream.source AS src
+            WHERE src.CreatedAtUtc BETWEEN @start_date AND @end_date
+            """
+        )
+    )
+    original_column = model.time_column.column.copy()
+    adapter = mocker.Mock()
+    adapter.columns.return_value = {"CREATEDATUTC": exp.DataType.build("TIMESTAMP_NTZ")}
+    audit = ModelAudit(name="test_audit", dialect=audit_dialect, query=audit_query)
+    query = model.render_audit_query(
+        audit, start="2022-01-01", end="2022-01-02", engine_adapter=adapter
+    )
+    assert query.find(exp.Between).this.sql("snowflake", comments=False) == '"CREATEDATUTC"'
+    assert model.time_column.column == original_column
+
+    adapter.columns.return_value = {"createdatutc": exp.DataType.build("TIMESTAMP_NTZ")}
+    query = model.render_audit_query(
+        audit, start="2022-01-01", end="2022-01-02", engine_adapter=adapter
+    )
+    assert query.find(exp.Between).this.sql("snowflake", comments=False) == '"createdatutc"'
+    assert model.time_column.column == original_column
+
+
 def test_resolve_template(model_default_catalog: Model):
     # @this_model is rendered as a subquery for models with a time column, but @resolve_template
     # should still resolve to the underlying physical table
