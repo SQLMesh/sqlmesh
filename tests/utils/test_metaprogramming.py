@@ -3,7 +3,7 @@ import typing as t
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from dataclasses import dataclass
-from enum import Enum
+from enum import Enum, auto
 from pathlib import Path
 from tenacity import retry, stop_after_attempt
 
@@ -529,6 +529,73 @@ class Color(Enum):
 
 def enum_func() -> str:
     return Color.RED.value
+
+
+FALLBACK_SIZE = "m"
+LARGE_SIZE = "l"
+
+
+class Size(Enum):
+    SMALL = auto()
+    MEDIUM = FALLBACK_SIZE
+    LARGE = LARGE_SIZE
+
+    @classmethod
+    def _missing_(cls, value: object) -> t.Any:
+        return cls(FALLBACK_SIZE)
+
+
+def enum_dependencies_func() -> t.Tuple[int, str, str]:
+    return Size.SMALL.value, Size.LARGE.value, Size("unknown").name
+
+
+def test_serialize_env_with_enum_class_dependencies() -> None:
+    path = Path("tests/utils")
+    env: t.Dict[str, t.Tuple[t.Any, t.Optional[bool]]] = {}
+
+    build_env(enum_dependencies_func, env=env, name="enum_dependencies_func", path=path)
+
+    serialized_env = serialize_env(env, path=path)  # type: ignore
+    assert set(serialized_env) == {
+        "Enum",
+        "auto",
+        "FALLBACK_SIZE",
+        "LARGE_SIZE",
+        "Size",
+        "enum_dependencies_func",
+    }
+    assert serialized_env["auto"] == Executable(
+        payload="from enum import auto", kind=ExecutableKind.IMPORT
+    )
+    assert serialized_env["FALLBACK_SIZE"] == Executable.value("m")
+    assert serialized_env["LARGE_SIZE"] == Executable.value("l")
+
+    prepared_env = prepare_env(serialized_env)
+    assert eval("enum_dependencies_func()", prepared_env) == (1, "l", "MEDIUM")
+
+
+class BaseEnum(Enum):
+    @classmethod
+    def _missing_(cls, value: object) -> t.Any:
+        return None
+
+
+def memberless_enum_func() -> t.Type[BaseEnum]:
+    return BaseEnum
+
+
+def test_serialize_env_with_memberless_enum_class() -> None:
+    path = Path("tests/utils")
+    env: t.Dict[str, t.Tuple[t.Any, t.Optional[bool]]] = {}
+
+    build_env(memberless_enum_func, env=env, name="memberless_enum_func", path=path)
+
+    # An enum without members could already be serialized, along with the
+    # literals added by the enum module, so these have to remain in the env
+    serialized_env = serialize_env(env, path=path)  # type: ignore
+    assert serialized_env["_member_names_"] == Executable.value([])
+    assert serialized_env["_member_map_"] == Executable.value({})
+    assert prepare_env(serialized_env)
 
 
 def test_serialize_env_with_enum_class() -> None:

@@ -247,6 +247,26 @@ def decorator_vars(func: t.Callable, root_node: t.Optional[ast.Module] = None) -
     return unique(finder.dependencies)
 
 
+def _class_body_vars(cls: type) -> t.List[str]:
+    """Returns the names referenced by the assignments in the body of a class."""
+    try:
+        root_node = parse_source(cls)
+    except (OSError, TypeError, SyntaxError):
+        return []
+
+    class_node = next((n for n in root_node.body if isinstance(n, ast.ClassDef)), None)
+    if not class_node:
+        return []
+
+    return unique(
+        n.id
+        for statement in class_node.body
+        if isinstance(statement, (ast.Assign, ast.AnnAssign)) and statement.value
+        for n in ast.walk(statement.value)
+        if isinstance(n, ast.Name)
+    )
+
+
 def normalize_source(obj: t.Any) -> str:
     """Rewrites an object's source with formatting and doc strings removed by using Python ast.
 
@@ -355,8 +375,16 @@ def build_env(
                 for base in obj.__bases__:
                     walk(base, base.__qualname__, is_metadata)
 
-                is_enum = issubclass(obj, Enum)
+                # An enum without members could always be serialized, so it's walked like any other class
+                is_enum = issubclass(obj, Enum) and bool(obj.__members__)
                 is_abc = isinstance(obj, ABCMeta)
+
+                if is_enum:
+                    # Enum members can't be walked like other class attributes (see below), so we
+                    # walk the globals which are referenced in order to define them, e.g. `auto`
+                    for var in _class_body_vars(obj):
+                        if obj_module and var in obj_module.__dict__:
+                            walk(obj_module.__dict__[var], var, is_metadata)
 
                 for k, v in obj.__dict__.items():
                     # skip dunder methods bar __init__ as it might contain user defined logic with cross class references
@@ -364,9 +392,17 @@ def build_env(
                         continue
 
                     # skip what the enum and abc machinery adds to a class when it's defined, i.e. the enum
-                    # members, the names reserved by enum (e.g. _member_map_) and the abc caches (_abc_impl).
-                    # None of them can be serialized and they are created again when the class is hydrated
-                    if is_enum and (isinstance(v, obj) or (k.startswith("_") and k.endswith("_"))):
+                    # members, the data stored under the names reserved by enum (e.g. _member_map_) and the
+                    # abc caches (_abc_impl). They are created again when the class is hydrated. Methods with
+                    # a reserved name, e.g. _missing_, are user defined hooks so they still have to be walked
+                    if is_enum and (
+                        isinstance(v, obj)
+                        or (
+                            k.startswith("_")
+                            and k.endswith("_")
+                            and not isinstance(v, (types.FunctionType, classmethod, staticmethod))
+                        )
+                    ):
                         continue
                     if is_abc and k.startswith("_abc_"):
                         continue
