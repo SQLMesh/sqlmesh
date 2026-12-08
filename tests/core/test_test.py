@@ -1158,11 +1158,13 @@ test_foo:
     )
 
 
-def test_fractional_expected_value_against_integer_output() -> None:
-    # Integer division yields BIGINT, so an expected 2.5 must not be truncated to match it
+@pytest.mark.parametrize("whole_value", ["2", "'2'"])
+def test_fractional_expected_value_against_integer_output(whole_value: str) -> None:
+    # Integer division yields BIGINT, so an expected 2.5 must not be truncated to match it,
+    # also when a quoted value next to it makes the expected column an object column
     result = _create_test(
         body=load_yaml(
-            """
+            f"""
 test_foo:
   model: sushi.foo
   inputs:
@@ -1174,7 +1176,7 @@ test_foo:
   outputs:
     query:
       - id: 1
-        half: 2
+        half: {whole_value}
       - id: 2
         half: 2.5
             """
