@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import contextlib
 import typing as t
 import logging
 import requests
@@ -30,10 +29,6 @@ from sqlmesh.utils import random_id
 
 logger = logging.getLogger(__name__)
 
-if t.TYPE_CHECKING:
-    from sqlmesh.core._typing import TableName
-    from sqlmesh.core.engine_adapter._typing import QueryOrDF
-
 
 # time.monotonic() of the last warehouse deletion by any adapter in this process.
 _last_warehouse_drop: t.Optional[float] = None
@@ -59,7 +54,7 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
 
     DIALECT = "fabric"
     SUPPORTS_INDEXES = False
-    SUPPORTS_TRANSACTIONS = True
+    SUPPORTS_TRANSACTIONS = False
     SUPPORTS_CREATE_DROP_CATALOG = True
     INSERT_OVERWRITE_STRATEGY = InsertOverwriteStrategy.DELETE_INSERT
     # There is no standard method to handle comments in Fabric for now, so we disable it.
@@ -274,11 +269,6 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
         See:
             https://learn.microsoft.com/en-us/fabric/data-warehouse/sql-query-editor#limitations
         """
-        self._set_current_catalog(catalog_name, commit_before_close=True)
-
-    def _set_current_catalog(
-        self, catalog_name: t.Optional[str], *, commit_before_close: bool
-    ) -> None:
         target_catalog = self._normalize_catalog(catalog_name)
         explicit_default_catalog = catalog_name is not None and target_catalog is None
         connected_catalog = self._normalize_catalog(self._connected_catalog)
@@ -315,26 +305,14 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
         )
 
         if needs_reconnect:
-            # In autocommit mode each statement has already committed, so switching
-            # warehouses cannot split a transaction. Mocks and unknown drivers count as
-            # transactional unless they report autocommit as exactly True.
-            if (
-                self._connection_pool.is_transaction_active
-                and getattr(self._connection_pool.get(), "autocommit", False) is not True
-            ):
-                raise SQLMeshError(
-                    f"Cannot switch Fabric catalog from '{self._catalog_state_label(connected_catalog)}' "
-                    f"to '{self._catalog_state_label(target_catalog)}' during an active transaction"
-                )
-
             logger.info(
                 "Switching connection from catalog '%s' to '%s'",
                 self._catalog_state_label(connected_catalog),
                 self._catalog_state_label(target_catalog),
             )
-            if commit_before_close:
-                # Preserve the public switch's workaround for snapshot-isolation errors.
-                self._connection_pool.commit()
+            # Commit before closing to avoid snapshot-isolation errors on
+            # subsequent queries in the new connection.
+            self._connection_pool.commit()
             # note: close() on the pool (not self.close()) to only affect this
             # thread's connection rather than all threads.
             self._connection_pool.close()
@@ -347,74 +325,6 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
             )
 
         self._target_catalog = target_catalog
-
-    @contextlib.contextmanager
-    def transaction(
-        self,
-        condition: t.Optional[bool] = None,
-        *,
-        catalog: t.Optional[str] = None,
-    ) -> t.Iterator[None]:
-        if catalog is None:
-            with super().transaction(condition):
-                yield
-            return
-
-        previous_catalog = self._get_current_catalog_for_set_catalog()
-        was_active = self._connection_pool.is_transaction_active
-        self._set_current_catalog(catalog, commit_before_close=False)
-        try:
-            with super().transaction(condition, catalog=catalog):
-                yield
-        except BaseException:
-            if not was_active:
-                # A failed rollback can leave pending writes even after the pool clears its flag.
-                self._reset_connection_for_transaction(previous_catalog)
-            raise
-        finally:
-            self._set_current_catalog(previous_catalog, commit_before_close=False)
-
-    def _reset_connection_for_transaction(self, catalog: t.Optional[str]) -> None:
-        super()._reset_connection_for_transaction(catalog)
-        if catalog is not None:
-            # Closing the pool clears the catalog attributes used to open the next connection.
-            self._target_catalog = self._connected_catalog = self._normalize_catalog(catalog)
-
-    @contextlib.contextmanager
-    def temp_table(
-        self,
-        query_or_df: QueryOrDF,
-        name: TableName = "diff",
-        target_columns_to_types: t.Optional[t.Dict[str, exp.DataType]] = None,
-        source_columns: t.Optional[t.List[str]] = None,
-        **kwargs: t.Any,
-    ) -> t.Iterator[exp.Table]:
-        # @set_catalog strips the warehouse from names before calling methods such as
-        # replace_query(), which copies a self-referencing SCD2 target into a temp table.
-        # The base method would qualify that name with the default warehouse instead of the
-        # one the caller selected, reading the wrong table and reconnecting mid-transaction.
-        table = exp.to_table(name)
-        selected_catalog = self._normalize_catalog(self._target_catalog)
-        if table.db and not table.catalog and selected_catalog:
-            # Copy: the base method sets the catalog in place on the caller's expression.
-            table = table.copy()
-            table.set("catalog", exp.to_identifier(selected_catalog))
-            name = table
-
-        # Open the base method's transaction on the scratch table's warehouse, so a
-        # pre-ping reconnect lands there rather than on the default warehouse.
-        scratch_catalog = (table.catalog or self.default_catalog) if table.db else None
-        with (
-            self.transaction(catalog=scratch_catalog),
-            super().temp_table(
-                query_or_df,
-                name=name,
-                target_columns_to_types=target_columns_to_types,
-                source_columns=source_columns,
-                **kwargs,
-            ) as temp_table,
-        ):
-            yield temp_table
 
     def _get_data_objects(
         self, schema_name: t.Union[str, exp.Table], object_names: t.Optional[t.Set[str]] = None

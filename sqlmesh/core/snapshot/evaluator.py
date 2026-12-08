@@ -804,7 +804,7 @@ class SnapshotEvaluator:
                 creating=not target_table_exists,
                 snapshot=snapshot,
             ),
-            adapter.transaction(catalog=exp.to_table(target_table_name).catalog or None),
+            adapter.transaction(),
             adapter.session(snapshot.model.render_session_properties(**render_statements_kwargs)),
         ):
             evaluation_strategy.run_pre_statements(
@@ -916,9 +916,9 @@ class SnapshotEvaluator:
             return
 
         logger.info("Creating a physical table for snapshot %s", snapshot.snapshot_id)
-        is_table_deployable = deployability_index.is_deployable(snapshot)
-        target_table_name = snapshot.table_name(is_deployable=is_table_deployable)
-        update_execution(target=target_table_name)
+        update_execution(
+            target=snapshot.table_name(is_deployable=deployability_index.is_deployable(snapshot)),
+        )
 
         adapter = self.get_adapter(snapshot.model.gateway)
         create_render_kwargs: t.Dict[str, t.Any] = dict(
@@ -934,7 +934,7 @@ class SnapshotEvaluator:
         )
 
         with (
-            adapter.transaction(catalog=exp.to_table(target_table_name).catalog or None),
+            adapter.transaction(),
             adapter.session(snapshot.model.render_session_properties(**create_render_kwargs)),
         ):
             rendered_physical_properties = snapshot.model.render_physical_properties(
@@ -953,9 +953,10 @@ class SnapshotEvaluator:
                     run_pre_post_statements=True,
                 )
             else:
+                is_table_deployable = deployability_index.is_deployable(snapshot)
                 self._execute_create(
                     snapshot=snapshot,
-                    table_name=target_table_name,
+                    table_name=snapshot.table_name(is_deployable=is_table_deployable),
                     is_table_deployable=is_table_deployable,
                     deployability_index=deployability_index,
                     create_render_kwargs=create_render_kwargs,
@@ -1183,7 +1184,7 @@ class SnapshotEvaluator:
         )
 
         with (
-            adapter.transaction(catalog=exp.to_table(target_table_name).catalog or None),
+            adapter.transaction(),
             adapter.session(snapshot.model.render_session_properties(**render_kwargs)),
         ):
             table_exists = target_data_object is not None
@@ -1211,7 +1212,7 @@ class SnapshotEvaluator:
             else:
                 self._execute_create(
                     snapshot=snapshot,
-                    table_name=target_table_name,
+                    table_name=snapshot.table_name(is_deployable=True),
                     is_table_deployable=True,
                     deployability_index=deployability_index,
                     create_render_kwargs=render_kwargs,
@@ -1321,7 +1322,7 @@ class SnapshotEvaluator:
         )
 
         with (
-            adapter.transaction(catalog=exp.to_table(view_name).catalog or None),
+            adapter.transaction(),
             adapter.session(snapshot.model.render_session_properties(**render_kwargs)),
         ):
             _evaluation_strategy(snapshot, adapter).promote(
@@ -1363,7 +1364,7 @@ class SnapshotEvaluator:
         )
         update_execution(target=view_name)
         with (
-            adapter.transaction(catalog=exp.to_table(view_name).catalog or None),
+            adapter.transaction(),
             adapter.session(
                 snapshot.model.render_session_properties(
                     engine_adapter=adapter,
