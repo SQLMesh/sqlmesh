@@ -326,11 +326,12 @@ def test_catalog_scoped_transaction_discards_connection_after_failed_rollback(
     del destination_cursor.rollback
     destination.rollback.side_effect = RuntimeError("rollback failed")
 
-    with pytest.raises(RuntimeError, match="rollback failed"):
+    with pytest.raises(RuntimeError, match="abort transaction") as exc_info:
         with adapter.transaction(catalog="third_catalog"):
             adapter.execute("INSERT INTO db.tbl VALUES (1)")
             raise RuntimeError("abort transaction")
 
+    assert str(exc_info.value.__cause__) == "rollback failed"
     destination_cursor.execute.assert_called_once_with("INSERT INTO db.tbl VALUES (1)")
     destination.rollback.assert_called_once_with()
     destination.commit.assert_not_called()

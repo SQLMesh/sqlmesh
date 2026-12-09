@@ -4179,3 +4179,32 @@ def test_get_current_grants_config_not_implemented(make_mocked_engine_adapter: t
 
     with pytest.raises(NotImplementedError):
         adapter._get_current_grants_config(relation)
+
+
+@pytest.mark.parametrize("cause", [None, KeyError("cause")])
+def test_transaction_closes_connection_when_rollback_fails(
+    mocker: MockerFixture, cause: t.Optional[Exception]
+):
+    first_connection, second_connection = mocker.Mock(), mocker.Mock()
+    first_connection.cursor.return_value.rollback.side_effect = TimeoutError("rollback timed out")
+    first_connection.rollback.side_effect = TimeoutError("rollback timed out")
+    connection_factory = mocker.Mock(side_effect=[first_connection, second_connection])
+    adapter = EngineAdapter(connection_factory, "")
+
+    with pytest.raises(ValueError, match="model failed") as exc_info:
+        with adapter.transaction():
+            adapter.execute("INSERT INTO t VALUES (1)")
+            raise ValueError("model failed") from cause
+
+    # The original error is raised, without losing a cause it already had.
+    if cause:
+        assert exc_info.value.__cause__ is cause
+    else:
+        assert isinstance(exc_info.value.__cause__, TimeoutError)
+    first_connection.close.assert_called_once_with()
+
+    # The next statement must not commit the pending writes of the aborted transaction.
+    adapter.execute("INSERT INTO t VALUES (2)")
+    assert connection_factory.call_count == 2
+    first_connection.commit.assert_not_called()
+    first_connection.cursor.return_value.commit.assert_not_called()
