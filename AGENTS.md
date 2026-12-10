@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Guidance for coding agents working in this repository. `CONTRIBUTING.md` and `docs/development.md` cover setup and the checks a PR must pass.
+Guidance for coding agents working in this repository. `docs/development.md` covers setup.
 
 ## Workflow for source changes
 
@@ -14,6 +14,10 @@ This applies to changes under `sqlmesh/`, `web/`, and `vscode/`. It does not app
 6. **Document.** Update `docs/` only when user-facing behavior changes.
 
 If your tool supports subagents, the coordinating agent decides which role in `.claude/agents/` runs. Roles don't start one another.
+
+## Before opening or updating a PR
+
+Run `make style` and `make fast-test`, and fix any failures. The PR template asks you to confirm both. CI doesn't run `make fast-test`.
 
 ## Rules no check enforces
 
