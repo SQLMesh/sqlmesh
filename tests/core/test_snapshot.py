@@ -59,9 +59,13 @@ from sqlmesh.core.snapshot.categorizer import categorize_change
 from sqlmesh.core.snapshot.definition import (
     apply_auto_restatements,
     display_name,
+    estimate_interval_count,
+    expand_range,
     get_next_model_interval_start,
     check_ready_intervals,
     _contiguous_intervals,
+    _reset_interval_warning_cache,
+    _warn_on_large_interval_ranges,
     table_name,
     TableNamingConvention,
 )
@@ -2978,6 +2982,178 @@ def test_missing_intervals_node_start_end(make_snapshot):
     assert missing_intervals([snapshot], start="2024-03-01", end=to_datetime("2024-03-10")) == {}
     assert missing_intervals([snapshot], start="2024-03-13", end="2024-03-14") == {}
     assert missing_intervals([snapshot], start="2024-03-14", end="2024-03-30") == {}
+
+
+@pytest.fixture(autouse=True)
+def _interval_warning_cache_fixture():
+    _reset_interval_warning_cache()
+    yield
+    _reset_interval_warning_cache()
+
+
+@pytest.mark.parametrize(
+    "interval_unit, start_ts, end_ts, expected",
+    [
+        (IntervalUnit.FIVE_MINUTE, 0, IntervalUnit.FIVE_MINUTE.milliseconds * 10, 10),
+        # A partial trailing interval still rounds up (ceil division).
+        (IntervalUnit.FIVE_MINUTE, 0, IntervalUnit.FIVE_MINUTE.milliseconds * 10 + 1, 11),
+        (IntervalUnit.HOUR, 0, IntervalUnit.DAY.milliseconds, 24),
+        (IntervalUnit.DAY, 0, IntervalUnit.DAY.milliseconds * 7, 7),
+        (IntervalUnit.MONTH, 0, IntervalUnit.MONTH.milliseconds * 3, 3),
+        # Empty or inverted ranges never warn.
+        (IntervalUnit.DAY, 10, 10, 0),
+        (IntervalUnit.DAY, 10, 5, 0),
+    ],
+)
+def test_estimate_interval_count(interval_unit, start_ts, end_ts, expected):
+    assert estimate_interval_count(interval_unit, start_ts, end_ts) == expected
+
+
+def test_warn_on_large_interval_ranges_dedup(make_snapshot, mocker):
+    """Repeated calls with the same offenders warn once; a new offender set warns again."""
+    snapshot_a = make_snapshot(
+        SqlModel(
+            name="db.a",
+            kind=IncrementalByTimeRangeKind(time_column=TimeColumn(column="ds")),
+            cron="*/5 * * * *",
+            query=parse_one("SELECT 1, ds FROM name"),
+        )
+    )
+    snapshot_b = make_snapshot(
+        SqlModel(
+            name="db.b",
+            kind=IncrementalByTimeRangeKind(time_column=TimeColumn(column="ds")),
+            cron="*/5 * * * *",
+            query=parse_one("SELECT 1, ds FROM name"),
+        )
+    )
+
+    mock_console = mocker.MagicMock()
+    mocker.patch("sqlmesh.core.console.get_console", return_value=mock_console)
+
+    start_ts = to_timestamp("1970-01-01")
+    far_future_ts = to_timestamp("2024-01-01")
+
+    ranges = [(snapshot_a, start_ts, far_future_ts)]
+    for _ in range(3):
+        _warn_on_large_interval_ranges(ranges)
+    assert mock_console.log_warning.call_count == 1
+    assert snapshot_a.name in mock_console.log_warning.call_args[0][1]
+
+    # A different offender set (a new model) warns again.
+    _warn_on_large_interval_ranges([(snapshot_b, start_ts, far_future_ts)])
+    assert mock_console.log_warning.call_count == 2
+    assert snapshot_b.name in mock_console.log_warning.call_args[0][1]
+
+
+def test_warn_on_large_interval_ranges_threshold_boundary(make_snapshot, mocker):
+    snapshot = make_snapshot(
+        SqlModel(
+            name="db.threshold_model",
+            kind=IncrementalByTimeRangeKind(time_column=TimeColumn(column="ds")),
+            cron="@daily",
+            query=parse_one("SELECT 1, ds FROM name"),
+        )
+    )
+    mock_console = mocker.MagicMock()
+    mocker.patch("sqlmesh.core.console.get_console", return_value=mock_console)
+
+    threshold = c.INTERVAL_COUNT_WARNING_THRESHOLD
+    day_ms = IntervalUnit.DAY.milliseconds
+
+    # Exactly at the threshold: no warning.
+    _warn_on_large_interval_ranges([(snapshot, 0, day_ms * threshold)])
+    assert mock_console.log_warning.call_count == 0
+
+    _reset_interval_warning_cache()
+    # One past the threshold: warns.
+    _warn_on_large_interval_ranges([(snapshot, 0, day_ms * (threshold + 1))])
+    assert mock_console.log_warning.call_count == 1
+
+
+def test_warn_on_large_interval_ranges_threshold_disabled(make_snapshot, mocker):
+    snapshot = make_snapshot(
+        SqlModel(
+            name="db.disabled_model",
+            kind=IncrementalByTimeRangeKind(time_column=TimeColumn(column="ds")),
+            cron="*/5 * * * *",
+            query=parse_one("SELECT 1, ds FROM name"),
+        )
+    )
+    mock_console = mocker.MagicMock()
+    mocker.patch("sqlmesh.core.console.get_console", return_value=mock_console)
+    mocker.patch.object(c, "INTERVAL_COUNT_WARNING_THRESHOLD", 0)
+
+    _warn_on_large_interval_ranges(
+        [(snapshot, to_timestamp("1970-01-01"), to_timestamp("2024-01-01"))]
+    )
+    mock_console.log_warning.assert_not_called()
+
+
+def test_warn_on_large_interval_ranges_does_not_expand(make_snapshot, mocker):
+    """The estimate pass must be O(1) per snapshot and never call expand_range."""
+    snapshot = make_snapshot(
+        SqlModel(
+            name="db.spy_model",
+            kind=IncrementalByTimeRangeKind(time_column=TimeColumn(column="ds")),
+            cron="*/5 * * * *",
+            query=parse_one("SELECT 1, ds FROM name"),
+        )
+    )
+    mocker.patch("sqlmesh.core.console.get_console")
+    expand_range_spy = mocker.patch(
+        "sqlmesh.core.snapshot.definition.expand_range", wraps=expand_range
+    )
+
+    _warn_on_large_interval_ranges(
+        [(snapshot, to_timestamp("1970-01-01"), to_timestamp("2024-01-01"))]
+    )
+
+    expand_range_spy.assert_not_called()
+
+
+def test_missing_intervals_warns_via_module_function(make_snapshot, mocker):
+    """End-to-end: the public `missing_intervals()` function triggers the console warning."""
+    snapshot = make_snapshot(
+        SqlModel(
+            name="db.exploding_model",
+            kind=IncrementalByTimeRangeKind(time_column=TimeColumn(column="ds")),
+            cron="*/5 * * * *",
+            start="1970-01-01",
+            query=parse_one("SELECT 1, ds FROM name"),
+        )
+    )
+    mock_console = mocker.MagicMock()
+    mocker.patch("sqlmesh.core.console.get_console", return_value=mock_console)
+
+    start_ts = to_timestamp("1970-01-01")
+    # ~110k five-minute intervals: comfortably above the 100k default threshold, but still
+    # cheap enough for expand_range to actually compute in a unit test.
+    end_ts = start_ts + 110_000 * IntervalUnit.FIVE_MINUTE.milliseconds
+
+    result = missing_intervals([snapshot], end=end_ts)
+
+    assert snapshot in result
+    mock_console.log_warning.assert_called_once()
+    assert "exploding_model" in mock_console.log_warning.call_args[0][1]
+
+
+def test_missing_intervals_no_warning_for_normal_model(make_snapshot, mocker):
+    snapshot = make_snapshot(
+        SqlModel(
+            name="db.normal_model",
+            kind=IncrementalByTimeRangeKind(time_column=TimeColumn(column="ds")),
+            cron="@daily",
+            start="2025-01-01",
+            query=parse_one("SELECT 1, ds FROM name"),
+        )
+    )
+    mock_console = mocker.MagicMock()
+    mocker.patch("sqlmesh.core.console.get_console", return_value=mock_console)
+
+    missing_intervals([snapshot], end="2025-01-10")
+
+    mock_console.log_warning.assert_not_called()
 
 
 def test_external_model_audits(sushi_context):

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import sys
 import typing as t
-from collections import defaultdict
+from collections import defaultdict, OrderedDict
 from datetime import datetime, timedelta
 from enum import IntEnum
 import logging
@@ -2063,6 +2063,9 @@ def missing_intervals(
     end_override_per_model = end_override_per_model or {}
     deployability_index = deployability_index or DeployabilityIndex.all_deployable()
 
+    # Pass 1: resolve each snapshot's effective [start, end) range. This is pure arithmetic
+    # (no cron expansion), so it's cheap even for a very large number of snapshots/intervals.
+    ranges: t.List[t.Tuple[Snapshot, TimeLike, TimeLike]] = []
     for snapshot in snapshots.values():
         if not snapshot.evaluatable:
             continue
@@ -2097,6 +2100,14 @@ def missing_intervals(
         if node_end_date and (to_datetime(node_end_date) < to_datetime(snapshot_end_date)):
             missing_interval_end_date = node_end_date
 
+        ranges.append((snapshot, snapshot_start_date, missing_interval_end_date))
+
+    # Warn here, before the (potentially very slow) cron expansion in pass 2, so the user sees
+    # the warning before paying the cost it describes.
+    _warn_on_large_interval_ranges(ranges)
+
+    # Pass 2: expand each range into its actual missing intervals.
+    for snapshot, snapshot_start_date, missing_interval_end_date in ranges:
         intervals = snapshot.missing_intervals(
             snapshot_start_date,
             missing_interval_end_date,
@@ -2109,6 +2120,77 @@ def missing_intervals(
             missing[snapshot] = intervals
 
     return missing
+
+
+def estimate_interval_count(interval_unit: IntervalUnit, start_ts: int, end_ts: int) -> int:
+    """Cheaply estimates the number of intervals between start_ts and end_ts (both milliseconds).
+
+    This is O(1) arithmetic with no cron expansion, so it's safe to call on every plan/run even
+    for a very large number of snapshots. It's approximate for month/quarter interval units,
+    which is acceptable since it's only used to decide whether to warn.
+    """
+    if end_ts <= start_ts:
+        return 0
+    return -(-(end_ts - start_ts) // interval_unit.milliseconds)  # ceil division
+
+
+# Bounded cache of already-warned offender sets, so a long-lived process (the LSP, notebooks,
+# repeated calls within the same plan) doesn't spam the console with the same warning.
+_WARNED_INTERVAL_KEYS: "OrderedDict[t.Tuple[t.Tuple[str, str, int], ...], None]" = OrderedDict()
+_WARNED_INTERVAL_KEYS_MAXSIZE = 256
+
+
+def _reset_interval_warning_cache() -> None:
+    """Clears the dedupe cache for the large-interval-range warning. Intended for tests."""
+    _WARNED_INTERVAL_KEYS.clear()
+
+
+def _warn_on_large_interval_ranges(
+    ranges: t.List[t.Tuple[Snapshot, TimeLike, TimeLike]],
+) -> None:
+    threshold = c.INTERVAL_COUNT_WARNING_THRESHOLD
+    if threshold <= 0:
+        return
+
+    offenders: t.List[t.Tuple[str, IntervalUnit, int, int]] = []
+    for snapshot, start, end in ranges:
+        unit = snapshot.node.interval_unit
+        start_ts = to_timestamp(start)
+        end_ts = to_timestamp(end)
+        estimate = estimate_interval_count(unit, start_ts, end_ts)
+        logger.debug(
+            "Snapshot %s spans an estimated %d %s intervals", snapshot.name, estimate, unit.value
+        )
+        if estimate > threshold:
+            offenders.append((snapshot.name, unit, start_ts, estimate))
+
+    if not offenders:
+        return
+
+    key = tuple(sorted((name, unit.value, start_ts) for name, unit, start_ts, _ in offenders))
+    if key in _WARNED_INTERVAL_KEYS:
+        return
+    _WARNED_INTERVAL_KEYS[key] = None
+    if len(_WARNED_INTERVAL_KEYS) > _WARNED_INTERVAL_KEYS_MAXSIZE:
+        _WARNED_INTERVAL_KEYS.popitem(last=False)
+
+    from sqlmesh.core.console import get_console
+
+    offenders.sort(key=lambda o: -o[3])
+    lines = [
+        f"  - {name}: ~{estimate:,} intervals (interval_unit={unit.value}, start={to_ds(start_ts)})"
+        for name, unit, start_ts, estimate in offenders[:10]
+    ]
+    if len(offenders) > 10:
+        lines.append(f"  ... and {len(offenders) - 10} more")
+
+    get_console().log_warning(
+        f"{len(offenders)} model(s) span an unusually large number of data intervals; "
+        "planning may be slow and memory-heavy.",
+        "\n".join(lines)
+        + "\nConsider a later model `start`, a coarser `cron`/`interval_unit`, or a narrower "
+        "`--start`.",
+    )
 
 
 @lru_cache(maxsize=16384)
