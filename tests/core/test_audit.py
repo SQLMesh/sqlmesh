@@ -130,6 +130,23 @@ def test_load_standalone(assert_exp_eq):
     assert audit.query_._parsed_dialect == "spark"
 
 
+def test_load_standalone_jinja_like_text_in_string_literal():
+    expressions = parse(
+        """
+        AUDIT (name my_audit, standalone true);
+
+        SELECT '{{ some_check(''literal_arg'') }}' AS payload, '{{ var(''x'') }}' AS v
+        """
+    )
+    audit = load_audit(expressions, dialect="duckdb", variables={"x": 1, "y": 2})
+    assert isinstance(audit, StandaloneAudit)
+    assert (
+        audit.query.sql()
+        == "SELECT '{{ some_check(''literal_arg'') }}' AS payload, '{{ var(''x'') }}' AS v"
+    )
+    assert audit.python_env[c.SQLMESH_VARS].payload == "{'x': 1}"
+
+
 def test_load_standalone_default_catalog(assert_exp_eq):
     expressions = parse(
         """

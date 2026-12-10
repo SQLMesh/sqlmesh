@@ -7,7 +7,7 @@ from pathlib import Path
 from difflib import get_close_matches
 from sqlglot import exp
 from sqlglot.helper import ensure_list
-from sqlglot.optimizer.simplify import gen
+from sqlglot.optimizer.simplify import GEN_DISPATCH, Gen, gen
 
 from sqlmesh.core import constants as c
 from sqlmesh.core import dialect as d
@@ -42,6 +42,58 @@ def gen_for_jinja(expression: exp.Expr, **kwargs: t.Any) -> str:
     if isinstance(expression, d.Jinja):
         return expression.this.this
     return gen(expression, **kwargs)
+
+
+class _RawStringGen(Gen):
+    """`Gen` that prints string contents unescaped, so embedded Jinja source stays intact.
+
+    `gen` and `_args` mirror SQLGlot 30.18's `Gen`; re-diff them when bumping SQLGlot.
+    """
+
+    def gen(self, expression: exp.Expr, comments: bool = False) -> str:
+        self.stack = [expression]
+        self.sqls.clear()
+
+        while self.stack:
+            node = self.stack.pop()
+
+            if isinstance(node, exp.Expr):
+                if comments and node.comments:
+                    self.stack.append(f" /*{','.join(node.comments)}*/")
+
+                if isinstance(node, exp.Literal):
+                    self.stack.append(f"'{node.this}'" if node.is_string else node.this)
+                elif (handler := GEN_DISPATCH.get(node.key)) is not None:
+                    handler(self, node)
+                elif isinstance(node, exp.Func):
+                    self._function(node)
+                else:
+                    key = node.key.upper()
+                    self.stack.append(f"{key} " if self._args(node) else key)
+            elif type(node) is list:
+                for n in reversed(node):
+                    if n is not None:
+                        self.stack.extend((n, ","))
+                if node:
+                    self.stack.pop()
+            elif node is not None:
+                self.sqls.append(str(node))
+
+        return "".join(self.sqls)
+
+    def _args(self, node: exp.Expr, arg_index: int = 0) -> bool:
+        arg_types = list(node.arg_types)[arg_index:] if arg_index else node.arg_types
+        kvs = [[f":{k}", v] for k in arg_types if (v := node.args.get(k)) is not None]
+        if kvs:
+            self.stack.append(kvs)
+        return bool(kvs)
+
+
+def gen_for_jinja_extraction(expression: exp.Expr) -> str:
+    """Serializes an expression for Jinja reference extraction, keeping string contents unescaped."""
+    if isinstance(expression, d.Jinja):
+        return expression.this.this
+    return _RawStringGen().gen(expression)
 
 
 def make_python_env(

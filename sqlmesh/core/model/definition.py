@@ -24,7 +24,7 @@ from sqlmesh.core.node import IntervalUnit
 from sqlmesh.core.macros import MacroRegistry, macro
 from sqlmesh.core.model.common import (
     ParsableSql,
-    gen_for_jinja,
+    gen_for_jinja_extraction,
     make_python_env,
     parse_dependencies,
     parse_strings_with_macro_refs,
@@ -2664,7 +2664,7 @@ def _create_model(
         statements.append(kwargs["kind"].merge_filter)
 
     jinja_macro_references, referenced_variables = extract_macro_references_and_variables(
-        *(gen_for_jinja(e if isinstance(e, exp.Expr) else e[0]) for e in statements)
+        *(gen_for_jinja_extraction(e if isinstance(e, exp.Expr) else e[0]) for e in statements)
     )
 
     if jinja_macros:
