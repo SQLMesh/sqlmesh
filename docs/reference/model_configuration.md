@@ -41,6 +41,8 @@ Configuration options for SQLMesh model properties. Supported by all model kinds
 | `optimize_query`             | Whether the model's query should be optimized. This attribute is `true` by default. Setting it to `false` causes SQLMesh to disable query canonicalization & simplification. This should be turned off only if the optimized query leads to errors such as surpassing text limit.                                                                                                                                                                                                      |       bool        |    N     |
 | `ignored_rules`             |  A list of linter rule names (or "ALL") to be ignored/excluded for this model                                                                                                                                                                                             |       str \| array[str]        |    N     |
 | `formatting`             | Whether the model will be formatted. All models are formatted by default. Setting this to `false` causes SQLMesh to ignore this model during `sqlmesh format`.                                                                                                                                                                                                      |       bool        |    N     |
+| `grants`             | A mapping of privilege name to a list of grantees, applied after every plan/run for model kinds that [support grants](#grants). Specified as key-value pairs (`'<privilege>' = ['<grantee>', ...]`).                                                                                                                                                                                                      |       dict        |    N     |
+| `grants_target_layer`             | Which layer(s) grants are applied to: `all`, `physical`, or `virtual`. (Default: `virtual`)                                                                                                                                                                                                      |       str        |    N     |
 
 ### Model defaults
 
@@ -197,10 +199,76 @@ The SQLMesh project-level `model_defaults` key supports the following options, d
 - pre_statements (described [here](../concepts/models/sql_models.md#pre--and-post-statements))
 - post_statements (described [here](../concepts/models/sql_models.md#pre--and-post-statements))
 - on_virtual_update (described [here](../concepts/models/sql_models.md#on-virtual-update-statements))
+- grants (described [below](#grants), merged per privilege)
+- grants_target_layer (described [below](#grants); only applied to a model whose merged grants are non-empty)
 
 The `gateway` default applies to managed SQL, Python, and seed models. It does not apply to
 external models because an external model's `gateway` selects a gateway-specific source
 definition. Set that gateway explicitly in `external_models.yaml` when needed.
+
+### Grants
+
+!!! warning
+
+    Grant sync is authoritative: on every plan/run, SQLMesh revokes any privilege/grantee on the
+    managed object that isn't present in the model's resolved `grants`. Don't manage grants on a
+    SQLMesh-managed object outside of SQLMesh, or they'll be revoked.
+
+`model_defaults.grants` sets a project-wide set of grants that every model inherits, merged with
+the model's own `grants` one privilege at a time:
+
+- A privilege the model sets **replaces** the default's grantee list for that privilege (the
+  lists are never concatenated — concatenating would make it impossible to remove a default
+  grantee from a specific model).
+- A privilege the model doesn't mention is **inherited** from the default.
+- A privilege explicitly set to `NULL` in the model **removes** that inherited privilege.
+
+```yaml linenums="1"
+model_defaults:
+  dialect: snowflake
+  grants:
+    select: [analyst_role, "@VAR('bi_role')"]
+  grants_target_layer: virtual
+```
+
+```python linenums="1"
+from sqlmesh.core.config import Config, ModelDefaultsConfig
+
+config = Config(
+  model_defaults=ModelDefaultsConfig(
+    dialect="snowflake",
+    grants={"select": ["analyst_role", "@VAR('bi_role')"]},
+    grants_target_layer="virtual",
+  ),
+)
+```
+
+A model can opt out of (or into) managed grants independently of the defaults:
+
+- `grants NULL` (or `grants=None` in a Python model) means **unmanaged**: the model's
+  `grants` is `None` and no defaults are applied, as if `model_defaults.grants` were unset for
+  that model.
+- `grants ()` keeps its existing meaning: **managed**, with every privilege revoked. Unlike
+  `NULL`, this does *not* inherit any default privilege either, since the model explicitly asked
+  for nothing to be granted.
+
+Default grants are **silently dropped** for model kinds that don't support grants (`EMBEDDED`,
+`EXTERNAL`, and other non-materialized, non-view kinds). An *explicit* grant on one of those
+kinds still raises the usual `grants cannot be set for <KIND> models` error.
+
+`grants_target_layer` from `model_defaults` is only applied to a model whose merged grants end
+up non-empty, so turning it on alone (with no grants anywhere) never changes another model's
+fingerprint.
+
+On engines that don't support grants, SQLMesh logs a warning instead of applying anything.
+
+**dbt models are out of scope.** `model_defaults.grants`/`grants_target_layer` are not applied to
+dbt models; use dbt's own `+grants` config in `dbt_project.yml` instead.
+
+**First plan after enabling defaults:** for most model kinds, turning on `model_defaults.grants`
+(or changing it) produces a **metadata-only** change — a virtual update and a grant sync, with no
+backfill. For [seed models](#seed-models), grants are part of the data fingerprint, so enabling or
+changing default grants causes every affected seed to be **reloaded**.
 
 
 ### Model Naming
