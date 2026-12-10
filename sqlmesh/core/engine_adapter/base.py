@@ -10,6 +10,7 @@ the SnapshotEvaluator delegate them to engine adapters so these components can b
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import itertools
 import logging
 import sys
@@ -74,6 +75,10 @@ if t.TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Some engines can't run certain DDL inside a transaction. `alter_table` sets this for the
+# duration of the operation so that the nested `execute()` calls also skip transactions.
+_NO_TRANSACTION = contextvars.ContextVar("sqlmesh_no_transaction", default=False)
+
 MERGE_TARGET_ALIAS = "__MERGE_TARGET__"
 MERGE_SOURCE_ALIAS = "__MERGE_SOURCE__"
 
@@ -98,6 +103,8 @@ class EngineAdapter:
     DEFAULT_BATCH_SIZE = 10000
     DATA_OBJECT_FILTER_BATCH_SIZE = 4000
     SUPPORTS_TRANSACTIONS = True
+    # Some engines can't run certain DDL statements (e.g. ALTER COLUMN) inside a transaction.
+    SUPPORTS_TRANSACTIONAL_ALTER_TABLE = True
     SUPPORTS_INDEXES = False
     COMMENT_CREATION_TABLE = CommentCreationTable.IN_SCHEMA_DEF_CTAS
     COMMENT_CREATION_VIEW = CommentCreationView.IN_SCHEMA_DEF_AND_COMMANDS
@@ -1250,11 +1257,20 @@ class EngineAdapter:
             table_format: The table format of the target table, if any. Engines that require
                 format-specific DDL to alter a table use it to adjust the generated statements.
         """
-        with self.transaction():
-            for alter_expression in [
-                x.expression if isinstance(x, TableAlterOperation) else x for x in alter_expressions
-            ]:
-                self.execute(alter_expression)
+        if self.SUPPORTS_TRANSACTIONAL_ALTER_TABLE:
+            with self.transaction():
+                self._execute_alter_expressions(alter_expressions)
+        else:
+            with self._without_transaction():
+                self._execute_alter_expressions(alter_expressions)
+
+    def _execute_alter_expressions(
+        self, alter_expressions: t.Union[t.List[exp.Alter], t.List[TableAlterOperation]]
+    ) -> None:
+        for alter_expression in [
+            x.expression if isinstance(x, TableAlterOperation) else x for x in alter_expressions
+        ]:
+            self.execute(alter_expression)
 
     def create_view(
         self,
@@ -2583,6 +2599,14 @@ class EngineAdapter:
             self.execute(dcl_exprs)
 
     @contextlib.contextmanager
+    def _without_transaction(self) -> t.Iterator[None]:
+        token = _NO_TRANSACTION.set(True)
+        try:
+            yield
+        finally:
+            _NO_TRANSACTION.reset(token)
+
+    @contextlib.contextmanager
     def transaction(
         self,
         condition: t.Optional[bool] = None,
@@ -2597,7 +2621,8 @@ class EngineAdapter:
                 Ignored by the base implementation.
         """
         if (
-            self._connection_pool.is_transaction_active
+            _NO_TRANSACTION.get()
+            or self._connection_pool.is_transaction_active
             or not self.SUPPORTS_TRANSACTIONS
             or (condition is not None and not condition)
         ):

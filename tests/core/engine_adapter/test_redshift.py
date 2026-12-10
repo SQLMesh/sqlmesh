@@ -288,6 +288,25 @@ def test_varchar_size_workaround(make_mocked_engine_adapter: t.Callable, mocker:
     ]
 
 
+def test_alter_table_runs_outside_transaction(make_mocked_engine_adapter: t.Callable):
+    adapter = make_mocked_engine_adapter(RedshiftEngineAdapter)
+
+    adapter.alter_table(
+        [
+            parse_one(
+                'ALTER TABLE "test_table" ALTER COLUMN "c" TYPE VARCHAR(355)',
+                dialect="redshift",
+            )
+        ]
+    )
+
+    adapter.cursor.begin.assert_not_called()
+    adapter.cursor.commit.assert_not_called()
+    assert to_sql_calls(adapter) == [
+        'ALTER TABLE "test_table" ALTER COLUMN "c" TYPE VARCHAR(355)',
+    ]
+
+
 def test_sync_grants_config(make_mocked_engine_adapter: t.Callable, mocker: MockerFixture):
     adapter = make_mocked_engine_adapter(RedshiftEngineAdapter)
     relation = exp.to_table("test_schema.test_table", dialect="redshift")

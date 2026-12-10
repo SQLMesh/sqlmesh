@@ -50,6 +50,8 @@ class RedshiftEngineAdapter(
     # Redshift doesn't support comments for VIEWs WITH NO SCHEMA BINDING (which we always use)
     COMMENT_CREATION_VIEW = CommentCreationView.UNSUPPORTED
     SUPPORTS_REPLACE_TABLE = False
+    # Redshift rejects ALTER TABLE ... ALTER COLUMN inside a transaction block.
+    SUPPORTS_TRANSACTIONAL_ALTER_TABLE = False
     SUPPORTS_GRANTS = True
     SUPPORTS_MULTIPLE_GRANT_PRINCIPALS = True
 
