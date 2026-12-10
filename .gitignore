@@ -163,5 +163,8 @@ metastore_db/
 spark-warehouse/
 
 # claude
-.claude/
+.claude/*
+!.claude/agents/
 
+# QA plans written by the qa-reviewer agent
+plans/
