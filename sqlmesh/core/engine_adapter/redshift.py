@@ -58,6 +58,17 @@ class RedshiftEngineAdapter(
 
     @contextlib.contextmanager
     def _without_transaction(self) -> t.Iterator[None]:
+        # An ALTER that is already inside a caller's transaction cannot be made
+        # nontransactional here: toggling autocommit does not end that transaction,
+        # and committing/rolling it back would interfere with the caller's work.
+        # Fail fast instead and require the caller to run the ALTER outside a
+        # transaction (which is what the migration path now does).
+        if self._connection_pool.is_transaction_active:
+            raise SQLMeshError(
+                "Redshift does not support transactional ALTER TABLE statements. "
+                "Run alter_table() outside an active transaction."
+            )
+
         # redshift_connector starts a transaction implicitly on execute unless autocommit
         # is enabled, so suppressing SQLMesh's transaction() alone is not enough.
         with super()._without_transaction():
