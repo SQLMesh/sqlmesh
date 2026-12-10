@@ -25,7 +25,7 @@ from sqlmesh.core.engine_adapter import (
     [
         (DorisEngineAdapter, True),
         (DuckDBEngineAdapter, True),
-        (FabricEngineAdapter, True),
+        (FabricEngineAdapter, False),
         (RisingwaveEngineAdapter, True),
         (StarRocksEngineAdapter, True),
         (BigQueryEngineAdapter, False),

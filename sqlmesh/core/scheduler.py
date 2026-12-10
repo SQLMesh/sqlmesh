@@ -234,6 +234,7 @@ class Scheduler:
         snapshots = parent_snapshots_by_name(snapshot, self.snapshots)
 
         is_deployable = deployability_index.is_deployable(snapshot)
+        use_half_open_time_bounds = False
 
         if (
             invalidate_refresh
@@ -288,6 +289,7 @@ class Scheduler:
                     interval,
                     is_dev=not is_deployable,
                 )
+                use_half_open_time_bounds = True
 
         wap_id = self.snapshot_evaluator.evaluate(
             snapshot,
@@ -300,6 +302,7 @@ class Scheduler:
             deployability_index=deployability_index,
             batch_index=batch_index,
             target_table_exists=target_table_exists,
+            use_half_open_time_bounds=use_half_open_time_bounds,
             **kwargs,
         )
         audit_results = self._audit_snapshot(
@@ -1307,14 +1310,24 @@ def _validate_refresh_time_column(
         exp.DataType.Type.TIMESTAMPTZ,
         exp.DataType.Type.DATETIME,
         exp.DataType.Type.DATETIME2,
+        exp.DataType.Type.TIMESTAMP_S,
+        exp.DataType.Type.TIMESTAMP_MS,
+        exp.DataType.Type.TIMESTAMP_NS,
     ):
-        # Lower timestamp precision can round the inclusive upper bound outward.
-        if data_type.expressions and any(
-            not parameter.this.is_int or int(parameter.this.this) < 6
-            for parameter in data_type.expressions
-        ):
-            raise SQLMeshError("Refresh invalidation requires full timestamp precision")
-        if not data_type.expressions and not (
+        # The adapter uses half-open bounds. Both must survive the physical and
+        # formatter casts exactly, including at reduced timestamp precision.
+        precision = {
+            exp.DataType.Type.TIMESTAMP_S: 0,
+            exp.DataType.Type.TIMESTAMP_MS: 3,
+            exp.DataType.Type.TIMESTAMP_NS: 9,
+        }.get(data_type.this)
+        if data_type.expressions:
+            if len(data_type.expressions) != 1 or not data_type.expressions[0].this.is_int:
+                raise SQLMeshError("Refresh invalidation cannot establish timestamp precision")
+            precision = int(data_type.expressions[0].this.this)
+            if precision < 0:
+                raise SQLMeshError("Refresh invalidation cannot establish timestamp precision")
+        if precision is None and not (
             dialect in {"duckdb", "postgres", "risingwave"}
             or (
                 dialect in {"tsql", "fabric"}
@@ -1326,6 +1339,12 @@ def _validate_refresh_time_column(
             )
         ):
             raise SQLMeshError("Refresh invalidation cannot establish default timestamp precision")
+        if precision is not None and precision < 6:
+            for bound in interval:
+                if to_datetime(bound).microsecond % (10 ** (6 - precision)):
+                    raise SQLMeshError(
+                        "Refresh invalidation bounds exceed the time column precision"
+                    )
         return
     elif data_type.is_type(*exp.DataType.TEXT_TYPES, *exp.DataType.INTEGER_TYPES):
         time_format = model.time_column.format or ""

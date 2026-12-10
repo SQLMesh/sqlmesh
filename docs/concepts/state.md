@@ -33,12 +33,18 @@ connection does not expose that contract and retains the previous refresh behavi
 Protected refreshes require aligned model bounds and a time-column type and format
 that preserve the destructive range. SQLMesh rejects unprovable precision before
 warehouse writes, including hourly DATE ranges and date-truncated hourly formats.
-Unproven timestamp defaults are also rejected. Daily DATE/full-precision TIMESTAMP
-and supported ordered date formats remain supported. Physical time columns and the
+Unproven timestamp defaults are also rejected. Half-open DELETE bounds support reduced
+timestamp precision when both boundaries are exactly representable, including ordinary
+daily DuckDB TIMESTAMP_MS loads. Daily DATE and supported ordered date formats remain
+supported. Physical time columns and the
 DELETE formatter must have matching timezone semantics; mixed zoned/unzoned
 comparisons are rejected without assuming the warehouse session timezone.
-For eligible Trino refreshes, use DATE or full-precision TIMESTAMP(6) with matching
+For eligible Trino refreshes, use DATE or explicitly specified timestamp precision with matching
 physical/formatter timezone semantics.
+
+Half-open bounds are enabled only after protected refresh validation and acknowledged
+invalidation. Ordinary loads without this protection retain their inclusive time-column
+formatting, including coarse columns and date-truncated hourly formats.
 
 Active overlapping warehouse evaluations, queries still running remotely, and Athena
 Hive refreshes are outside this guarantee. Writers must use compatible runtimes;

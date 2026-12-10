@@ -844,8 +844,11 @@ def test_insert_overwrite_time_partition_hive(
         {"my_catalog": "unknown"},
     ],
 )
+@pytest.mark.parametrize("use_half_open_time_bounds", [False, True])
 def test_insert_overwrite_time_partition_iceberg(
-    make_mocked_engine_adapter: t.Callable, catalog_type_overrides: t.Dict[str, str]
+    make_mocked_engine_adapter: t.Callable,
+    catalog_type_overrides: t.Dict[str, str],
+    use_half_open_time_bounds: bool,
 ):
     config = TrinoConnectionConfig(
         user="user",
@@ -866,11 +869,17 @@ def test_insert_overwrite_time_partition_iceberg(
         time_column="b",
         time_formatter=lambda x, _: exp.Literal.string(to_ds(x)),
         target_columns_to_types={"a": exp.DataType.build("INT"), "b": exp.DataType.build("STRING")},
+        use_half_open_time_bounds=use_half_open_time_bounds,
     )
 
+    predicate = (
+        "\"b\" >= '2022-01-01' AND \"b\" < '2022-01-03'"
+        if use_half_open_time_bounds
+        else "\"b\" BETWEEN '2022-01-01' AND '2022-01-02'"
+    )
     assert to_sql_calls(adapter) == [
-        'DELETE FROM "my_catalog"."schema"."test_table" WHERE "b" BETWEEN \'2022-01-01\' AND \'2022-01-02\'',
-        'INSERT INTO "my_catalog"."schema"."test_table" ("a", "b") SELECT "a", "b" FROM (SELECT "a", "b" FROM "tbl") AS "_subquery" WHERE "b" BETWEEN \'2022-01-01\' AND \'2022-01-02\'',
+        f'DELETE FROM "my_catalog"."schema"."test_table" WHERE {predicate}',
+        f'INSERT INTO "my_catalog"."schema"."test_table" ("a", "b") SELECT "a", "b" FROM (SELECT "a", "b" FROM "tbl") AS "_subquery" WHERE {predicate}',
     ]
 
 

@@ -52,6 +52,158 @@ def read(state, snapshot):
     return state.get_snapshots([snapshot])[snapshot.snapshot_id]
 
 
+@pytest.mark.parametrize("existing_day", [False, True])
+def test_ordinary_timestamp_ms_load(refresh_state, tmp_path, existing_day):
+    """An empty table and a new day both load through native DuckDB and PG state."""
+    import duckdb
+    from sqlglot import exp
+    from sqlmesh.core.environment import EnvironmentNamingInfo
+    from sqlmesh.core.model import IncrementalByTimeRangeKind
+    from sqlmesh.core.scheduler import Scheduler
+    from sqlmesh.core.snapshot.evaluator import SnapshotEvaluator
+    from sqlmesh.utils import CompletionStatus
+
+    state, _ = refresh_state
+    model = SqlModel(
+        name="recovery.milliseconds",
+        dialect="duckdb",
+        start="2026-11-05",
+        kind=IncrementalByTimeRangeKind(time_column="ds"),
+        columns={
+            "ds": exp.DataType.build("TIMESTAMP_MS", dialect="duckdb"),
+            "id": exp.DataType.build("INT"),
+        },
+        query=parse_one("SELECT ds, id FROM timestamp_source"),
+    )
+    snapshot = Snapshot.from_node(model, nodes={model.fqn: model}, version="milliseconds")
+    snapshot.change_category = SnapshotChangeCategory.BREAKING
+    state.push_snapshots([snapshot])
+    warehouse = create_engine_adapter(lambda: duckdb.connect(str(tmp_path / "ms.db")), "duckdb")
+    evaluator = SnapshotEvaluator(warehouse)
+    scheduler = Scheduler([snapshot], evaluator, state, default_catalog=None)
+    try:
+        warehouse.create_schema("sqlmesh__recovery")
+        for table in ("timestamp_source", snapshot.table_name()):
+            warehouse.create_table(table, model.columns_to_types_or_raise)
+        if existing_day:
+            warehouse.execute(
+                f"INSERT INTO {snapshot.table_name()} VALUES ('2026-11-05 12:00:00.123', 5)"
+            )
+            state.add_interval(snapshot, "2026-11-05", "2026-11-05")
+        day = "2026-11-06" if existing_day else "2026-11-05"
+        warehouse.execute(f"INSERT INTO timestamp_source VALUES ('{day} 12:00:00.123', 6)")
+        assert (
+            scheduler.run(
+                EnvironmentNamingInfo(name="prod"),
+                start=day,
+                end=day,
+                execution_time="2026-11-08",
+                ignore_cron=True,
+                end_bounded=True,
+            )
+            == CompletionStatus.SUCCESS
+        )
+        assert warehouse.fetchall(f"SELECT id FROM {snapshot.table_name()} ORDER BY id") == (
+            [(5,), (6,)] if existing_day else [(6,)]
+        )
+        assert read(state, snapshot).intervals == [
+            (DAY[0], to_timestamp("2026-11-07") if existing_day else DAY[1])
+        ]
+    finally:
+        evaluator.close()
+
+
+@pytest.mark.parametrize(
+    "data_type", ["TIMESTAMP_S", "TIMESTAMP_MS", "TIMESTAMP(3)", "TIMESTAMP", "TIMESTAMP_NS"]
+)
+def test_timestamp_refresh_half_open_failure(refresh_state, tmp_path, mocker, data_type):
+    """A failed native DELETE/INSERT loses only the invalidated day, then repairs it."""
+    import duckdb
+    from sqlglot import exp
+    from sqlmesh.core.environment import EnvironmentNamingInfo
+    from sqlmesh.core.model import IncrementalByTimeRangeKind
+    from sqlmesh.core.scheduler import Scheduler
+    from sqlmesh.core.snapshot.evaluator import SnapshotEvaluator
+    from sqlmesh.utils import CompletionStatus
+
+    state, _ = refresh_state
+    model = SqlModel(
+        name="recovery.half_open",
+        dialect="duckdb",
+        start="2026-11-04",
+        kind=IncrementalByTimeRangeKind(time_column="ds"),
+        columns={
+            "ds": exp.DataType.build(data_type, dialect="duckdb"),
+            "id": exp.DataType.build("INT"),
+        },
+        query=parse_one("SELECT ds, id FROM timestamp_source"),
+    )
+    snapshot = Snapshot.from_node(model, nodes={model.fqn: model}, version="half_open")
+    snapshot.change_category = SnapshotChangeCategory.BREAKING
+    state.push_snapshots([snapshot])
+    state.add_interval(snapshot, "2026-11-04", "2026-11-06")
+    warehouse = create_engine_adapter(lambda: duckdb.connect(str(tmp_path / "half.db")), "duckdb")
+    evaluator = SnapshotEvaluator(warehouse)
+    scheduler = Scheduler([snapshot], evaluator, state, default_catalog=None)
+    try:
+        warehouse.create_schema("sqlmesh__recovery")
+        for table in ("timestamp_source", snapshot.table_name()):
+            warehouse.create_table(table, model.columns_to_types_or_raise)
+        warehouse.execute(
+            f"INSERT INTO {snapshot.table_name()} VALUES "
+            "('2026-11-04 23:59:59', 4), ('2026-11-05 00:00:00', 5), "
+            "('2026-11-05 23:59:59', 6), ('2026-11-06 00:00:00', 7)"
+        )
+        warehouse.execute("INSERT INTO timestamp_source VALUES ('2026-11-05 00:00:00', 8)")
+        failure = mocker.patch.object(
+            evaluator.get_adapter(model.gateway),
+            "_insert_append_query",
+            side_effect=RuntimeError("INSERT failed after DELETE"),
+        )
+        args = (snapshot, "2026-11-05", "2026-11-05", "2026-11-08")
+        from sqlmesh.core.snapshot import DeployabilityIndex
+
+        with pytest.raises(RuntimeError, match="INSERT failed"):
+            scheduler.evaluate(
+                *args,
+                DeployabilityIndex.all_deployable(),
+                0,
+                target_table_exists=True,
+                invalidate_refresh=True,
+            )
+        assert warehouse.fetchall(f"SELECT id FROM {snapshot.table_name()} ORDER BY id") == [
+            (4,),
+            (7,),
+        ]
+        assert read(state, snapshot).intervals == [
+            (to_timestamp("2026-11-04"), DAY[0]),
+            (DAY[1], to_timestamp("2026-11-07")),
+        ]
+        state.compact_intervals()
+        mocker.stop(failure)
+        assert (
+            scheduler.run(
+                EnvironmentNamingInfo(name="prod"),
+                start="2026-11-04",
+                end="2026-11-06",
+                execution_time="2026-11-08",
+                ignore_cron=True,
+                end_bounded=True,
+            )
+            == CompletionStatus.SUCCESS
+        )
+        assert warehouse.fetchall(f"SELECT id FROM {snapshot.table_name()} ORDER BY id") == [
+            (4,),
+            (7,),
+            (8,),
+        ]
+        assert read(state, snapshot).intervals == [
+            (to_timestamp("2026-11-04"), to_timestamp("2026-11-07"))
+        ]
+    finally:
+        evaluator.close()
+
+
 @pytest.mark.parametrize(
     "remove_clock,repair_clock", [(2000, 3000), (2000, 2000), (500, 600), (2000, 1500)]
 )
