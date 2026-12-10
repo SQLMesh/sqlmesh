@@ -2587,8 +2587,16 @@ class EngineAdapter:
     def transaction(
         self,
         condition: t.Optional[bool] = None,
+        *,
+        catalog: t.Optional[str] = None,
     ) -> t.Iterator[None]:
-        """A transaction context manager."""
+        """A transaction context manager.
+
+        Args:
+            condition: Whether to start a transaction. Defaults to starting one if supported.
+            catalog: Destination catalog for adapters that must select it before starting a transaction.
+                Ignored by the base implementation.
+        """
         if (
             self._connection_pool.is_transaction_active
             or not self.SUPPORTS_TRANSACTIONS
@@ -2603,7 +2611,7 @@ class EngineAdapter:
                 self.ping()
             except Exception:
                 logger.info("Connection to the database was lost. Reconnecting...")
-                self._connection_pool.close()
+                self._reset_connection_for_transaction(catalog)
 
         self._connection_pool.begin()
         try:
@@ -2613,6 +2621,9 @@ class EngineAdapter:
             raise e
         else:
             self._connection_pool.commit()
+
+    def _reset_connection_for_transaction(self, catalog: t.Optional[str]) -> None:
+        self._connection_pool.close()
 
     @contextlib.contextmanager
     def session(self, properties: SessionProperties) -> t.Iterator[None]:

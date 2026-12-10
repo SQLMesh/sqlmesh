@@ -460,7 +460,8 @@ class BaseDuckDBConnectionConfig(ConnectionConfig):
                     if isinstance(path_options, DuckDBAttachOptions):
                         query = path_options.to_sql(alias)
                     else:
-                        query = f"ATTACH IF NOT EXISTS '{path_options}'"
+                        path_literal = exp.Literal.string(path_options).sql(dialect="duckdb")
+                        query = f"ATTACH IF NOT EXISTS {path_literal}"
                         if not path_options.startswith("md:"):
                             query += f" AS {alias}"
                     cursor.execute(query)
@@ -1953,6 +1954,7 @@ class FabricConnectionConfig(MSSQLConnectionConfig):
             "tenant_id": self.tenant_id,
             "user": self.user,
             "password": self.password,
+            "autocommit": self.autocommit,
         }
 
 

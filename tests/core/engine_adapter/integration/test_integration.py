@@ -4050,7 +4050,7 @@ def test_unicode_characters(ctx: TestContext, tmp_path: Path):
     SELECT 1 as id
     """
 
-    (tmp_path / "models" / "客户数据.sql").write_text(model_def)
+    (tmp_path / "models" / "客户数据.sql").write_text(model_def, encoding="utf-8")
 
     context = ctx.create_context(path=tmp_path)
     context.plan(auto_apply=True, no_prompts=True)

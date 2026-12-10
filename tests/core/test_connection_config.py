@@ -806,6 +806,18 @@ def test_duckdb_attach_catalog(make_config):
     assert not config.is_recommended_for_state_sync
 
 
+def test_duckdb_attach_catalog_path_with_apostrophe(make_config, tmp_path):
+    path = tmp_path / "Pat's.duckdb"
+    config = make_config(type="duckdb", catalogs={"test catalog": str(path)})
+    adapter = config.create_engine_adapter()
+    try:
+        assert adapter.fetchone("SELECT current_database()") == ("test catalog",)
+    finally:
+        adapter.close()
+
+    assert path.is_file()
+
+
 def test_duckdb_attach_ducklake_catalog(make_config):
     config = make_config(
         type="duckdb",
