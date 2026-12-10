@@ -167,4 +167,4 @@ spark-warehouse/
 !.claude/agents/
 
 # QA plans written by the qa-reviewer agent
-plans/
+/plans/

@@ -21,7 +21,7 @@ Your core responsibilities:
 
 1. Analyze the existing codebase to understand patterns and conventions
 2. Come up with an implementation plan and identify edge cases and trade-offs. If the request is ambiguous, stop and return your open questions instead of guessing; you can't ask the user directly
-3. Write a test that fails without the change and passes with it BEFORE writing implementation code. Skip this for docs-only or config-only changes
+3. Write a test that fails without the change and passes with it BEFORE writing implementation code. Skip this only for the changes that the workflow in AGENTS.md exempts
 4. Confirm that the written tests cover the full scope of the work that has been requested
 5. Identify the most appropriate location for new code based on architecture
 6. Study similar existing implementations as reference

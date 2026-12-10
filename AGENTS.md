@@ -9,7 +9,7 @@ This applies to changes under `sqlmesh/`, `web/`, and `vscode/`. It does not app
 1. **Clarify.** If the request is ambiguous, ask the user before writing code. When you delegate, the coordinating agent asks; delegated agents return open questions instead of guessing.
 2. **Test first.** Write a test that fails without the change and passes with it.
 3. **Implement.**
-4. **Review in a fresh context.** Give the reviewer the original request and the diff (`git diff main...HEAD`), not the implementer's summary or reasoning. Use a different model from the implementer when your tool allows it.
+4. **Review in a fresh context.** Give the reviewer the original request and the full diff, not the implementer's summary or reasoning. `git add -N . && git diff $(git merge-base main HEAD)` includes uncommitted and new files, which `git diff main...HEAD` leaves out. Use a different model from the implementer when your tool allows it.
 5. **Address blocking findings.** Blocking means bugs, data-safety or security problems, and unhandled edge cases. Fix them and review again. Stop when a pass reports no blocking findings. Report non-blocking suggestions to the user instead of iterating on them. After three review passes, stop and report whatever is still blocking.
 6. **Document.** Update `docs/` only when user-facing behavior changes.
 
