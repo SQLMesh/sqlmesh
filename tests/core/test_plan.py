@@ -3172,6 +3172,11 @@ def test_minimum_backfill_and_preview_intervals_are_independent(make_snapshot):
         assert rebuilt.restatements == plan.restatements
         assert rebuilt.execution_time_ is None
 
+        changed_end = builder.set_end("today").build()
+        assert changed_end.provided_end == to_datetime("2026-06-02")
+        assert changed_end.start_override_per_model == plan.start_override_per_model
+        assert changed_end.restatements == plan.restatements
+
 
 @time_machine.travel("2026-06-02 00:00:00 UTC", tick=False)
 @pytest.mark.parametrize(
@@ -3236,7 +3241,7 @@ def test_minimum_intervals_with_inclusive_end_edits(make_snapshot):
             enable_preview=True,
             is_dev=True,
         ).build()
-    assert mutated.start_override_per_model == {snapshot.name: to_datetime("2026-05-31")}
+    assert mutated.start_override_per_model == {snapshot.name: to_datetime("2026-06-01")}
     assert mutated.start_override_per_model == fresh.start_override_per_model
     assert mutated.missing_intervals == fresh.missing_intervals
     assert mutated.deployability_index == fresh.deployability_index

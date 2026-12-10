@@ -8,7 +8,7 @@ from sqlmesh.core.state_sync import StateReader
 from sqlmesh.core.snapshot import Snapshot, SnapshotId, SnapshotIdAndVersion, SnapshotNameVersion
 from sqlmesh.core.snapshot.definition import Interval
 from sqlmesh.utils.dag import DAG
-from sqlmesh.utils.date import TimeLike, make_exclusive, now_timestamp, to_datetime
+from sqlmesh.utils.date import TimeLike, is_date, make_exclusive, now_timestamp, to_datetime
 
 logger = logging.getLogger(__name__)
 
@@ -244,8 +244,10 @@ def calculate_start_override_per_model(
 
     plan_execution_time_dt = to_datetime(plan_execution_time)
     plan_start_dt = to_datetime(plan_start, relative_base=plan_execution_time_dt)
-    plan_end_dt = to_datetime(
-        plan_end or plan_execution_time_dt, relative_base=plan_execution_time_dt
+    plan_end_dt = (
+        make_exclusive(plan_end)
+        if plan_end and is_date(plan_end)
+        else to_datetime(plan_end or plan_execution_time_dt, relative_base=plan_execution_time_dt)
     )
 
     # we need to take the DAG into account so that parent models can be expanded to cover at least as much as their children

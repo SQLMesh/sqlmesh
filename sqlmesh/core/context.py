@@ -1953,6 +1953,10 @@ class GenericContext(BaseContext, t.Generic[C]):
             and self.config.virtual_environment_mode.is_full
         )
 
+        # Keep the previous constructor keywords for custom builders when no minimum is requested.
+        minimum_interval_kwargs: t.Dict[str, t.Any] = (
+            {"min_intervals": min_intervals} if min_intervals else {"start_override_per_model": {}}
+        )
         return self.PLAN_BUILDER_TYPE(
             context_diff=context_diff,
             start=start,
@@ -1985,7 +1989,7 @@ class GenericContext(BaseContext, t.Generic[C]):
             preview_min_intervals=preview_min_intervals or 0,
             end_bounded=not run,
             ensure_finalized_snapshots=self.config.plan.use_finalized_state,
-            min_intervals=min_intervals,
+            **minimum_interval_kwargs,
             end_override_per_model=max_interval_end_per_model,
             console=self.console,
             user_provided_flags=user_provided_flags,
