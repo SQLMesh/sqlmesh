@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import logging
 import typing as t
 
@@ -54,6 +55,19 @@ class RedshiftEngineAdapter(
     SUPPORTS_TRANSACTIONAL_ALTER_TABLE = False
     SUPPORTS_GRANTS = True
     SUPPORTS_MULTIPLE_GRANT_PRINCIPALS = True
+
+    @contextlib.contextmanager
+    def _without_transaction(self) -> t.Iterator[None]:
+        # redshift_connector starts a transaction implicitly on execute unless autocommit
+        # is enabled, so suppressing SQLMesh's transaction() alone is not enough.
+        with super()._without_transaction():
+            connection = self.connection
+            previous_autocommit = connection.autocommit
+            connection.autocommit = True
+            try:
+                yield
+            finally:
+                connection.autocommit = previous_autocommit
 
     SCHEMA_DIFFER_KWARGS = {
         "parameterized_type_defaults": {

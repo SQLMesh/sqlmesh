@@ -290,6 +290,8 @@ def test_varchar_size_workaround(make_mocked_engine_adapter: t.Callable, mocker:
 
 def test_alter_table_runs_outside_transaction(make_mocked_engine_adapter: t.Callable):
     adapter = make_mocked_engine_adapter(RedshiftEngineAdapter)
+    connection = adapter.connection
+    connection.autocommit = False
 
     adapter.alter_table(
         [
@@ -302,9 +304,21 @@ def test_alter_table_runs_outside_transaction(make_mocked_engine_adapter: t.Call
 
     adapter.cursor.begin.assert_not_called()
     adapter.cursor.commit.assert_not_called()
+    assert connection.autocommit is False
     assert to_sql_calls(adapter) == [
         'ALTER TABLE "test_table" ALTER COLUMN "c" TYPE VARCHAR(355)',
     ]
+
+
+def test_without_transaction_enables_driver_autocommit(make_mocked_engine_adapter: t.Callable):
+    adapter = make_mocked_engine_adapter(RedshiftEngineAdapter)
+    connection = adapter.connection
+    connection.autocommit = False
+
+    with adapter._without_transaction():
+        assert connection.autocommit is True
+
+    assert connection.autocommit is False
 
 
 def test_sync_grants_config(make_mocked_engine_adapter: t.Callable, mocker: MockerFixture):
