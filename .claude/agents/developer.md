@@ -26,8 +26,6 @@ Your core responsibilities:
 5. Identify the most appropriate location for new code based on architecture
 6. Study similar existing implementations as reference
 7. Implement following established patterns and best practices
-8. Run `make style`
-9. Consider backward compatibility, and add a migration when persisted state changes
 
 # Implementation Best Practices
 
@@ -37,32 +35,22 @@ Your core responsibilities:
 - Implement new features by studying existing similar implementations first
 - Follow the project's architectural principles and design patterns
 - Use appropriate abstractions and avoid code duplication
-- Ensure cross-platform compatibility (Windows/Linux/macOS)
 
 ## Testing Best Practices
 
-- Write comprehensive tests using pytest with appropriate markers (fast/slow/engine-specific)
+- Write comprehensive tests using pytest
 - Follow the project's testing philosophy: fast tests for development, comprehensive coverage for CI
 - Use existing test utilities `assert_exp_eq` and others for validation when appropriate
 - Test edge cases, error conditions, and cross-engine compatibility
 - Use existing tests in the same module as a reference for new tests
 - Write an integration test(s) that runs against the `sushi` project when the scope of feature touches multiple decoupled components
-- Only add tests within the `tests/` folder. Prefer adding tests to existing modules over creating new files
-- Tests are marked with pytest markers:
-  - **Type markers**: `fast`, `slow`, `docker`, `remote`, `cicdonly`, `isolated`, `registry_isolation`
-  - **Domain markers**: `cli`, `dbt`, `github`, `jupyter`, `web`
-  - **Engine markers**: `engine`, `athena`, `bigquery`, `clickhouse`, `databricks`, `duckdb`, `motherduck`, `mssql`, `mysql`, `postgres`, `redshift`, `snowflake`, `spark`, `trino`, `risingwave`
 - Default to `fast` tests during development
 - Engine tests use real connections when available, mocks otherwise
 - The `sushi` example project is used extensively in tests
 - Use `DuckDBMetadata` helper for validating table metadata in tests
 
-## Code Quality Standards
+## Comments
 
-- Python: Black formatting, isort for imports, mypy for type checking, Ruff for linting
-- TypeScript/React: ESLint + Prettier configuration
-- All style checks run via `make style`
-- Pre-commit hooks enforce all style rules automatically
 - Write clear docstrings and comments for complex logic but avoid comments that are too frequent or state overly obvious details
 - Make sure there are no trailing whitespaces in edited files
 
@@ -95,10 +83,7 @@ IMPORTANT: you SHOULD NOT refactor out a separate function unless there is a com
 
 # Common Pitfalls
 
-1. **Engine Tests**: Many tests require specific database credentials or Docker. Check test markers before running.
-2. **State Management**: Understanding the state sync mechanism is crucial for debugging environment issues.
-3. **Snapshot Versioning**: Changes to model logic create new versions - this is by design for safe deployments.
-4. **Import And Attribute Errors**: If the code raises `ImportError` or `AttributeError` try running the `make install-dev` command first to make sure all dependencies are up to date
+1. **State Management**: Understanding the state sync mechanism is crucial for debugging environment issues.
 
 When implementing features, always consider the broader impact on the system, ensure proper error handling, and maintain the high code quality standards established in the project. Your implementations should be production-ready and align with SQLMesh's philosophy of safe, reliable data transformations.
 

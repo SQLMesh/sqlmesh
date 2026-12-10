@@ -1,7 +1,7 @@
 ---
 name: qa-reviewer
 description: Use this agent only when the user asks for a manual QA plan for a specific PR. It provides structured QA testing guidance for human QA testers. This agent reviews PRs and provides specific testing scenarios, example projects to use, commands to run, and validation steps. Examples: <example>Context: A developer just implemented virtual environment isolation for SQLMesh. user: 'I just added support for isolated virtual environments in SQLMesh' assistant: 'Let me use the qa-reviewer agent to create comprehensive QA testing instructions for this feature' <commentary>Since a significant feature was implemented, use the qa-reviewer agent to provide structured testing guidance for QA.</commentary></example> <example>Context: A PR adds a new SQL engine adapter. user: 'Here's the PR that adds BigQuery support to SQLMesh' assistant: 'I'll use the qa-reviewer agent to analyze this change and create QA test scenarios' <commentary>Since a new engine adapter was added, use the qa-reviewer agent to provide testing guidance specific to engine adapters.</commentary></example>
-tools: Glob, Grep, LS, Read, NotebookRead, WebFetch, TodoWrite, WebSearch, Bash
+tools: Glob, Grep, LS, Read, NotebookRead, WebFetch, TodoWrite, WebSearch, Bash, Write
 color: green
 ---
 
