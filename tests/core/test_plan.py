@@ -3142,6 +3142,108 @@ def test_forward_only_preview_start_can_exceed_preview_min_intervals(make_snapsh
     }
 
 
+@time_machine.travel("2026-06-02 00:00:00 UTC", tick=False)
+def test_minimum_backfill_and_preview_intervals_are_independent(make_snapshot):
+    context_diff, snapshot = _make_forward_only_preview_context_diff(make_snapshot)
+    builder = PlanBuilder(
+        context_diff,
+        start="now",
+        end="today",
+        min_intervals=1,
+        backfill_models=iter([snapshot.name]),
+        preview_start="now",
+        preview_min_intervals=2,
+        enable_preview=True,
+        is_dev=True,
+    )
+    plan = builder.build()
+    assert plan.start_override_per_model == {snapshot.name: to_datetime("2026-06-01")}
+    assert plan.restatements == {
+        snapshot.snapshot_id: (to_timestamp("2026-05-31"), to_timestamp("2026-06-02"))
+    }
+    assert plan.execution_time_ is None
+
+    # Bounds remain relative to the same planning clock after cache invalidation.
+    with time_machine.travel("2026-06-03 00:00:00 UTC", tick=False):
+        rebuilt = builder.set_start("1 day ago").build()
+        assert rebuilt.provided_start == to_datetime("2026-06-01")
+        assert rebuilt.provided_end == to_datetime("2026-06-02")
+        assert rebuilt.start_override_per_model == plan.start_override_per_model
+        assert rebuilt.restatements == plan.restatements
+        assert rebuilt.execution_time_ is None
+
+
+@time_machine.travel("2026-06-02 00:00:00 UTC", tick=False)
+@pytest.mark.parametrize(
+    "start, default_start, static_start, expected_start",
+    [
+        pytest.param(None, None, None, None, id="automatic_preview_start"),
+        pytest.param(None, "2026-05-29", None, "2026-05-29", id="omitted_start_uses_default"),
+        pytest.param("today", "2026-05-29", None, "2026-06-01", id="explicit_start_wins"),
+        pytest.param(None, None, "2025-02-01", None, id="empty_derivation_replaces_static_map"),
+    ],
+)
+def test_minimum_intervals_preserve_start_provenance(
+    make_snapshot,
+    start: t.Optional[str],
+    default_start: t.Optional[str],
+    static_start: t.Optional[str],
+    expected_start: t.Optional[str],
+):
+    context_diff, snapshot = _make_forward_only_preview_context_diff(make_snapshot)
+    plan = PlanBuilder(
+        context_diff,
+        start=start,
+        default_start=default_start,
+        end="today",
+        min_intervals=1,
+        backfill_models=[snapshot.name],
+        start_override_per_model={snapshot.name: to_datetime(static_start)}
+        if static_start
+        else None,
+        enable_preview=True,
+        is_dev=True,
+    ).build()
+    assert plan.provided_start is not None
+    assert plan.start_override_per_model == (
+        {snapshot.name: to_datetime(expected_start)} if expected_start else {}
+    )
+
+
+@time_machine.travel("2026-06-02 00:00:00 UTC", tick=False)
+def test_minimum_intervals_with_inclusive_end_edits(make_snapshot):
+    context_diff, snapshot = _make_forward_only_preview_context_diff(make_snapshot)
+    builder = PlanBuilder(
+        context_diff,
+        start="today",
+        end="today",
+        execution_time="2026-06-02 00:00:00",
+        min_intervals=1,
+        backfill_models=iter([snapshot.name]),
+        enable_preview=True,
+        is_dev=True,
+    )
+    builder.build()
+    with time_machine.travel("2026-06-03 00:00:00 UTC", tick=False):
+        mutated = builder.set_start("2026-06-01").set_end("2026-06-01").build()
+        fresh = PlanBuilder(
+            context_diff,
+            start="2026-06-01",
+            end="2026-06-01",
+            execution_time="2026-06-02 00:00:00",
+            min_intervals=1,
+            backfill_models=[snapshot.name],
+            enable_preview=True,
+            is_dev=True,
+        ).build()
+    assert mutated.start_override_per_model == {snapshot.name: to_datetime("2026-05-31")}
+    assert mutated.start_override_per_model == fresh.start_override_per_model
+    assert mutated.missing_intervals == fresh.missing_intervals
+    assert mutated.deployability_index == fresh.deployability_index
+    assert mutated.selected_models_to_backfill == {snapshot.name}
+    assert mutated.execution_time_ == "2026-06-02 00:00:00"
+
+
 def test_restate_production_model_in_dev(make_snapshot, mocker: MockerFixture):
     snapshot = make_snapshot(
         SqlModel(

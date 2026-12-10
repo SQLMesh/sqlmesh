@@ -304,6 +304,10 @@ Executing model batches ━━━━━━━━━━━━━━━━━━�
 
 This will ensure that regardless of the plan `--start` date, all added or modified models will have at least `--min-intervals` intervals considered for backfill.
 
+When you supply `--end`, minimum intervals are calculated relative to that end instead of each model's latest completed production interval. Model end dates and cron schedules still apply, and upstream models may require earlier intervals to cover their downstream models.
+
+Changing a plan builder's start or end recalculates these minimum intervals from the current bounds. When the end is omitted, the existing production interval limits still apply. Forward-only preview intervals are controlled separately by `preview_min_intervals`.
+
 !!! info
 
     If you are running plans manually you can just adjust the `--start` date to be wide enough to cover the models in question.
