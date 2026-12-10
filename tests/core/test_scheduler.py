@@ -35,7 +35,7 @@ from sqlmesh.core.snapshot import (
     snapshots_to_dag,
 )
 from sqlmesh.utils.date import to_datetime, to_timestamp, DatetimeRanges, TimeLike
-from sqlmesh.utils.errors import CircuitBreakerError, NodeAuditsErrors
+from sqlmesh.utils.errors import CircuitBreakerError, NodeAuditsErrors, SQLMeshError
 
 
 @pytest.fixture
@@ -1020,6 +1020,178 @@ def test_before_all_environment_statements_called_first(mocker: MockerFixture, m
     execute_env_idx = call_order.index("execute_environment_statements")
     snapshots_to_create_idx = call_order.index("get_snapshots_to_create")
     assert env_statements_idx < execute_env_idx < snapshots_to_create_idx
+
+
+def _make_after_all_scheduler(
+    mocker: MockerFixture,
+    make_snapshot,
+    *,
+    evaluate_side_effect: t.Optional[BaseException] = None,
+) -> t.Tuple[Scheduler, t.Any, t.Any, Snapshot]:
+    """Builds a Scheduler with mocked state_sync/snapshot_evaluator/console for AFTER_ALL tests."""
+    model = SqlModel(
+        name="test.model_items",
+        query=parse_one("SELECT id, ds FROM raw.items"),
+        kind=IncrementalByTimeRangeKind(time_column=TimeColumn(column="ds")),
+    )
+    snapshot = make_snapshot(model)
+
+    state_sync = mocker.MagicMock()
+    state_sync.get_environment_statements.return_value = [mocker.MagicMock()]
+
+    snapshot_evaluator = mocker.MagicMock()
+    snapshot_evaluator.get_snapshots_to_create.return_value = []
+    if evaluate_side_effect is not None:
+        snapshot_evaluator.evaluate.side_effect = evaluate_side_effect
+
+    console = mocker.MagicMock()
+
+    scheduler = Scheduler(
+        snapshots=[snapshot],
+        snapshot_evaluator=snapshot_evaluator,
+        state_sync=state_sync,
+        default_catalog=None,
+        console=console,
+    )
+    return scheduler, state_sync, console, snapshot
+
+
+def _run_after_all_scheduler(
+    scheduler: Scheduler, snapshot: Snapshot, *, audit_only: bool = False
+) -> t.Tuple[t.List[t.Any], t.List[t.Any]]:
+    return scheduler.run_merged_intervals(
+        merged_intervals={snapshot: [(to_timestamp("2023-01-01"), to_timestamp("2023-01-02"))]},
+        deployability_index=DeployabilityIndex.create([snapshot]),
+        environment_naming_info=EnvironmentNamingInfo(name="test_env"),
+        run_environment_statements=True,
+        audit_only=audit_only,
+    )
+
+
+def _after_all_fails(*, runtime_stage, **kwargs):
+    if runtime_stage == RuntimeStage.AFTER_ALL:
+        raise SQLMeshError("after_all boom")
+
+
+def _before_all_fails(*, runtime_stage, **kwargs):
+    if runtime_stage == RuntimeStage.BEFORE_ALL:
+        raise SQLMeshError("before_all boom")
+
+
+def test_after_all_failure_does_not_mask_node_failure(mocker: MockerFixture, make_snapshot):
+    """A node/audit failure must still be reported as FAILURE even if AFTER_ALL also fails."""
+    scheduler, state_sync, console, snapshot = _make_after_all_scheduler(
+        mocker, make_snapshot, evaluate_side_effect=RuntimeError("blocking audit failed")
+    )
+    mocker.patch(
+        "sqlmesh.core.scheduler.execute_environment_statements", side_effect=_after_all_fails
+    )
+
+    errors, _ = _run_after_all_scheduler(scheduler, snapshot)
+
+    assert len(errors) == 1
+    state_sync.recycle.assert_called_once()
+    assert "after_all" in console.log_error.call_args[0][0]
+
+
+def test_after_all_failure_on_success_raises(mocker: MockerFixture, make_snapshot):
+    """If the workload succeeds, a failing AFTER_ALL is still raised (unchanged contract)."""
+    scheduler, state_sync, console, snapshot = _make_after_all_scheduler(mocker, make_snapshot)
+    mocker.patch(
+        "sqlmesh.core.scheduler.execute_environment_statements", side_effect=_after_all_fails
+    )
+
+    with pytest.raises(SQLMeshError, match="after_all boom"):
+        _run_after_all_scheduler(scheduler, snapshot)
+
+    state_sync.recycle.assert_called_once()
+    # The only failure is AFTER_ALL itself, so it must be raised, not merely logged.
+    console.log_error.assert_not_called()
+
+
+def test_after_all_failure_preserves_circuit_breaker(mocker: MockerFixture, make_snapshot):
+    """A CircuitBreakerError must still propagate so Context.run restarts, even if AFTER_ALL fails."""
+    scheduler, state_sync, console, snapshot = _make_after_all_scheduler(
+        mocker, make_snapshot, evaluate_side_effect=RuntimeError("node failed")
+    )
+    mocker.patch(
+        "sqlmesh.core.scheduler.execute_environment_statements", side_effect=_after_all_fails
+    )
+
+    with pytest.raises(CircuitBreakerError):
+        scheduler.run_merged_intervals(
+            merged_intervals={snapshot: [(to_timestamp("2023-01-01"), to_timestamp("2023-01-02"))]},
+            deployability_index=DeployabilityIndex.create([snapshot]),
+            environment_naming_info=EnvironmentNamingInfo(name="test_env"),
+            run_environment_statements=True,
+            circuit_breaker=lambda: True,
+        )
+
+    state_sync.recycle.assert_called_once()
+    assert "after_all" in console.log_error.call_args[0][0]
+
+
+def test_before_all_failure_skips_after_all_and_recycles(mocker: MockerFixture, make_snapshot):
+    """A BEFORE_ALL failure must raise, skip AFTER_ALL entirely, and still recycle."""
+    scheduler, state_sync, console, snapshot = _make_after_all_scheduler(mocker, make_snapshot)
+    mock_execute_env_statements = mocker.patch(
+        "sqlmesh.core.scheduler.execute_environment_statements", side_effect=_before_all_fails
+    )
+
+    with pytest.raises(SQLMeshError, match="before_all boom"):
+        _run_after_all_scheduler(scheduler, snapshot)
+
+    # Only the BEFORE_ALL call happened; AFTER_ALL must never run.
+    assert mock_execute_env_statements.call_count == 1
+    assert mock_execute_env_statements.call_args_list[0].kwargs["runtime_stage"] == (
+        RuntimeStage.BEFORE_ALL
+    )
+    state_sync.recycle.assert_called_once()
+
+
+def test_get_environment_statements_failure_recycles(mocker: MockerFixture, make_snapshot):
+    """A failure fetching environment statements must still recycle and must not mask itself."""
+    scheduler, state_sync, console, snapshot = _make_after_all_scheduler(mocker, make_snapshot)
+    state_sync.get_environment_statements.side_effect = RuntimeError("cannot load statements")
+    mock_execute_env_statements = mocker.patch(
+        "sqlmesh.core.scheduler.execute_environment_statements"
+    )
+
+    with pytest.raises(RuntimeError, match="cannot load statements"):
+        _run_after_all_scheduler(scheduler, snapshot)
+
+    mock_execute_env_statements.assert_not_called()
+    state_sync.recycle.assert_called_once()
+
+
+def test_recycle_failure_is_logged_not_raised(mocker: MockerFixture, make_snapshot):
+    """A failure inside state_sync.recycle() must never mask a successful run."""
+    scheduler, state_sync, console, snapshot = _make_after_all_scheduler(mocker, make_snapshot)
+    state_sync.recycle.side_effect = Exception("recycle boom")
+    mock_execute_env_statements = mocker.patch(
+        "sqlmesh.core.scheduler.execute_environment_statements"
+    )
+
+    errors, _ = _run_after_all_scheduler(scheduler, snapshot)
+
+    assert errors == []
+    state_sync.recycle.assert_called_once()
+    assert mock_execute_env_statements.call_count == 2
+
+
+def test_audit_only_after_all_failure_does_not_mask(mocker: MockerFixture, make_snapshot):
+    """`sqlmesh audit` goes through the same path and must behave the same as a normal run."""
+    scheduler, state_sync, console, snapshot = _make_after_all_scheduler(mocker, make_snapshot)
+    mocker.patch.object(scheduler, "_audit_snapshot", side_effect=RuntimeError("audit boom"))
+    mocker.patch(
+        "sqlmesh.core.scheduler.execute_environment_statements", side_effect=_after_all_fails
+    )
+
+    errors, _ = _run_after_all_scheduler(scheduler, snapshot, audit_only=True)
+
+    assert len(errors) == 1
+    state_sync.recycle.assert_called_once()
+    assert "after_all" in console.log_error.call_args[0][0]
 
 
 def test_dag_transitive_deps(mocker: MockerFixture, make_snapshot):
