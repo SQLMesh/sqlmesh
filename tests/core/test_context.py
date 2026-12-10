@@ -4260,6 +4260,88 @@ def test_table_diff_ignores_extra_args(sushi_context: Context):
     )
 
 
+@pytest.mark.slow
+@time_machine.travel("2026-12-09 00:00:00", tick=False)
+@pytest.mark.parametrize(
+    "restate, expected_start, expected_end",
+    [
+        pytest.param(True, "2026-12-07", "2026-12-08", id="restatement"),
+        pytest.param(False, "2026-12-08", "2026-12-09", id="ignore_local_changes"),
+    ],
+)
+def test_plan_min_intervals_wildcard_excludes_undeployed_models(
+    tmp_path: Path, restate: bool, expected_start: str, expected_end: str
+):
+    context = Context(
+        paths=tmp_path,
+        config=Config(model_defaults=ModelDefaultsConfig(dialect="duckdb")),
+    )
+    try:
+        deployed = context.upsert_model(
+            load_sql_based_model(
+                parse("""
+                    MODEL (
+                        name deployed,
+                        kind INCREMENTAL_BY_TIME_RANGE (time_column ds),
+                        start '2026-01-01',
+                        cron '@daily'
+                    );
+                    SELECT 1 AS value, @start_ds AS ds;
+                """),
+                dialect="duckdb",
+            )
+        )
+        snapshots = list(context.plan_builder(skip_tests=True).build().snapshots.values())
+        context.state_sync.push_snapshots(snapshots)
+        context.state_sync.add_interval(snapshots[0], "2026-01-01", "2026-12-07")
+        for environment in ("prod", "dev"):
+            context.state_sync.promote(
+                Environment(
+                    name=environment,
+                    snapshots=[snapshot.table_info for snapshot in snapshots],
+                    start_at="2026-01-01",
+                    plan_id=f"deployed_{environment}",
+                ),
+                no_gaps_snapshot_names=set(),
+            )
+        local_added = context.upsert_model(
+            load_sql_based_model(
+                parse("""
+                    MODEL (
+                        name local_added,
+                        kind INCREMENTAL_BY_TIME_RANGE (time_column ds),
+                        start '2026-01-01',
+                        cron '@daily'
+                    );
+                    SELECT value, ds FROM deployed;
+                """),
+                dialect="duckdb",
+            )
+        )
+
+        plan = context.plan_builder(
+            "prod" if restate else "dev",
+            start="2026-12-07",
+            end=None if restate else "2026-12-09 00:00:00",
+            restate_models=["deployed"] if restate else None,
+            always_include_local_changes=None if restate else False,
+            backfill_models=["*"],
+            min_intervals=1,
+            skip_tests=True,
+        ).build()
+
+        assert {snapshot.name for snapshot in plan.snapshots.values()} == {deployed.fqn}
+        assert plan.models_to_backfill == {deployed.fqn}
+        assert set(plan.start_override_per_model or {}) == {deployed.fqn}
+        assert not plan.is_selected_for_backfill(local_added.fqn)
+        assert {snapshot.name for snapshot in plan.environment.snapshots} == {deployed.fqn}
+        assert {
+            plan.snapshots[i.snapshot_id].name: i.merged_intervals for i in plan.missing_intervals
+        } == {deployed.fqn: [(to_timestamp(expected_start), to_timestamp(expected_end))]}
+    finally:
+        context.close()
+
+
 @pytest.fixture
 def stale_production_context(tmp_path: Path) -> t.Iterator[Context]:
     context = Context(

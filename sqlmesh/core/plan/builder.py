@@ -339,12 +339,15 @@ class PlanBuilder:
         end_override_per_model = None if self.override_end else self._end_override_per_model
         start_override_per_model = self._start_override_per_model
         if self._min_intervals:
+            # Backfill selections can include local models absent from the plan.
             start_override_per_model = calculate_start_override_per_model(
                 self._min_intervals,
                 self.start if self.override_start else self._default_start,
                 self.end,
                 self.execution_time,
-                set(self._backfill_models) if self._backfill_models is not None else None,
+                set(self._backfill_models).intersection(self._model_fqn_to_snapshot)
+                if self._backfill_models is not None
+                else None,
                 self._model_fqn_to_snapshot,
                 end_override_per_model,
             )
