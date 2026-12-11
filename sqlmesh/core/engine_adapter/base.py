@@ -2617,7 +2617,14 @@ class EngineAdapter:
         try:
             yield
         except Exception as e:
-            self._connection_pool.rollback()
+            try:
+                self._connection_pool.rollback()
+            except Exception as rollback_error:
+                # The server may still hold the pending writes, which the next commit on
+                # this connection would persist, so the connection can't be reused.
+                logger.warning("Rollback failed, closing the connection", exc_info=True)
+                self._reset_connection_for_transaction(catalog)
+                raise e from (e.__cause__ or rollback_error)
             raise e
         else:
             self._connection_pool.commit()
