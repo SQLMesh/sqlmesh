@@ -228,6 +228,15 @@ Configuration options for models of the [`VIEW` kind](../concepts/models/model_k
 
 Python model kind `name` enum value: [ModelKindName.VIEW](https://sqlmesh.readthedocs.io/en/stable/_readthedocs/html/sqlmesh/core/model/kind.html#ModelKindName)
 
+### `DYNAMIC_TABLE` models
+
+The experimental [`DYNAMIC_TABLE` kind](../concepts/models/model_kinds.md#dynamic_table) supports SQL models on Trino with Iceberg sources and targets.
+
+| Option | Description | Type | Required |
+|---|---|---|---|
+| `target_lag` | Polling interval. Choose `'5 minutes'`, `'15 minutes'`, `'30 minutes'`, `'1 hour'` or `'1 day'`. Overrides project cron defaults. Omit to use normal cron scheduling. | string | N |
+| `refresh_mode` | `AUTO` (default) or `FULL`. Both currently rebuild the full result when inputs change. | string | N |
+
 ### `FULL` models
 
 The [`FULL` model kind](../concepts/models/model_kinds.md#full) does not support any configuration options other than the [general model properties listed above](#general-model-properties).
