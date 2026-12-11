@@ -421,6 +421,7 @@ class GenericContext(BaseContext, t.Generic[C]):
         self._linters: t.Dict[str, Linter] = {}
         self._loaded: bool = False
         self._materializations_loaded: bool = False
+        self._multi_repo_connections_validated: bool = False
         self._load_state: bool = load_state
         self._uncached_model_names: t.Set[str] = set()
         self._selector_cls = selector or NativeSelector
@@ -3428,7 +3429,81 @@ class GenericContext(BaseContext, t.Generic[C]):
                 version = f"{getattr(previous_versions, attribute)} -> {version}"
             self.console.log_status_update(f"{label}: {version}")
 
+    def _validate_multi_repo_connections(self) -> None:
+        """Validates that the projects of a multi-repo context can share this context's state.
+
+        Global concerns like the state connection and engine adapters are resolved once for
+        the entire context, so projects that disagree on them would be silently ignored.
+        """
+        if self._multi_repo_connections_validated or len(self.configs) < 2:
+            return
+        self._multi_repo_connections_validated = True
+
+        # Settings shared by every connection type (concurrency, pre-ping, ...) control
+        # adapter behavior, not where the state lives, so they don't identify a store.
+        adapter_settings = set(ConnectionConfig.model_fields) - {"type_"}
+
+        state_store_source: t.Optional[
+            t.Tuple[Path, t.Tuple[t.Dict[str, t.Any], t.Optional[str], t.Optional[str]]]
+        ] = None
+        gateway_sources: t.Dict[str, t.Tuple[Path, ConnectionConfig]] = {}
+
+        for path, config in self.configs.items():
+            gateway_name = self.gateway or config.default_gateway_name
+            try:
+                state_connection = config.get_state_connection(
+                    gateway_name
+                ) or config.get_connection(gateway_name)
+            except ConfigError:
+                state_connection = None
+
+            if state_connection is not None:
+                # The default catalog is part of the store: e.g. DuckDB uses the first of
+                # its `catalogs`, which equal dicts in a different order don't reveal.
+                # `None` and `""` both mean the connection's default schema.
+                state_store = (
+                    state_connection.model_dump(exclude=adapter_settings),
+                    state_connection.get_catalog(),
+                    config.get_state_schema(gateway_name) or None,
+                )
+                if state_store_source is None:
+                    state_store_source = (path, state_store)
+                elif state_store != state_store_source[1]:
+                    self.console.log_warning(
+                        f"Project '{path}' resolves to a different state connection or "
+                        f"`state_schema` than project '{state_store_source[0]}', whose state "
+                        "store is used for all projects. SQLMesh reads environment state from "
+                        "a single state store, so environments planned against the other "
+                        "projects' own state stores are not visible here and their models may "
+                        "never be evaluated by `plan` or `run`. Configure the same "
+                        "`state_connection` and `state_schema` in every project."
+                    )
+
+            gateways = config.gateways
+            if not isinstance(gateways, dict):
+                continue
+            for name in gateways:
+                # Compare the resolved connection so that a gateway inheriting the
+                # project's `default_connection` is covered too, while per-project
+                # differences the loaders resolve themselves (e.g. `variables`)
+                # don't trigger a false warning.
+                try:
+                    gateway_connection = config.get_connection(name)
+                except ConfigError:
+                    continue
+                gateway_source = gateway_sources.get(name)
+                if gateway_source is None:
+                    gateway_sources[name] = (path, gateway_connection)
+                elif gateway_connection != gateway_source[1]:
+                    self.console.log_warning(
+                        f"Gateway '{name}' resolves to a different connection in project "
+                        f"'{path}' than in project '{gateway_source[0]}'; the connection "
+                        f"from '{gateway_source[0]}' is used for all projects."
+                    )
+
     def _new_state_sync(self) -> StateSync:
+        if self._provided_state_sync is None:
+            self._validate_multi_repo_connections()
         return self._provided_state_sync or self._scheduler.create_state_sync(self)
 
     def _new_selector(
