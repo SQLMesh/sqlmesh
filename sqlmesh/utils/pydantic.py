@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import typing as t
-from datetime import tzinfo
+from datetime import datetime, tzinfo
 
 import pydantic
 from pydantic import ValidationInfo as ValidationInfo
@@ -316,15 +316,24 @@ def cron_validator(v: t.Any) -> str:
     if isinstance(v, exp.Expr):
         v = v.name
 
-    from croniter import CroniterBadCronError, croniter
+    from croniter import CroniterBadCronError, CroniterBadDateError, croniter
 
     if not isinstance(v, str):
         raise ValueError(f"Invalid cron expression '{v}'. Value must be a string.")
 
     try:
-        croniter(v)
+        # Search from a fixed start across croniter's whole year range (1970-2099), so the
+        # result doesn't depend on the current time and schedules limited to past years stay valid.
+        # get_next() excludes the start, so begin one second before 1970.
+        cron = croniter(v, datetime(1969, 12, 31, 23, 59, 59), max_years_between_matches=130)
     except CroniterBadCronError:
         raise ValueError(f"Invalid cron expression '{v}'")
+
+    try:
+        # A cron like '0 0 31 4 *' (April has no 31st) parses, but never matches a date
+        cron.get_next()
+    except CroniterBadDateError:
+        raise ValueError(f"Invalid cron expression '{v}'. It never matches a date.")
     return v
 
 
