@@ -2664,6 +2664,7 @@ class DorisConnectionConfig(ConnectionConfig):
         password: The password to use for authentication. Default is empty string.
         port: The query port number of the Doris FE node. Default is 9030.
         database: The optional database name.
+        catalog: The optional default catalog name (e.g. 'internal' or an external catalog).
         charset: The optional character set.
         collation: The optional collation.
         ssl_disabled: Whether to disable SSL connection.
@@ -2679,6 +2680,7 @@ class DorisConnectionConfig(ConnectionConfig):
     password: str = ""
     port: t.Optional[int] = 9030
     database: t.Optional[str] = None
+    catalog: t.Optional[str] = None
     charset: t.Optional[str] = None
     collation: t.Optional[str] = None
     ssl_disabled: t.Optional[bool] = None
@@ -2705,7 +2707,6 @@ class DorisConnectionConfig(ConnectionConfig):
         connection_keys = {"host", "user", "password"}
         for field in (
             "port",
-            "database",
             "charset",
             "collation",
             "ssl_disabled",
@@ -2714,6 +2715,11 @@ class DorisConnectionConfig(ConnectionConfig):
         ):
             if getattr(self, field) is not None:
                 connection_keys.add(field)
+        # PyMySQL's connect(database=...) runs USE <database> in the default 'internal' catalog
+        # before _cursor_init runs SWITCH <catalog>, which fails if the database only exists in an
+        # external catalog. When catalog is set, execute USE inside _cursor_init after SWITCH.
+        if self.database is not None and not self.catalog:
+            connection_keys.add("database")
         return connection_keys
 
     @property
@@ -2725,6 +2731,32 @@ class DorisConnectionConfig(ConnectionConfig):
         from pymysql import connect
 
         return connect
+
+    @property
+    def _cursor_init(self) -> t.Optional[t.Callable[[t.Any], None]]:
+        if not self.catalog:
+            return None
+
+        catalog_sql = exp.to_identifier(self.catalog, quoted=True).sql(dialect=self.DIALECT)
+        db_sql = (
+            exp.to_identifier(self.database, quoted=True).sql(dialect=self.DIALECT)
+            if self.database
+            else None
+        )
+
+        def init(cursor: t.Any) -> None:
+            try:
+                cursor.execute(f"SWITCH {catalog_sql}")
+                if db_sql:
+                    cursor.execute(f"USE {db_sql}")
+            except Exception:
+                try:
+                    cursor.close()
+                except Exception:
+                    pass
+                raise
+
+        return init
 
 
 _CONNECTION_CONFIG_EXCLUDE: t.Set[t.Type[ConnectionConfig]] = {
