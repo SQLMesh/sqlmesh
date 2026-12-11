@@ -10,6 +10,7 @@ import requests
 from pytest_mock import MockerFixture
 from sqlglot import exp, parse_one
 
+from sqlmesh.core.config.connection import FabricConnectionConfig
 from sqlmesh.core.engine_adapter import FabricEngineAdapter
 from sqlmesh.core.engine_adapter import fabric as fabric_module
 from sqlmesh.core.engine_adapter.fabric import FabricHttpClient
@@ -229,6 +230,39 @@ def test_set_current_catalog_rejects_reconnect_in_active_transaction(
     connection.rollback.assert_called_once_with()
 
 
+def _fabric_adapter_from_config(mocker: MockerFixture, **config: t.Any) -> FabricEngineAdapter:
+    connection = mocker.Mock()
+    mocker.patch.object(
+        FabricConnectionConfig,
+        "_connection_factory_with_kwargs",
+        new_callable=mocker.PropertyMock(return_value=lambda *args, **kwargs: connection),
+    )
+    adapter = FabricConnectionConfig(
+        host="localhost",
+        workspace_id="workspace",
+        tenant_id="tenant",
+        check_import=False,
+        **config,
+    ).create_engine_adapter()
+    assert isinstance(adapter, FabricEngineAdapter)
+    return adapter
+
+
+@pytest.mark.parametrize(
+    ("config", "transactional"),
+    [({}, False), ({"autocommit": True}, False), ({"autocommit": False}, True)],
+)
+def test_transactions_follow_autocommit_setting(
+    mocker: MockerFixture, config: t.Dict[str, t.Any], transactional: bool
+):
+    adapter = _fabric_adapter_from_config(mocker, **config)
+    # Settings copies, such as the ones used by the evaluator, keep the behavior.
+    for candidate in (adapter, adapter.with_settings()):
+        assert candidate.SUPPORTS_TRANSACTIONS is transactional
+        with candidate.transaction():
+            assert candidate._connection_pool.is_transaction_active is transactional
+
+
 def test_set_current_catalog_switches_in_autocommit_transaction(mocker: MockerFixture):
     # Each statement has already committed, so a switch cannot split a transaction.
     connections: t.Dict[t.Optional[str], t.Any] = {}
@@ -289,6 +323,202 @@ def test_catalog_scoped_transaction_reconnects_to_target_after_failed_ping(mocke
     assert adapter._connected_catalog == "other_catalog"
 
 
+def test_failed_ping_after_catalog_switch_reconnects_to_selected_catalog(mocker: MockerFixture):
+    # E.g. the janitor dropped the selected warehouse. Falling back to the default
+    # warehouse would silently run later statements against the wrong one.
+    connection = mocker.Mock()
+    connection_factory = mocker.Mock(return_value=connection)
+    adapter = FabricEngineAdapter(
+        connection_factory, default_catalog="default_catalog", pre_ping=True
+    )
+    adapter.set_current_catalog("other_catalog")
+    connection.cursor.return_value.execute.side_effect = RuntimeError("connection lost")
+
+    with adapter.transaction():
+        connection_factory.assert_called_with(target_catalog="other_catalog")
+        assert adapter._target_catalog == adapter._connected_catalog == "other_catalog"
+
+    # The error surfaces if the reconnect fails, rather than moving to another warehouse.
+    connection_factory.reset_mock()
+    connection_factory.side_effect = RuntimeError("warehouse is gone")
+    with pytest.raises(RuntimeError, match="warehouse is gone"):
+        with adapter.transaction():
+            pass
+    assert connection_factory.call_args_list == [mocker.call(target_catalog="other_catalog")]
+    assert adapter._target_catalog == "other_catalog"
+
+
+def _lazily_restored_adapter(mocker: MockerFixture) -> t.Tuple[FabricEngineAdapter, t.Any]:
+    """An autocommit-off adapter whose target is the default but whose open connection is on
+    other_catalog, with a pre-ping that fails once."""
+    connection_factory = mocker.Mock(side_effect=lambda target_catalog: mocker.Mock())
+    adapter = FabricEngineAdapter(
+        connection_factory, default_catalog="default_catalog", autocommit=False, pre_ping=True
+    )
+    adapter.set_current_catalog("other_catalog")
+    connection = adapter._connection_pool.get()
+    adapter.set_current_catalog(None)
+    assert adapter._target_catalog is None
+    assert adapter._connected_catalog == "other_catalog"
+    connection.cursor.return_value.execute.side_effect = RuntimeError("connection lost")
+    connection_factory.reset_mock()
+    return adapter, connection_factory
+
+
+def test_failed_ping_after_lazy_restore_reconnects_to_default_catalog(mocker: MockerFixture):
+    adapter, connection_factory = _lazily_restored_adapter(mocker)
+
+    adapter.execute("SELECT 1")
+
+    # The target was the default, so the thread must not adopt the previous warehouse.
+    assert connection_factory.call_args_list == [mocker.call(target_catalog=None)]
+    assert adapter._target_catalog is None
+    assert adapter._connected_catalog is None
+    assert adapter.get_current_catalog() == "default_catalog"
+    assert adapter._get_current_catalog_for_set_catalog() is None
+
+    connection_factory.reset_mock()
+    adapter.set_current_catalog("other_catalog")
+    adapter.execute("SELECT 2")
+    assert connection_factory.call_args_list == [mocker.call(target_catalog="other_catalog")]
+    assert adapter._connected_catalog == "other_catalog"
+
+
+def _adapter_with_dropped_warehouse(mocker: MockerFixture) -> t.Tuple[FabricEngineAdapter, t.Any]:
+    """An autocommit-off adapter whose open connection on dropped_catalog fails its ping and
+    cannot be reopened."""
+
+    def connect(target_catalog: t.Optional[str] = None) -> t.Any:
+        if target_catalog == "dropped_catalog":
+            raise RuntimeError("warehouse is gone")
+        return mocker.Mock()
+
+    connection_factory = mocker.Mock(side_effect=connect)
+    adapter = FabricEngineAdapter(
+        connection_factory, default_catalog="default_catalog", autocommit=False, pre_ping=True
+    )
+    # Open the connection while the warehouse still exists, then drop it.
+    connection_factory.side_effect = lambda target_catalog=None: mocker.Mock()
+    adapter.set_current_catalog("dropped_catalog")
+    adapter._connection_pool.get().cursor.return_value.execute.side_effect = RuntimeError("lost")
+    connection_factory.side_effect = connect
+    connection_factory.reset_mock()
+    return adapter, connection_factory
+
+
+def test_failed_reconnect_does_not_pin_thread_to_missing_warehouse(mocker: MockerFixture):
+    adapter, connection_factory = _adapter_with_dropped_warehouse(mocker)
+
+    with pytest.raises(RuntimeError, match="warehouse is gone"):
+        with adapter.transaction():
+            pass
+
+    # No connection is open, so nothing may claim to be connected to the dropped warehouse.
+    assert adapter._connected_catalog is None
+
+    connection_factory.reset_mock()
+    adapter.set_current_catalog("other_catalog")
+    adapter.execute("SELECT 1")
+    # Switching away must not reopen the dropped warehouse just to commit.
+    assert connection_factory.call_args_list == [mocker.call(target_catalog="other_catalog")]
+    assert adapter._connected_catalog == "other_catalog"
+
+
+def test_failed_reconnect_allows_switch_back_to_default_catalog(mocker: MockerFixture):
+    adapter, connection_factory = _adapter_with_dropped_warehouse(mocker)
+
+    with pytest.raises(RuntimeError, match="warehouse is gone"):
+        with adapter.transaction():
+            pass
+
+    connection_factory.reset_mock()
+    adapter.set_current_catalog("default_catalog")
+    adapter.execute("SELECT 2")
+    assert connection_factory.call_args_list == [mocker.call(target_catalog=None)]
+    assert adapter._target_catalog is None
+
+
+def test_switch_with_open_connection_commits_before_closing(mocker: MockerFixture):
+    connections = []
+
+    def connect(target_catalog: t.Optional[str] = None) -> t.Any:
+        connections.append(mocker.Mock())
+        return connections[-1]
+
+    adapter = FabricEngineAdapter(
+        mocker.Mock(side_effect=connect), default_catalog="default_catalog", autocommit=False
+    )
+    adapter._connection_pool.get()
+
+    adapter.set_current_catalog("other_catalog")
+
+    connections[0].cursor.return_value.commit.assert_called_once_with()
+    connections[0].close.assert_called_once_with()
+
+
+def test_catalog_scoped_transaction_with_failed_connect_restores_previous_target(
+    mocker: MockerFixture,
+):
+    def connect(target_catalog: t.Optional[str] = None) -> t.Any:
+        if target_catalog == "other_catalog":
+            raise RuntimeError("warehouse is gone")
+        return mocker.Mock()
+
+    connection_factory = mocker.Mock(side_effect=connect)
+    adapter = FabricEngineAdapter(
+        connection_factory, default_catalog="default_catalog", autocommit=False
+    )
+
+    with pytest.raises(RuntimeError, match="warehouse is gone"):
+        with adapter.transaction(catalog="other_catalog"):
+            pass
+
+    assert connection_factory.call_args_list == [mocker.call(target_catalog="other_catalog")]
+    assert adapter._target_catalog is None
+    assert adapter._connected_catalog is None
+
+    adapter.execute("SELECT 1")
+    assert connection_factory.call_args == mocker.call(target_catalog=None)
+
+
+def test_failed_catalog_scoped_transaction_from_default_does_not_poison_catalog_state(
+    mocker: MockerFixture,
+):
+    connection_factory = mocker.Mock(side_effect=lambda target_catalog: mocker.Mock())
+    adapter = FabricEngineAdapter(connection_factory, default_catalog="default_catalog")
+
+    with pytest.raises(ValueError, match="boom"):
+        with adapter.transaction(catalog="other_catalog"):
+            raise ValueError("boom")
+
+    # A default-warehouse statement opens a connection on the default warehouse.
+    adapter.execute("SELECT 1")
+    assert connection_factory.call_args == mocker.call(target_catalog=None)
+
+    # Switching back must reconnect rather than reuse the default connection.
+    adapter.set_current_catalog("other_catalog")
+    adapter.execute("SELECT 2")
+    assert connection_factory.call_args == mocker.call(target_catalog="other_catalog")
+
+
+def test_catalog_scoped_transaction_with_autocommit_does_not_switch_warehouse(
+    mocker: MockerFixture,
+):
+    connection_factory = mocker.Mock(side_effect=lambda target_catalog: mocker.Mock())
+    adapter = FabricEngineAdapter(
+        connection_factory, default_catalog="default_catalog", autocommit=True
+    )
+    adapter.execute("SELECT 1")
+    connection_factory.assert_called_once_with(target_catalog=None)
+
+    with adapter.transaction(catalog="other_catalog"):
+        assert adapter._target_catalog is None
+    with adapter.transaction(False, catalog="other_catalog"):
+        assert adapter._target_catalog is None
+
+    connection_factory.assert_called_once_with(target_catalog=None)
+
+
 def test_catalog_scoped_transaction_restores_after_rollback(make_mocked_engine_adapter: t.Callable):
     adapter = make_mocked_engine_adapter(FabricEngineAdapter, default_catalog="default_catalog")
     adapter.set_current_catalog("other_catalog")
@@ -305,7 +535,9 @@ def test_catalog_scoped_transaction_restores_after_rollback(make_mocked_engine_a
             raise RuntimeError("abort transaction")
 
     cursor.rollback.assert_called_once_with()
-    assert adapter._target_catalog == adapter._connected_catalog == "other_catalog"
+    # The failed transaction closed the connection and nothing has reopened one yet.
+    assert adapter._target_catalog == "other_catalog"
+    assert adapter._connected_catalog is None
 
 
 @pytest.mark.parametrize("previous_catalog", [None, "other_catalog"])
@@ -934,6 +1166,7 @@ def test_get_data_objects_labels_connected_warehouse_after_lazy_restore(
         patch_get_data_objects=False,
     )
     adapter.set_current_catalog("planning")
+    adapter._connection_pool.get()
     adapter.set_current_catalog(None)
     assert adapter._target_catalog is None
     assert adapter._connected_catalog == "planning"
@@ -991,6 +1224,7 @@ def test_get_data_objects_non_default_warehouse_skips_default_cache(
     assert cached[0].type == DataObjectType.TABLE
 
     adapter.set_current_catalog("planning")
+    adapter._connection_pool.get()
     adapter.set_current_catalog(None)
     current["warehouse"] = "planning"
     listed = adapter.get_data_objects("dbo", {"t"}, safe_to_cache=True)
@@ -1035,6 +1269,7 @@ def test_drop_data_object_default_catalog_reconnects_when_connected_elsewhere(
         database="ci_abc",
     )
     adapter.set_current_catalog("planning")
+    adapter._connection_pool.get()
     assert adapter.get_current_catalog() == "planning"
     close = mocker.spy(adapter._connection_pool, "close")
     catalogs_at_execute = _record_catalogs_at_execute(adapter)
@@ -1067,6 +1302,7 @@ def test_drop_catalog_closes_connections_held_by_other_threads(
     def worker() -> None:
         pool.get()
         adapter.set_current_catalog("core__dev")
+        pool.get()
         if restore_to_default:
             # Lazy restore: target goes back to default, connection stays on core__dev.
             adapter.set_current_catalog(None)
@@ -1104,6 +1340,7 @@ def test_drop_catalog_keeps_connections_when_unreferenced(
     def worker() -> None:
         pool.get()
         adapter.set_current_catalog("planning")
+        pool.get()
 
     thread = threading.Thread(target=worker)
     thread.start()

@@ -59,7 +59,8 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
 
     DIALECT = "fabric"
     SUPPORTS_INDEXES = False
-    SUPPORTS_TRANSACTIONS = True
+    # Set per instance in __init__.
+    SUPPORTS_TRANSACTIONS = False
     SUPPORTS_CREATE_DROP_CATALOG = True
     INSERT_OVERWRITE_STRATEGY = InsertOverwriteStrategy.DELETE_INSERT
     # There is no standard method to handle comments in Fabric for now, so we disable it.
@@ -87,9 +88,13 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
                         reraise=True,
                     ):
                         with attempt:
-                            return original_connection_factory(
+                            connection = original_connection_factory(
                                 target_catalog=target_catalog, *args, **kwargs
                             )
+                            # Record the warehouse only once a connection is really open.
+                            self._connected_catalog = target_catalog
+                            self._connection_open = True
+                            return connection
                 except Exception:
                     logger.warning(
                         "Failed to create Fabric connection to warehouse '%s'",
@@ -100,6 +105,10 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
             connection_factory_or_pool = connection_factory
 
         super().__init__(connection_factory_or_pool, *args, **kwargs)
+        # With autocommit each statement commits on its own, so begin / rollback do nothing.
+        # A missing setting means autocommit is off, which is the MSSQL driver default.
+        # Connection configs always pass the setting explicitly.
+        self.SUPPORTS_TRANSACTIONS = not self._extra_config.get("autocommit")
 
     @property
     def _target_catalog(self) -> t.Optional[str]:
@@ -117,6 +126,15 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
     @_connected_catalog.setter
     def _connected_catalog(self, value: t.Optional[str]) -> None:
         self._connection_pool.set_attribute("connected_catalog", value)
+
+    @property
+    def _connection_open(self) -> bool:
+        """Whether this thread has an open connection. Cleared when the pool closes."""
+        return bool(self._connection_pool.get_attribute("connection_open"))
+
+    @_connection_open.setter
+    def _connection_open(self, value: bool) -> None:
+        self._connection_pool.set_attribute("connection_open", value)
 
     def _normalize_catalog(self, catalog_name: t.Optional[str]) -> t.Optional[str]:
         if not catalog_name:
@@ -332,13 +350,13 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
                 self._catalog_state_label(connected_catalog),
                 self._catalog_state_label(target_catalog),
             )
-            if commit_before_close:
+            if commit_before_close and self._connection_open:
                 # Preserve the public switch's workaround for snapshot-isolation errors.
+                # Skipped without an open connection, since committing would open one.
                 self._connection_pool.commit()
             # note: close() on the pool (not self.close()) to only affect this
             # thread's connection rather than all threads.
             self._connection_pool.close()
-            self._connected_catalog = target_catalog
         else:
             logger.debug(
                 "Updating catalog target to '%s' (connection remains on '%s')",
@@ -355,7 +373,13 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
         *,
         catalog: t.Optional[str] = None,
     ) -> t.Iterator[None]:
-        if catalog is None:
+        if (
+            catalog is None
+            or not self.SUPPORTS_TRANSACTIONS
+            or (condition is not None and not condition)
+        ):
+            # Without a transaction there is nothing to keep on one warehouse, and the
+            # @set_catalog methods select the warehouse they need themselves.
             with super().transaction(condition):
                 yield
             return
@@ -369,16 +393,22 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
         except BaseException:
             if not was_active:
                 # A failed rollback can leave pending writes even after the pool clears its flag.
-                self._reset_connection_for_transaction(previous_catalog)
+                # Closing also clears the catalog state, and no connection is open now, so the
+                # finally block below restores the previous target on its own.
+                self._connection_pool.close()
             raise
         finally:
             self._set_current_catalog(previous_catalog, commit_before_close=False)
 
     def _reset_connection_for_transaction(self, catalog: t.Optional[str]) -> None:
+        # Closing the pool clears the catalog attributes used to open the next connection,
+        # so restore the target. Without an explicit catalog, keep the previous target: a lazy
+        # restore leaves it on the default warehouse, which must not become the thread's target.
+        selected_catalog = self._normalize_catalog(
+            self._target_catalog if catalog is None else catalog
+        )
         super()._reset_connection_for_transaction(catalog)
-        if catalog is not None:
-            # Closing the pool clears the catalog attributes used to open the next connection.
-            self._target_catalog = self._connected_catalog = self._normalize_catalog(catalog)
+        self._target_catalog = selected_catalog
 
     @contextlib.contextmanager
     def temp_table(

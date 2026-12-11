@@ -57,3 +57,5 @@ for detailed connection options see [this link](https://github.com/microsoft/mss
 Set `autocommit: false` in the Fabric connection to let SQLMesh commit statements together. If a full refresh of an existing table fails before the transaction commits, SQLMesh rolls back the refresh and leaves the previous data in place. With the default `autocommit: true`, each statement commits independently, so a failed refresh can leave the table empty or partially refreshed.
 
 With `autocommit: false`, switching to a warehouse that requires reconnecting during an open transaction raises an error rather than committing pending work.
+
+The `pre_ping` option only takes effect with `autocommit: false`, because the ping runs inside transactions.
