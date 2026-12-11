@@ -3,6 +3,8 @@
 
 from itertools import chain
 import logging
+import os
+import sys
 import typing as t
 from pathlib import Path
 import urllib.parse
@@ -1184,7 +1186,14 @@ class SQLMeshLanguageServer:
     def start(self) -> None:
         """Start the server with I/O transport."""
         logging.basicConfig(level=logging.DEBUG)
-        self.server.start_io()
+        stdin, stdout = sys.stdin.buffer, sys.stdout.buffer
+        if sys.stderr is not None:
+            # Keep the JSON-RPC stream on a private copy of the real stdout and point fd 1
+            # at stderr, so print(), subprocesses and C-level writes can't corrupt it.
+            stdout = os.fdopen(os.dup(sys.stdout.fileno()), "wb")
+            os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+            sys.stdout.flush()  # pending pre-start output now drains to stderr
+        self.server.start_io(stdin, stdout)  # type: ignore[arg-type]
 
 
 def loaded_sqlmesh_message(ls: LanguageServer) -> None:
