@@ -9,7 +9,7 @@ Before you begin, ensure you have the following installed on your machine. Exact
 * Docker
 * Docker Compose V2
 * OpenJDK >= 11
-* Python >= 3.9 < 3.13
+* Python >= 3.9
 
 ### Windows Prerequisites
 
