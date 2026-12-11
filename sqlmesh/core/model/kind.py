@@ -6,6 +6,7 @@ from typing_extensions import Self
 
 from pydantic import Field
 from sqlglot import exp
+from sqlglot.dialects.dialect import NormalizationStrategy
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.optimizer.qualify_columns import quote_identifiers
 from sqlglot.optimizer.simplify import gen
@@ -320,6 +321,28 @@ class TimeColumn(PydanticModel):
             return self.column
 
         return exp.Tuple(expressions=[self.column, exp.Literal.string(self.format)])
+
+    def column_for_schema(self, columns_to_types: t.Dict[str, exp.DataType]) -> exp.Expr:
+        if self.column.name in columns_to_types:
+            return self.column
+
+        dialect = d.Dialect.get_or_raise(self.column.meta.get("dialect"))
+        if dialect.normalization_strategy in (
+            NormalizationStrategy.CASE_INSENSITIVE,
+            NormalizationStrategy.CASE_INSENSITIVE_UPPERCASE,
+        ):
+            normalized_name = normalize_identifiers(self.column.copy(), dialect=dialect).name
+            for name in columns_to_types:
+                identifier = exp.to_identifier(name, quoted=True)
+                if (
+                    normalize_identifiers(identifier.copy(), dialect=dialect).name
+                    == normalized_name
+                ):
+                    column = self.column.copy()
+                    column.set("this", identifier)
+                    return column
+
+        return self.column
 
     def to_expression(self, dialect: str) -> exp.Expr:
         """Convert this pydantic model into a time_column SQLGlot expression."""

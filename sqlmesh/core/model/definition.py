@@ -507,7 +507,15 @@ class _Model(ModelMeta, frozen=True):
                 self.convert_to_time_column(dt, columns_to_types)
                 for dt in make_inclusive(start or c.EPOCH, end or c.EPOCH, self.dialect)
             ]
-            where = self.time_column.column.between(low, high)
+            time_column = (
+                self.time_column.column_for_schema(columns_to_types)
+                if columns_to_types is not None
+                else self.time_column.column
+            )
+            if time_column.name != self.time_column.column.name:
+                # Macro expansion reparses SQL, so metadata must survive serialization.
+                time_column.add_comments(["sqlglot.meta case_sensitive"])
+            where = time_column.between(low, high)
         else:
             where = None
 
@@ -854,12 +862,14 @@ class _Model(ModelMeta, frozen=True):
             if columns_to_types is None:
                 columns_to_types = self.columns_to_types_or_raise
 
-            if self.time_column.column.name not in columns_to_types:
+            time_column_name = self.time_column.column_for_schema(columns_to_types).name
+
+            if time_column_name not in columns_to_types:
                 raise ConfigError(
                     f"Time column '{self.time_column.column.sql(dialect=self.dialect)}' not found in model '{self.name}'."
                 )
 
-            time_column_type = columns_to_types[self.time_column.column.name]
+            time_column_type = columns_to_types[time_column_name]
 
             return to_time_column(
                 time,

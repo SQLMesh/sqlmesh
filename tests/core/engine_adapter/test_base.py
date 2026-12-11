@@ -14,6 +14,7 @@ from sqlmesh.core import dialect as d
 from sqlmesh.core.dialect import normalize_model_name
 from sqlmesh.core.engine_adapter import EngineAdapter, EngineAdapterWithIndexSupport
 from sqlmesh.core.engine_adapter.shared import InsertOverwriteStrategy, DataObject
+from sqlmesh.core.model import load_sql_based_model
 from sqlmesh.core.schema_diff import SchemaDiffer, TableAlterOperation, NestedSupport
 from sqlmesh.utils import columns_to_types_to_struct
 from sqlmesh.utils.date import to_ds
@@ -233,6 +234,37 @@ def test_insert_overwrite_by_time_partition(make_mocked_engine_adapter: t.Callab
         """DELETE FROM "test_table" WHERE "b" BETWEEN '2022-01-01' AND '2022-01-02'""",
         """INSERT INTO "test_table" ("a", "b") SELECT "a", "b" FROM (SELECT "a", "b" FROM "tbl") AS "_subquery" WHERE "b" BETWEEN '2022-01-01' AND '2022-01-02'""",
     ]
+
+
+def test_insert_overwrite_time_column_uses_physical_name(make_mocked_engine_adapter):
+    adapter = make_mocked_engine_adapter(EngineAdapter, dialect="snowflake")
+    model = load_sql_based_model(
+        d.parse(
+            """
+            MODEL (
+                name db.table,
+                kind INCREMENTAL_BY_TIME_RANGE(time_column CreatedAtUtc),
+                dialect 'tsql,normalization_strategy=case_insensitive'
+            );
+            SELECT CreatedAtUtc FROM src
+            """
+        )
+    )
+    original_column = model.time_column.column.copy()
+    adapter.insert_overwrite_by_time_partition(
+        "test_table",
+        parse_one('SELECT "CREATEDATUTC" FROM "src"'),
+        start="2022-01-01",
+        end="2022-01-02",
+        time_column=model.time_column,
+        time_formatter=model.convert_to_time_column,
+        target_columns_to_types={"CREATEDATUTC": exp.DataType.build("TIMESTAMP_NTZ")},
+    )
+    queries = [parse_one(sql, dialect="snowflake") for sql in to_sql_calls(adapter)]
+    assert len(queries) == 2
+    for query in queries:
+        assert query.find(exp.Between).this.sql("snowflake") == '"CREATEDATUTC"'
+    assert model.time_column.column == original_column
 
 
 def test_insert_overwrite_by_time_partition_missing_time_column_type(

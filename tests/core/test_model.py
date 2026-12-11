@@ -2992,6 +2992,95 @@ def test_convert_to_time_column():
     )
 
 
+@pytest.mark.parametrize(
+    "dialect, column, physical_column",
+    [
+        ("tsql,normalization_strategy=case_insensitive", "CreatedAtUtc", "CREATEDATUTC"),
+        ("snowflake,normalization_strategy=case_insensitive_uppercase", "straße", "straße"),
+    ],
+)
+@pytest.mark.parametrize("roundtrip", [False, True])
+def test_convert_to_time_column_case_insensitive_normalization(
+    dialect, column, physical_column, roundtrip
+):
+    expressions = d.parse(
+        f"""
+        MODEL (
+            name db.table,
+            kind INCREMENTAL_BY_TIME_RANGE(
+                time_column {column}
+            ),
+            dialect '{dialect}'
+        );
+
+        SELECT {column}::TIMESTAMP_NTZ
+    """
+    )
+    model = load_sql_based_model(expressions)
+    if roundtrip:
+        model = SqlModel.parse_raw(model.json())
+    columns_to_types = {physical_column: exp.DataType.build("TIMESTAMP_NTZ")}
+    original_column = model.time_column.column.copy()
+    assert model.convert_to_time_column("2022-01-01", columns_to_types) == d.parse_one(
+        "CAST('2022-01-01 00:00:00' AS TIMESTAMPNTZ)"
+    )
+    assert model.time_column.column == original_column
+
+
+@pytest.mark.parametrize("dialect", ["", "snowflake", "postgres"])
+def test_convert_to_time_column_case_sensitive_mismatch(dialect):
+    expressions = d.parse(
+        f"""
+        MODEL (
+            name db.table,
+            kind INCREMENTAL_BY_TIME_RANGE(
+                time_column "ds"
+            ),
+            dialect '{dialect}'
+        );
+
+        SELECT "ds"::timestamp
+    """
+    )
+    model = load_sql_based_model(expressions)
+    columns_to_types = {"DS": exp.DataType.build("TIMESTAMP")}
+    with pytest.raises(ConfigError, match="not found in model"):
+        model.convert_to_time_column("2022-01-01", columns_to_types)
+
+
+@pytest.mark.parametrize(
+    "dialect, column, physical_column",
+    [
+        ("tsql,normalization_strategy=case_insensitive", "CreatedAtUtc", "createdatutc"),
+        ("snowflake,normalization_strategy=case_insensitive_uppercase", "straße", "STRASSE"),
+        ("snowflake", '"CreatedAtUtc"', "CreatedAtUtc"),
+        ("postgres", '"CreatedAtUtc"', "CreatedAtUtc"),
+    ],
+)
+def test_convert_to_time_column_exact_match(dialect, column, physical_column):
+    model = load_sql_based_model(
+        d.parse(
+            f"""
+            MODEL (
+                name db.table,
+                kind INCREMENTAL_BY_TIME_RANGE(time_column {column}),
+                dialect '{dialect}'
+            );
+            SELECT CAST({column} AS DATE) AS {column}
+            """
+        )
+    )
+    columns_to_types = {
+        physical_column.swapcase(): exp.DataType.build("TIMESTAMP"),
+        physical_column: exp.DataType.build("DATE"),
+    }
+    original_sql = model.time_column.column.sql(dialect="snowflake")
+    assert model.convert_to_time_column("2022-01-01", columns_to_types).sql() == (
+        "CAST('2022-01-01' AS DATE)"
+    )
+    assert model.time_column.column.sql("snowflake") == original_sql
+
+
 def test_parse(assert_exp_eq):
     expressions = d.parse(
         """

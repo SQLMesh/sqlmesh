@@ -288,7 +288,9 @@ class BaseExpressionRenderer:
 
                 if this_model:
                     jinja_env_kwargs["this_model"] = this_model.sql(
-                        dialect=self._dialect, identify=True, comments=False
+                        dialect=self._dialect,
+                        identify=True,
+                        comments=any(node.meta.get("case_sensitive") for node in this_model.walk()),
                     )
 
                 if self._model and self._model.kind.is_incremental_by_time_range:
