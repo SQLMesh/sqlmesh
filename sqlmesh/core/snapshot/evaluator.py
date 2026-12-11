@@ -1707,6 +1707,8 @@ def _evaluation_strategy(snapshot: SnapshotInfoLike, adapter: EngineAdapter) -> 
         klass = EmbeddedStrategy
     elif snapshot.is_symbolic or snapshot.is_audit:
         klass = SymbolicStrategy
+    elif snapshot.is_dynamic_table:
+        klass = DynamicTableStrategy
     elif snapshot.is_full:
         klass = FullRefreshStrategy
     elif snapshot.is_seed:
@@ -2235,7 +2237,7 @@ class MaterializableStrategy(PromotableStrategy, abc.ABC):
             name: The name of the target table.
             query_or_df: The query or DataFrame to replace the target table with.
         """
-        if (model.is_seed or model.kind.is_full) and model.annotated:
+        if (model.is_seed or model.kind.is_full or model.kind.is_dynamic_table) and model.annotated:
             columns_to_types = model.columns_to_types_or_raise
             source_columns: t.Optional[t.List[str]] = list(columns_to_types)
         else:
@@ -2520,6 +2522,77 @@ class FullRefreshStrategy(MaterializableStrategy):
         **kwargs: t.Any,
     ) -> None:
         self._replace_query_for_model(model, table_name, query_or_df, render_kwargs, **kwargs)
+
+
+class DynamicTableStrategy(FullRefreshStrategy):
+    """Replace a deterministic query result only when its pinned inputs change."""
+
+    @staticmethod
+    def _checkpoint(target: exp.Table) -> exp.Table:
+        digest = hashlib.sha256(target.sql(identify=True).encode()).hexdigest()
+        return exp.table_(
+            f"__sqlmesh_iceberg_{digest}",
+            db=target.db or None,
+            catalog=target.catalog or None,
+            quoted=True,
+        )
+
+    def delete(self, name: str, **kwargs: t.Any) -> None:
+        super().delete(name, **kwargs)
+        self.adapter.drop_view(self._checkpoint(exp.to_table(name, dialect=self.adapter.dialect)))
+
+    def insert(
+        self,
+        table_name: str,
+        query_or_df: QueryOrDF,
+        model: Model,
+        is_first_insert: bool,
+        render_kwargs: t.Dict[str, t.Any],
+        **kwargs: t.Any,
+    ) -> None:
+        if not isinstance(query_or_df, exp.Query):
+            raise SQLMeshError("DYNAMIC_TABLE requires a SQL query")
+
+        dialect = self.adapter.dialect
+        target = exp.to_table(table_name, dialect=dialect)
+        checkpoint = self._checkpoint(target)
+        query = query_or_df.copy()
+        versions: t.Dict[str, int] = {}
+        for scope in traverse_scope(query):
+            for _, source in scope.selected_sources.values():
+                if not isinstance(source, exp.Table):
+                    continue
+                if not isinstance(source.this, exp.Identifier) or source.args.get("version"):
+                    raise SQLMeshError("DYNAMIC_TABLE requires unversioned Iceberg tables")
+                table = source.copy()
+                table.set("alias", None)
+                key = table.sql(dialect=dialect, identify=True)
+                if key not in versions:
+                    snapshot_id = self.adapter.iceberg_snapshot_id(table)
+                    if snapshot_id is None:
+                        raise SQLMeshError(f"No main Iceberg snapshot for {key}")
+                    versions[key] = snapshot_id
+                self.adapter.pin_iceberg_snapshot(source, versions[key])
+
+        if not versions:
+            raise SQLMeshError("DYNAMIC_TABLE requires at least one Iceberg source")
+
+        fingerprint = hashlib.sha256(query.sql(dialect=dialect).encode()).hexdigest()
+        if not is_first_insert and self.adapter.table_exists(checkpoint):
+            row = self.adapter.fetchone(exp.select("fingerprint").from_(checkpoint))
+            current = self.adapter.iceberg_snapshot_id(target)
+            if current is not None and row and row[0] == f"{fingerprint}:{current}":
+                return
+
+        self._replace_query_for_model(model, table_name, query, render_kwargs, **kwargs)
+        # Tie the checkpoint to this output so a failed checkpoint write or an
+        # independent target change cannot incorrectly suppress a later refresh.
+        output = self.adapter.iceberg_snapshot_id(target)
+        if output is not None:
+            self.adapter.create_view(
+                checkpoint,
+                exp.select(exp.Literal.string(f"{fingerprint}:{output}").as_("fingerprint")),
+            )
 
 
 class SeedStrategy(MaterializableStrategy):
@@ -2977,79 +3050,6 @@ class CustomMaterialization(IncrementalStrategy, t.Generic[C]):
         raise NotImplementedError(
             "Custom materialization strategies must implement the 'insert' method."
         )
-
-
-class IcebergRefreshMaterialization(CustomMaterialization):
-    """Replace a deterministic query result only when its pinned inputs change."""
-
-    NAME = "iceberg_refresh"
-
-    @staticmethod
-    def _checkpoint(target: exp.Table) -> exp.Table:
-        digest = hashlib.sha256(target.sql(identify=True).encode()).hexdigest()
-        return exp.table_(
-            f"__sqlmesh_iceberg_{digest}",
-            db=target.db or None,
-            catalog=target.catalog or None,
-            quoted=True,
-        )
-
-    def delete(self, name: str, **kwargs: t.Any) -> None:
-        super().delete(name, **kwargs)
-        self.adapter.drop_view(self._checkpoint(exp.to_table(name, dialect=self.adapter.dialect)))
-
-    def insert(
-        self,
-        table_name: str,
-        query_or_df: QueryOrDF,
-        model: Model,
-        is_first_insert: bool,
-        render_kwargs: t.Dict[str, t.Any],
-        **kwargs: t.Any,
-    ) -> None:
-        if not isinstance(query_or_df, exp.Query):
-            raise SQLMeshError("ICEBERG_REFRESH requires a SQL query")
-
-        dialect = self.adapter.dialect
-        target = exp.to_table(table_name, dialect=dialect)
-        checkpoint = self._checkpoint(target)
-        query = query_or_df.copy()
-        versions: t.Dict[str, int] = {}
-        for scope in traverse_scope(query):
-            for _, source in scope.selected_sources.values():
-                if not isinstance(source, exp.Table):
-                    continue
-                if not isinstance(source.this, exp.Identifier) or source.args.get("version"):
-                    raise SQLMeshError("ICEBERG_REFRESH requires unversioned Iceberg tables")
-                table = source.copy()
-                table.set("alias", None)
-                key = table.sql(dialect=dialect, identify=True)
-                if key not in versions:
-                    snapshot_id = self.adapter.iceberg_snapshot_id(table)
-                    if snapshot_id is None:
-                        raise SQLMeshError(f"No main Iceberg snapshot for {key}")
-                    versions[key] = snapshot_id
-                self.adapter.pin_iceberg_snapshot(source, versions[key])
-
-        if not versions:
-            raise SQLMeshError("ICEBERG_REFRESH requires at least one Iceberg source")
-
-        fingerprint = hashlib.sha256(query.sql(dialect=dialect).encode()).hexdigest()
-        if not is_first_insert and self.adapter.table_exists(checkpoint):
-            row = self.adapter.fetchone(exp.select("fingerprint").from_(checkpoint))
-            current = self.adapter.iceberg_snapshot_id(target)
-            if current is not None and row and row[0] == f"{fingerprint}:{current}":
-                return
-
-        self._replace_query_for_model(model, table_name, query, render_kwargs, **kwargs)
-        # Tie the checkpoint to this output so a failed checkpoint write or an
-        # independent target change cannot incorrectly suppress a later refresh.
-        output = self.adapter.iceberg_snapshot_id(target)
-        if output is not None:
-            self.adapter.create_view(
-                checkpoint,
-                exp.select(exp.Literal.string(f"{fingerprint}:{output}").as_("fingerprint")),
-            )
 
 
 _custom_materialization_type_cache: t.Optional[
