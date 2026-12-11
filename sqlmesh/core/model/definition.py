@@ -37,6 +37,7 @@ from sqlmesh.core.model.kind import (
     ModelKindName,
     SeedKind,
     ModelKind,
+    DynamicTableKind,
     FullKind,
     create_model_kind,
     CustomKind,
@@ -50,7 +51,7 @@ from sqlmesh.utils.date import TimeLike, make_inclusive, to_datetime, to_time_co
 from sqlmesh.utils.errors import ConfigError, SQLMeshError, raise_config_error, PythonModelEvalError
 from sqlmesh.utils.hashing import hash_data
 from sqlmesh.utils.jinja import JinjaMacroRegistry, extract_macro_references_and_variables
-from sqlmesh.utils.pydantic import PydanticModel, PRIVATE_FIELDS
+from sqlmesh.utils.pydantic import PydanticModel, PRIVATE_FIELDS, validate_string
 from sqlmesh.utils.metaprogramming import (
     Executable,
     SqlValue,
@@ -2606,7 +2607,11 @@ def _create_model(
 
     raw_kind = kwargs.pop("kind", None)
     if raw_kind:
-        kwargs["kind"] = create_model_kind(raw_kind, dialect, defaults or {})
+        kwargs["kind"] = kind = create_model_kind(raw_kind, dialect, defaults or {})
+        if isinstance(kind, DynamicTableKind) and kind.schedule:
+            if "cron" in kwargs and validate_string(kwargs["cron"]) != kind.schedule:
+                raise ConfigError("DYNAMIC_TABLE target_lag conflicts with the model cron")
+            kwargs["cron"] = kind.schedule
 
     defaults = {k: v for k, v in (defaults or {}).items() if k in klass.all_fields()}
     if issubclass(klass, ExternalModel):

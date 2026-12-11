@@ -13650,3 +13650,50 @@ def test_blueprint_catalog_not_cross_contaminated():
     assert db_model.catalog == "example_catalog", (
         f"Catalog lost for DuckDB blueprint after ClickHouse iteration. Got: {db_model.catalog}"
     )
+
+
+@pytest.mark.parametrize("mode", ["AUTO", "FULL"])
+def test_dynamic_table_kind(mode):
+    from sqlmesh.core.model import DynamicTableKind
+
+    model = load_sql_based_model(
+        d.parse(
+            f"MODEL (name db.orders, kind DYNAMIC_TABLE (target_lag '15 minutes', "
+            f"refresh_mode {mode})); SELECT id FROM db.raw_orders"
+        ),
+        defaults={"cron": "@daily"},
+    )
+    assert isinstance(model.kind, DynamicTableKind)
+    assert model.kind.refresh_mode == mode
+    assert model.kind.is_materialized and model.kind.is_dynamic_table
+    assert model.kind.only_execution_time and model.kind.full_history_restatement_only
+    assert not model.kind.supports_python_models
+    assert not model.kind.is_full and not model.kind.is_custom
+    assert model.cron == "*/15 * * * *"
+    assert type(model).parse_raw(model.json()).kind == model.kind
+    rendered = "; ".join(expr.sql() for expr in model.render_definition())
+    assert load_sql_based_model(d.parse(rendered)).kind == model.kind
+
+
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        ("(target_lag '1 minute')", "target_lag"),
+        ("(refresh_mode INCREMENTAL)", "refresh_mode"),
+        ("(target_lag '15 minutes'), cron '@daily'", "conflicts"),
+    ],
+)
+def test_dynamic_table_invalid_options(options, message):
+    with pytest.raises((ValueError, ConfigError), match=message):
+        load_sql_based_model(
+            d.parse(f"MODEL (name db.orders, kind DYNAMIC_TABLE {options}); SELECT id FROM db.src")
+        )
+
+
+def test_dynamic_table_uses_normal_cron_without_lag():
+    model = load_sql_based_model(
+        d.parse("MODEL (name db.orders, kind DYNAMIC_TABLE, cron '@hourly'); SELECT id FROM db.src")
+    )
+    assert model.cron == "@hourly"
+    assert model.kind.is_dynamic_table
+    assert model.kind.refresh_mode == "AUTO"

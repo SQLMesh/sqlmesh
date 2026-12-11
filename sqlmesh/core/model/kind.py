@@ -76,6 +76,10 @@ class ModelKindMixin:
         )
 
     @property
+    def is_dynamic_table(self) -> bool:
+        return self.model_kind_name == ModelKindName.DYNAMIC_TABLE
+
+    @property
     def is_full(self) -> bool:
         return self.model_kind_name == ModelKindName.FULL
 
@@ -135,7 +139,7 @@ class ModelKindMixin:
     @property
     def only_execution_time(self) -> bool:
         """Whether or not this model only cares about execution time to render."""
-        return self.is_view or self.is_full
+        return self.is_view or self.is_full or self.is_dynamic_table
 
     @property
     def full_history_restatement_only(self) -> bool:
@@ -146,6 +150,7 @@ class ModelKindMixin:
             or self.is_incremental_by_partition
             or self.is_scd_type_2
             or self.is_managed
+            or self.is_dynamic_table
             or self.is_full
             or self.is_view
         )
@@ -167,6 +172,7 @@ class ModelKindName(str, ModelKindMixin, Enum):
     INCREMENTAL_BY_UNIQUE_KEY = "INCREMENTAL_BY_UNIQUE_KEY"
     INCREMENTAL_BY_PARTITION = "INCREMENTAL_BY_PARTITION"
     INCREMENTAL_UNMANAGED = "INCREMENTAL_UNMANAGED"
+    DYNAMIC_TABLE = "DYNAMIC_TABLE"
     FULL = "FULL"
     # Legacy alias to SCD Type 2 By Time
     # Only used for Parsing and mapping name to SCD Type 2 By Time
@@ -734,6 +740,54 @@ class SeedKind(_ModelKind):
         return False
 
 
+class DynamicTableKind(_ModelKind):
+    name: t.Literal[ModelKindName.DYNAMIC_TABLE] = ModelKindName.DYNAMIC_TABLE
+    target_lag: t.Optional[str] = None
+    refresh_mode: t.Literal["AUTO", "FULL"] = "AUTO"
+
+    @field_validator("refresh_mode", mode="before")
+    @classmethod
+    def _refresh_mode(cls, value: t.Any) -> str:
+        return validate_string(value).upper()
+
+    @field_validator("target_lag", mode="before")
+    @classmethod
+    def _target_lag(cls, value: t.Any) -> t.Optional[str]:
+        if value is None:
+            return None
+        lag = validate_string(value).strip().lower()
+        if lag not in _DYNAMIC_TABLE_SCHEDULES:
+            raise ConfigError(f"Expected target_lag to be one of {', '.join(_DYNAMIC_TABLE_SCHEDULES)}")
+        return lag
+
+    @property
+    def schedule(self) -> t.Optional[str]:
+        return _DYNAMIC_TABLE_SCHEDULES[self.target_lag] if self.target_lag else None
+
+    @property
+    def supports_python_models(self) -> bool:
+        return False
+
+    @property
+    def metadata_hash_values(self) -> t.List[t.Optional[str]]:
+        return [self.target_lag, self.refresh_mode]
+
+    def to_expression(self, **kwargs: t.Any) -> d.ModelKind:
+        return super().to_expression(
+            expressions=_properties({"target_lag": self.target_lag, "refresh_mode": self.refresh_mode}),
+            **kwargs,
+        )
+
+
+_DYNAMIC_TABLE_SCHEDULES = {
+    "5 minutes": "*/5 * * * *",
+    "15 minutes": "*/15 * * * *",
+    "30 minutes": "*/30 * * * *",
+    "1 hour": "0 * * * *",
+    "1 day": "0 0 * * *",
+}
+
+
 class FullKind(_ModelKind):
     name: t.Literal[ModelKindName.FULL] = ModelKindName.FULL
 
@@ -1036,6 +1090,7 @@ ModelKind = t.Annotated[
     t.Union[
         EmbeddedKind,
         ExternalKind,
+        DynamicTableKind,
         FullKind,
         IncrementalByTimeRangeKind,
         IncrementalByUniqueKeyKind,
@@ -1055,6 +1110,7 @@ ModelKind = t.Annotated[
 MODEL_KIND_NAME_TO_TYPE: t.Dict[str, t.Type[ModelKind]] = {
     ModelKindName.EMBEDDED: EmbeddedKind,
     ModelKindName.EXTERNAL: ExternalKind,
+    ModelKindName.DYNAMIC_TABLE: DynamicTableKind,
     ModelKindName.FULL: FullKind,
     ModelKindName.INCREMENTAL_BY_TIME_RANGE: IncrementalByTimeRangeKind,
     ModelKindName.INCREMENTAL_BY_UNIQUE_KEY: IncrementalByUniqueKeyKind,
