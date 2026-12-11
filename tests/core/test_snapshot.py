@@ -57,6 +57,7 @@ from sqlmesh.core.snapshot import (
 from sqlmesh.core.snapshot.cache import SnapshotCache
 from sqlmesh.core.snapshot.categorizer import categorize_change
 from sqlmesh.core.snapshot.definition import (
+    SnapshotDataVersion,
     apply_auto_restatements,
     display_name,
     get_next_model_interval_start,
@@ -1328,6 +1329,21 @@ def test_snapshot_table_name(snapshot: Snapshot, make_snapshot: t.Callable):
         non_fully_qualified_snapshot.table_name(is_deployable=True)
         == f'"other-catalog".sqlmesh__db.db__table__{non_fully_qualified_snapshot.version}'
     )
+
+
+@pytest.mark.parametrize("forward_only", [True, False])
+def test_snapshot_data_version_forward_only_provenance(make_snapshot, forward_only: bool):
+    snapshot = make_snapshot(SqlModel(name="a", query=parse_one("select 1")))
+    snapshot.categorize_as(SnapshotChangeCategory.BREAKING, forward_only=forward_only)
+
+    data_version = snapshot.data_version
+    assert data_version.forward_only is forward_only
+    assert data_version.dict()["forward_only"] is forward_only
+
+    # Records written before this field was introduced remain valid and carry unknown provenance.
+    legacy_data = data_version.dict()
+    legacy_data.pop("forward_only")
+    assert SnapshotDataVersion(**legacy_data).forward_only is None
 
 
 def test_table_name_naming_convention_table_only(make_snapshot: t.Callable[..., Snapshot]):

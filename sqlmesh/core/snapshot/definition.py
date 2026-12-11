@@ -251,6 +251,7 @@ class SnapshotDataVersion(PydanticModel, frozen=True):
     version: str
     dev_version_: t.Optional[str] = Field(default=None, alias="dev_version")
     change_category: t.Optional[SnapshotChangeCategory] = None
+    forward_only: t.Optional[bool] = None
     physical_schema_: t.Optional[str] = Field(default=None, alias="physical_schema")
     dev_table_suffix: str
     table_naming_convention: TableNamingConvention = Field(default=TableNamingConvention.default)
@@ -579,6 +580,7 @@ class SnapshotTableInfo(PydanticModel, SnapshotInfoMixin, frozen=True):
             version=self.version,
             dev_version=self.dev_version,
             change_category=self.change_category,
+            forward_only=self.is_forward_only,
             physical_schema=self.physical_schema,
             dev_table_suffix=self.dev_table_suffix,
             table_naming_convention=self.table_naming_convention,
@@ -1380,6 +1382,7 @@ class Snapshot(PydanticModel, SnapshotInfoMixin):
             version=self.version,
             dev_version=self.dev_version,
             change_category=self.change_category,
+            forward_only=self.is_forward_only,
             physical_schema=self.physical_schema,
             dev_table_suffix=self.dev_table_suffix,
             table_naming_convention=self.table_naming_convention,
