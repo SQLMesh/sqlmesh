@@ -21,6 +21,7 @@ from sqlmesh.core.model.kind import (
     CustomKind as CustomKind,
     EmbeddedKind as EmbeddedKind,
     ExternalKind as ExternalKind,
+    DynamicTableKind as DynamicTableKind,
     FullKind as FullKind,
     IncrementalByTimeRangeKind as IncrementalByTimeRangeKind,
     IncrementalByUniqueKeyKind as IncrementalByUniqueKeyKind,
