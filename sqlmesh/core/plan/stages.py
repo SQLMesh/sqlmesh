@@ -263,7 +263,6 @@ class PlanStagesBuilder:
         if plan.is_dev:
             before_promote_snapshots = all_selected_for_backfill_snapshots
             after_promote_snapshots = set()
-            snapshots_with_schema_migration = []
         else:
             before_promote_snapshots = {
                 s.snapshot_id
@@ -273,30 +272,6 @@ class PlanStagesBuilder:
             }
             after_promote_snapshots = all_selected_for_backfill_snapshots - before_promote_snapshots
             deployability_index = DeployabilityIndex.all_deployable()
-
-            snapshot_ids_with_schema_migration = [
-                s.snapshot_id for s in snapshots.values() if s.requires_schema_migration_in_prod
-            ]
-            # Include all upstream dependencies of snapshots that require schema migration to make sure
-            # the upstream tables are created before the schema updates are applied
-            snapshot_ids_to_migrate = set(dag.subdag(*snapshot_ids_with_schema_migration))
-            # Migrating a view replaces it, and engines like Postgres drop its dependent views with CASCADE,
-            # so those are migrated too to be recreated
-            for s_id in dag:
-                snapshot = snapshots[s_id]
-                if snapshot.is_view and any(
-                    p_id in snapshot_ids_to_migrate
-                    and snapshots[p_id].is_view
-                    and snapshots[p_id].supports_schema_migration_in_prod
-                    for p_id in snapshot.parents
-                ):
-                    snapshot_ids_to_migrate.add(s_id)
-            snapshots_with_schema_migration = [
-                snapshots[s_id]
-                for s_id in dag
-                if s_id in snapshot_ids_to_migrate
-                and snapshots[s_id].supports_schema_migration_in_prod
-            ]
 
         snapshots_to_intervals = self._missing_intervals(
             plan, snapshots_by_name, deployability_index
@@ -312,6 +287,40 @@ class PlanStagesBuilder:
                     missing_intervals_before_promote[snapshot] = intervals
                 elif snapshot.snapshot_id in after_promote_snapshots:
                     missing_intervals_after_promote[snapshot] = intervals
+
+        if plan.is_dev:
+            snapshots_with_schema_migration = []
+        else:
+            snapshot_ids_with_schema_migration = [
+                s.snapshot_id for s in snapshots.values() if s.requires_schema_migration_in_prod
+            ]
+            # Include all upstream dependencies of snapshots that require schema migration to make sure
+            # the upstream tables are created before the schema updates are applied
+            snapshot_ids_to_migrate = set(dag.subdag(*snapshot_ids_with_schema_migration))
+            # Migrating a view replaces it, and Postgres-family engines drop its dependent views with CASCADE,
+            # so those are migrated too to be recreated unless they will be created in a subsequent backfill
+            cascade_view_ids: t.Set[SnapshotId] = set()
+            for s_id in dag:
+                snapshot = snapshots[s_id]
+                if (
+                    snapshot.is_view
+                    and snapshot not in missing_intervals_after_promote
+                    and any(
+                        (p_id in snapshot_ids_to_migrate or p_id in cascade_view_ids)
+                        and snapshots[p_id].is_view
+                        and snapshots[p_id].supports_schema_migration_in_prod
+                        and snapshots[p_id].model.dialect in ("postgres", "risingwave", "redshift")
+                        for p_id in snapshot.parents
+                    )
+                ):
+                    cascade_view_ids.add(s_id)
+            snapshot_ids_to_migrate.update(cascade_view_ids)
+            snapshots_with_schema_migration = [
+                snapshots[s_id]
+                for s_id in dag
+                if s_id in snapshot_ids_to_migrate
+                and snapshots[s_id].supports_schema_migration_in_prod
+            ]
 
         promoted_snapshots, demoted_snapshots, demoted_environment_naming_info = (
             self._get_promoted_demoted_snapshots(plan, existing_environment)

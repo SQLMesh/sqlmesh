@@ -1693,7 +1693,12 @@ def test_build_plan_stages_migrates_views_downstream_of_migrated_view(
     snapshot_a: Snapshot, make_snapshot, mocker: MockerFixture, base_view_unpaused: bool
 ) -> None:
     base_view = make_snapshot(
-        SqlModel(name="base_view", query=parse_one("select * from a"), kind=ModelKindName.VIEW),
+        SqlModel(
+            name="base_view",
+            query=parse_one("select * from a"),
+            kind=ModelKindName.VIEW,
+            dialect="postgres",
+        ),
         nodes={'"a"': snapshot_a.model},
     )
     base_view.categorize_as(SnapshotChangeCategory.BREAKING)
@@ -1701,7 +1706,10 @@ def test_build_plan_stages_migrates_views_downstream_of_migrated_view(
         base_view.unpaused_ts = 1
     public_view = make_snapshot(
         SqlModel(
-            name="public_view", query=parse_one("select * from base_view"), kind=ModelKindName.VIEW
+            name="public_view",
+            query=parse_one("select * from base_view"),
+            kind=ModelKindName.VIEW,
+            dialect="postgres",
         ),
         nodes={'"a"': snapshot_a.model, '"base_view"': base_view.model},
     )
@@ -1718,6 +1726,119 @@ def test_build_plan_stages_migrates_views_downstream_of_migrated_view(
     )
     forward_only.categorize_as(SnapshotChangeCategory.BREAKING)
     snapshots = [snapshot_a, base_view, public_view, forward_only]
+
+    state_reader = mocker.Mock(spec=StateReader)
+    state_reader.get_snapshots.return_value = {}
+    state_reader.get_environment.return_value = None
+
+    environment = Environment(
+        snapshots=[s.table_info for s in snapshots],
+        start_at="2023-01-01",
+        end_at="2023-01-02",
+        plan_id="test_plan",
+        previous_plan_id=None,
+        promoted_snapshot_ids=[s.snapshot_id for s in snapshots],
+    )
+    plan = EvaluatablePlan(
+        start="2023-01-01",
+        end="2023-01-02",
+        new_snapshots=snapshots,
+        environment=environment,
+        no_gaps=False,
+        skip_backfill=True,
+        empty_backfill=False,
+        restatements={},
+        restate_all_snapshots=False,
+        is_dev=False,
+        allow_destructive_models=set(),
+        allow_additive_models=set(),
+        forward_only=False,
+        end_bounded=False,
+        ensure_finalized_snapshots=False,
+        ignore_cron=False,
+        directly_modified_snapshots=[s.snapshot_id for s in snapshots],
+        indirectly_modified_snapshots={},
+        metadata_updated_snapshots=[],
+        removed_snapshots=[],
+        requires_backfill=True,
+        models_to_backfill=None,
+        execution_time="2023-01-02",
+        disabled_restatement_models=set(),
+        environment_statements=None,
+        user_provided_flags=None,
+    )
+
+    stages = build_plan_stages(plan, state_reader, None)
+
+    migrate_stage = next(s for s in stages if isinstance(s, MigrateSchemasStage))
+    expected = [snapshot_a, forward_only] if base_view_unpaused else snapshots
+    assert {s.snapshot_id for s in migrate_stage.snapshots} == {s.snapshot_id for s in expected}
+
+
+@pytest.mark.parametrize("dialect", ["duckdb", "postgres", "risingwave"])
+@pytest.mark.parametrize("after_promote", [False, True])
+def test_build_plan_stages_skips_downstream_materialized_view_when_not_needed(
+    snapshot_a: Snapshot,
+    make_snapshot,
+    mocker: MockerFixture,
+    dialect: str,
+    after_promote: bool,
+) -> None:
+    if after_promote:
+        upstream = make_snapshot(
+            SqlModel(
+                name="a",
+                query=parse_one("select 1, '2023-01-01'::date as ds"),
+                kind=dict(
+                    name=ModelKindName.INCREMENTAL_BY_TIME_RANGE,
+                    time_column="ds",
+                    forward_only=True,
+                ),
+                dialect=dialect,
+            ),
+        )
+        upstream.categorize_as(SnapshotChangeCategory.BREAKING)
+    else:
+        upstream = snapshot_a
+
+    base_view = make_snapshot(
+        SqlModel(
+            name="base_view",
+            query=parse_one("select * from a"),
+            kind=ModelKindName.VIEW,
+            dialect=dialect,
+        ),
+        nodes={'"a"': upstream.model},
+    )
+    if after_promote:
+        base_view.categorize_as(SnapshotChangeCategory.INDIRECT_NON_BREAKING)
+        base_view.previous_versions = (base_view.data_version,)
+    else:
+        base_view.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    mv = make_snapshot(
+        SqlModel(
+            name="mv",
+            query=parse_one("select * from base_view"),
+            kind=dict(name=ModelKindName.VIEW, materialized=True),
+            dialect=dialect,
+        ),
+        nodes={'"a"': upstream.model, '"base_view"': base_view.model},
+    )
+    mv.categorize_as(SnapshotChangeCategory.BREAKING)
+    forward_only = make_snapshot(
+        SqlModel(
+            name="forward_only",
+            query=parse_one("select 1, ds from base_view"),
+            kind=dict(
+                name=ModelKindName.INCREMENTAL_BY_TIME_RANGE, time_column="ds", forward_only=True
+            ),
+            dialect=dialect,
+        ),
+        nodes={'"a"': upstream.model, '"base_view"': base_view.model},
+    )
+    forward_only.categorize_as(SnapshotChangeCategory.BREAKING)
+    snapshots = [upstream, base_view, mv, forward_only]
 
     state_reader = mocker.Mock(spec=StateReader)
     state_reader.get_snapshots.return_value = {}
@@ -1763,7 +1884,10 @@ def test_build_plan_stages_migrates_views_downstream_of_migrated_view(
     stages = build_plan_stages(plan, state_reader, None)
 
     migrate_stage = next(s for s in stages if isinstance(s, MigrateSchemasStage))
-    expected = [snapshot_a, forward_only] if base_view_unpaused else snapshots
+    if dialect in ("postgres", "risingwave") and not after_promote:
+        expected = snapshots
+    else:
+        expected = [upstream, base_view, forward_only]
     assert {s.snapshot_id for s in migrate_stage.snapshots} == {s.snapshot_id for s in expected}
 
 
