@@ -145,6 +145,20 @@ class TrinoEngineAdapter(
         finally:
             self.execute("RESET SESSION AUTHORIZATION")
 
+    def iceberg_snapshot_id(self, table: exp.Table) -> t.Optional[int]:
+        # A rollback can move main to an older snapshot.
+        refs = exp.table_(
+            f"{table.name}$refs", db=table.db or None, catalog=table.catalog or None, quoted=True
+        )
+        row = self.fetchone(exp.select("snapshot_id").from_(refs).where(exp.column("name").eq("main")))
+        return int(row[0]) if row else None
+
+    def pin_iceberg_snapshot(self, table: exp.Table, snapshot_id: int) -> None:
+        table.set(
+            "version",
+            exp.Version(this="VERSION", kind="AS OF", expression=exp.Literal.number(snapshot_id)),
+        )
+
     def replace_query(
         self,
         table_name: TableName,
