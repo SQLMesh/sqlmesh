@@ -6184,7 +6184,7 @@ def test_observation_propagates_through_snapshot_dispatch(
     assert events == [("start", action, None), ("finish", action, None)]
 
 
-def test_iceberg_refresh(adapter_mock, make_snapshot):
+def test_dynamic_table(adapter_mock, make_snapshot):
     from sqlmesh.core.engine_adapter import TrinoEngineAdapter
 
     adapter_mock.dialect = "trino"
@@ -6197,7 +6197,7 @@ def test_iceberg_refresh(adapter_mock, make_snapshot):
             """
             MODEL (
                 name iceberg.analytics.orders,
-                kind CUSTOM (materialization 'iceberg_refresh')
+                kind DYNAMIC_TABLE (target_lag '15 minutes', refresh_mode AUTO)
             );
             WITH src AS (SELECT id FROM iceberg.raw.orders)
             SELECT a.id FROM src AS a JOIN iceberg.raw.orders AS b ON a.id = b.id;
@@ -6206,6 +6206,9 @@ def test_iceberg_refresh(adapter_mock, make_snapshot):
     )
     snapshot = make_snapshot(model)
     snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    assert snapshot.table_info.is_dynamic_table
+    assert snapshot.table_info.custom_materialization is None
 
     def run(*versions):
         adapter_mock.iceberg_snapshot_id.side_effect = versions

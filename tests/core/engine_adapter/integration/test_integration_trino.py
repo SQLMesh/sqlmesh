@@ -84,10 +84,10 @@ def test_macros_in_physical_properties(
     assert sorted_by_property.sql(dialect="trino") == "sorted_by=ARRAY['col_a ASC NULLS FIRST']"
 
 
-def test_iceberg_refresh(ctx: TestContext, engine_adapter: TrinoEngineAdapter):
+def test_dynamic_table(ctx: TestContext, engine_adapter: TrinoEngineAdapter):
     from sqlmesh.core.dialect import parse
     from sqlmesh.core.model import load_sql_based_model
-    from sqlmesh.core.snapshot.evaluator import IcebergRefreshMaterialization
+    from sqlmesh.core.snapshot.evaluator import DynamicTableStrategy
 
     if "iceberg" not in ctx.gateway:
         pytest.skip("Requires Iceberg")
@@ -99,9 +99,9 @@ def test_iceberg_refresh(ctx: TestContext, engine_adapter: TrinoEngineAdapter):
     engine_adapter.execute(f"CREATE TABLE {source} AS SELECT 1 AS id")
     query = f"SELECT id FROM {source} AS src"
     model = load_sql_based_model(
-        parse(f"MODEL (name {target}, kind CUSTOM (materialization 'iceberg_refresh')); {query}")
+        parse(f"MODEL (name {target}, kind DYNAMIC_TABLE (target_lag '15 minutes', refresh_mode AUTO)); {query}")
     )
-    strategy = IcebergRefreshMaterialization(engine_adapter)
+    strategy = DynamicTableStrategy(engine_adapter)
 
     def refresh(first: bool = False) -> t.Optional[int]:
         strategy.insert(target, parse_one(query), model, first, {})
