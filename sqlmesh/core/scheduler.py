@@ -314,6 +314,8 @@ class Scheduler:
         # by _run_or_audit as "missing intervals" to reuse the rest of it's logic
         remove_intervals = {}
         for snapshot in self.snapshots.values():
+            if selected_snapshots is not None and snapshot.name not in selected_snapshots:
+                continue
             removal_intervals = snapshot.get_removal_interval(
                 start, end, execution_time, is_preview=True
             )
@@ -510,7 +512,8 @@ class Scheduler:
             snapshots_to_create_candidates = [
                 s
                 for s in selected_snapshots
-                if not deployability_index.is_representative(s) or s in batched_intervals
+                if not audit_only
+                and (not deployability_index.is_representative(s) or s in batched_intervals)
             ]
             snapshots_to_create = {
                 s.snapshot_id

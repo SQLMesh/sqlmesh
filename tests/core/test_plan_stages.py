@@ -22,6 +22,7 @@ from sqlmesh.core.plan.stages import (
     RestatementStage,
     MigrateSchemasStage,
     FinalizeEnvironmentStage,
+    PlanStagesBuilder,
     UnpauseStage,
 )
 from sqlmesh.core.plan.explainer import ExplainableRestatementStage
@@ -506,8 +507,9 @@ def test_build_plan_stages_basic_no_backfill(
     assert isinstance(stages[7], FinalizeEnvironmentStage)
 
 
+@pytest.mark.parametrize("with_audit", [False, True])
 def test_build_plan_stages_restatement_prod_only(
-    snapshot_a: Snapshot, snapshot_b: Snapshot, mocker: MockerFixture
+    snapshot_a: Snapshot, snapshot_b: Snapshot, mocker: MockerFixture, with_audit: bool
 ) -> None:
     """
     Scenario:
@@ -586,11 +588,18 @@ def test_build_plan_stages_restatement_prod_only(
         user_provided_flags=None,
     )
 
+    if with_audit:
+        mocker.patch.object(
+            PlanStagesBuilder,
+            "_get_audit_only_snapshots",
+            return_value={snapshot_b.snapshot_id: snapshot_b},
+        )
+
     # Build plan stages
     stages = build_plan_stages(plan, state_reader, None)
 
     # Verify stages
-    assert len(stages) == 5
+    assert len(stages) == (6 if with_audit else 5)
 
     # Verify PhysicalLayerSchemaCreationStage
     physical_stage = stages[0]
@@ -618,11 +627,16 @@ def test_build_plan_stages_restatement_prod_only(
     )
     assert not restatement_stage.snapshot_intervals_to_clear
 
+    if with_audit:
+        audit_stage = stages[3]
+        assert isinstance(audit_stage, AuditOnlyRunStage)
+        assert audit_stage.snapshots == [snapshot_b]
+
     # Verify EnvironmentRecordUpdateStage
-    assert isinstance(stages[3], EnvironmentRecordUpdateStage)
+    assert isinstance(stages[-2], EnvironmentRecordUpdateStage)
 
     # Verify FinalizeEnvironmentStage
-    assert isinstance(stages[4], FinalizeEnvironmentStage)
+    assert isinstance(stages[-1], FinalizeEnvironmentStage)
 
 
 def test_build_plan_stages_restatement_prod_identifies_dev_intervals(
@@ -1312,13 +1326,17 @@ def test_build_plan_stages_audit_only(
     )
 
     # Verify AuditOnlyRunStage
-    audit_only_stage = stages[3]
+    audit_only_stage = stages[4]
     assert isinstance(audit_only_stage, AuditOnlyRunStage)
     assert len(audit_only_stage.snapshots) == 1
     assert audit_only_stage.snapshots[0].snapshot_id == new_snapshot_a.snapshot_id
+    assert audit_only_stage.all_snapshots == {'"a"': new_snapshot_a, '"b"': new_snapshot_b}
+    assert audit_only_stage.deployability_index == DeployabilityIndex.create(
+        [new_snapshot_a, new_snapshot_b]
+    )
 
     # Verify BackfillStage
-    backfill_stage = stages[4]
+    backfill_stage = stages[3]
     assert isinstance(backfill_stage, BackfillStage)
     assert len(backfill_stage.snapshot_to_intervals) == 0
 
