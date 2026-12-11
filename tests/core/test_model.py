@@ -1070,6 +1070,83 @@ def test_column_descriptions_dotted_identifier():
     }
 
 
+def _load_with_description(field: str, value: str, dialect: str):
+    """Loads a model that sets the given description field to a raw SQL value."""
+    meta = (
+        f"description {value}" if field == "description" else f"column_descriptions (c = {value})"
+    )
+    expressions = d.parse(
+        f"MODEL (name db.m, dialect {dialect}, {meta}); SELECT 1 AS c", default_dialect=dialect
+    )
+    return load_sql_based_model(expressions, dialect=dialect, variables={"v": "hello"})
+
+
+@pytest.mark.parametrize("field", ["description", "column_descriptions"])
+@pytest.mark.parametrize(
+    "dialect, value, expected",
+    [
+        ("bigquery", "'plain'", "plain"),
+        ("bigquery", r"'it\'s'", "it's"),
+        ("duckdb", "'it''s'", "it's"),
+        ("bigquery", "some_ident", "some_ident"),
+        ("bigquery", "''", ""),
+        # Values that are empty anyway must keep loading as "".
+        ("tsql", "N''", ""),
+        ("postgres", "$$$$", ""),
+        ("bigquery", "@v", "hello"),
+    ],
+)
+def test_description_values_load_unchanged(field, dialect, value, expected):
+    model = _load_with_description(field, value, dialect)
+    if field == "description":
+        assert model.description == expected
+    else:
+        assert model.column_descriptions == {"c": expected}
+
+
+@pytest.mark.parametrize("field", ["description", "column_descriptions"])
+@pytest.mark.parametrize(
+    "dialect, value, rendered",
+    [
+        ("bigquery", "'it''s'", "CONCAT('it', 's')"),
+        ("bigquery", "'first half' 'second half'", "CONCAT('first half', 'second half')"),
+        ("bigquery", "TRUE", "TRUE"),
+        ("bigquery", "FALSE", "FALSE"),
+        ("bigquery", "'' 'x'", "CONCAT('', 'x')"),
+        ("bigquery", "('it' 's')", "(CONCAT('it', 's'))"),
+        ("bigquery", "(TRUE)", "(TRUE)"),
+        ("duckdb", "'first half' 'second half'", "CONCAT('first half', 'second half')"),
+    ],
+)
+def test_description_compound_expression_raises(field, dialect, value, rendered):
+    subject = "model description" if field == "description" else "description of column 'c'"
+    with pytest.raises(
+        ConfigError,
+        match=rf"{subject} must be a single string literal, got: {re.escape(rendered)}$",
+    ):
+        _load_with_description(field, value, dialect)
+
+
+@pytest.mark.parametrize("field", ["description", "column_descriptions"])
+@pytest.mark.parametrize(
+    "dialect, value",
+    [
+        ("tsql", "CONCAT(N'a', N'b')"),
+        ("postgres", "CONCAT(E'a', E'b')"),
+        ("postgres", "CONCAT($$a$$, $$b$$)"),
+        ("bigquery", "CONCAT(r'a', r'b')"),
+        ("mysql", "CONCAT(x'ab', '')"),
+        ("trino", "CONCAT(U&'a', U&'b')"),
+        ("postgres", "CONCAT(B'01', '')"),
+    ],
+)
+def test_description_dialect_string_types_raise(field, dialect, value):
+    """Text in each dialect-specific string type counts as text that would be lost."""
+    subject = "model description" if field == "description" else "description of column 'c'"
+    with pytest.raises(ConfigError, match=f"{subject} must be a single string literal"):
+        _load_with_description(field, value, dialect)
+
+
 def test_model_jinja_macro_reference_extraction():
     @macro()
     def test_macro(**kwargs) -> None:
