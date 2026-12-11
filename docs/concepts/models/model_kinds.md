@@ -670,6 +670,59 @@ Depending on the target engine, models of the `INCREMENTAL_BY_UNIQUE_KEY` kind a
 | Postgres   | MERGE ON unique key                 |
 | DuckDB     | DELETE ON matched + INSERT new rows |
 
+## DYNAMIC_TABLE
+
+The experimental `DYNAMIC_TABLE` kind keeps a SQL query result up to date by checking
+Iceberg snapshots when a model is due. SQLMesh currently supports Trino. Use this
+kind for deterministic queries where source data changes less often than the
+scheduled checks.
+
+```sql
+MODEL (
+  name iceberg.analytics.order_counts,
+  kind DYNAMIC_TABLE (
+    target_lag '15 minutes',
+    refresh_mode AUTO
+  ),
+  dialect trino
+);
+
+SELECT customer_id, COUNT(*) AS order_count
+FROM iceberg.raw.orders
+GROUP BY customer_id;
+```
+
+Run `sqlmesh run` at least every 15 minutes for this example. The target lag sets
+a polling schedule. Job delays, upstream readiness and query runtime can increase
+actual lag. Omit `target_lag` to use the model's normal cron schedule.
+
+Both `AUTO` (default) and `FULL` skip unchanged results. When a refresh is needed,
+`AUTO` currently selects a full rebuild. `FULL` explicitly requests that strategy.
+See the [configuration reference](../../reference/model_configuration.md#dynamic_table-models)
+for supported intervals.
+
+Use a Trino Iceberg catalog for the physical target and all source tables. Grant
+access to the sources' and target's `$refs` metadata and permission to create,
+replace and drop tables and views in the physical schema.
+
+On the first run SQLMesh reads each source's main snapshot ID and pins each read
+with `FOR VERSION AS OF`. A source without a main snapshot must receive its first
+commit before evaluation. Each source is pinned independently. A commit arriving
+after that source's check will be visible on a later scheduled run.
+
+SQLMesh stores a hash of the pinned SQL and the resulting target snapshot ID in
+a companion `__sqlmesh_iceberg_...` view. When both match, evaluation skips the
+table write. A changed query, source rollback, compaction, changed output snapshot,
+missing checkpoint or full restatement triggers a full rebuild. A checkpoint write
+failure can cause another rebuild on retry. SQLMesh drops the view with the
+physical table.
+
+Use deterministic SQL over Iceberg tables and serialize writes to each target.
+Avoid volatile functions, implicit session inputs, self-references, views and
+explicit time travel. Changes to those inputs may go undetected or fail lookup.
+Scheduling, hooks, audits and downstream interval processing still apply. This
+mode provides neither row-level incremental maintenance nor a target-lag guarantee.
+
 ## FULL
 Models of the `FULL` kind cause the dataset associated with a model to be fully refreshed (rewritten) upon each model evaluation.
 
