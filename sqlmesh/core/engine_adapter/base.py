@@ -1785,6 +1785,19 @@ class EngineAdapter:
     ) -> None:
         self.execute(exp.update(table_name, properties, where=where))
 
+    def _prepare_merge_source_query(
+        self,
+        query: Query,
+        target_table: TableName,
+        target_columns_to_types: t.Optional[t.Dict[str, exp.DataType]] = None,
+        unique_key: t.Optional[t.Sequence[exp.Expr]] = None,
+        when_matched: t.Optional[exp.Whens] = None,
+        merge_filter: t.Optional[exp.Expr] = None,
+        source_columns: t.Optional[t.List[str]] = None,
+    ) -> Query:
+        """Hook that lets an engine adjust the MERGE source query. By default it is used as is."""
+        return query
+
     def _merge(
         self,
         target_table: TableName,
@@ -2285,7 +2298,11 @@ class EngineAdapter:
         target_columns_to_types = target_columns_to_types or self.columns(target_table)
         on = exp.and_(
             *(
-                add_table(part, MERGE_TARGET_ALIAS).eq(add_table(part, MERGE_SOURCE_ALIAS))
+                self._merge_key_comparison(
+                    add_table(part, MERGE_TARGET_ALIAS),
+                    add_table(part, MERGE_SOURCE_ALIAS),
+                    is_composite=len(unique_key) > 1,
+                )
                 for part in unique_key
             )
         )
@@ -2330,10 +2347,23 @@ class EngineAdapter:
             with source_query as query:
                 self._merge(
                     target_table=target_table,
-                    query=query,
+                    query=self._prepare_merge_source_query(
+                        query,
+                        target_table=target_table,
+                        target_columns_to_types=target_columns_to_types,
+                        unique_key=unique_key,
+                        when_matched=when_matched,
+                        merge_filter=merge_filter,
+                        source_columns=source_columns,
+                    ),
                     on=on,
                     whens=exp.Whens(expressions=match_expressions),
                 )
+
+    def _merge_key_comparison(
+        self, target: exp.Expr, source: exp.Expr, *, is_composite: bool
+    ) -> exp.Expr:
+        return target.eq(source)
 
     def rename_table(
         self,
