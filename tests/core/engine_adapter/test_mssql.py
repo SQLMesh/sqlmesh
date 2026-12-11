@@ -11,6 +11,7 @@ from sqlglot import parse_one
 
 from pathlib import Path
 from sqlmesh import model
+from sqlmesh.core.config.connection import AzureSQLConnectionConfig, MSSQLConnectionConfig
 from sqlmesh.core.engine_adapter.mssql import MSSQLEngineAdapter
 from sqlmesh.core.snapshot import SnapshotEvaluator, SnapshotChangeCategory, Snapshot
 from sqlmesh.core.model import load_sql_based_model
@@ -1069,3 +1070,29 @@ def test_concat_columns_uses_varchar_max(adapter: MSSQLEngineAdapter):
         adapter.concat_columns(columns_to_types).sql(dialect=adapter.dialect)
         == "COALESCE(CAST(id AS VARCHAR(MAX)), '') + ',' + COALESCE(CAST(name AS VARCHAR(MAX)), '')"
     )
+
+
+@pytest.mark.parametrize("config_class", [MSSQLConnectionConfig, AzureSQLConnectionConfig])
+@pytest.mark.parametrize(
+    ("config", "transactional"),
+    [({}, True), ({"autocommit": False}, True), ({"autocommit": True}, False)],
+)
+def test_transactions_follow_autocommit_setting(
+    mocker: MockerFixture,
+    config_class: t.Type[MSSQLConnectionConfig],
+    config: t.Dict[str, t.Any],
+    transactional: bool,
+):
+    connection = mocker.Mock()
+    mocker.patch.object(
+        config_class,
+        "_connection_factory_with_kwargs",
+        new_callable=mocker.PropertyMock(return_value=lambda *args, **kwargs: connection),
+    )
+    adapter = config_class(host="localhost", check_import=False, **config).create_engine_adapter()
+    assert isinstance(adapter, MSSQLEngineAdapter)
+    # Settings copies, such as the ones used by the evaluator, keep the behavior.
+    for candidate in (adapter, adapter.with_settings()):
+        assert candidate.SUPPORTS_TRANSACTIONS is transactional
+        with candidate.transaction():
+            assert candidate._connection_pool.is_transaction_active is transactional
