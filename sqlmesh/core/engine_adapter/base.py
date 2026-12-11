@@ -49,7 +49,7 @@ from sqlmesh.utils import (
     get_source_columns_to_types,
 )
 from sqlmesh.utils.connection_pool import ConnectionPool, create_connection_pool
-from sqlmesh.utils.date import TimeLike, make_inclusive, to_time_column
+from sqlmesh.utils.date import TimeLike, make_exclusive, make_inclusive, to_datetime, to_time_column
 from sqlmesh.utils.errors import (
     MissingDefaultCatalogError,
     SQLMeshError,
@@ -1653,8 +1653,15 @@ class EngineAdapter:
         time_column: TimeColumn | exp.Expr | str,
         target_columns_to_types: t.Optional[t.Dict[str, exp.DataType]] = None,
         source_columns: t.Optional[t.List[str]] = None,
+        use_half_open_time_bounds: bool = False,
         **kwargs: t.Any,
     ) -> None:
+        """Replace a time range, optionally using validated, lossless half-open bounds.
+
+        Half-open bounds require the caller to establish that both boundaries survive
+        the physical and formatter casts and have matching timezone semantics.
+        Ordinary callers retain inclusive formatting for coarse time columns.
+        """
         source_queries, target_columns_to_types = self._get_source_queries_and_columns_to_types(
             query_or_df,
             target_columns_to_types,
@@ -1663,19 +1670,33 @@ class EngineAdapter:
         )
         if not target_columns_to_types or not columns_to_types_all_known(target_columns_to_types):
             target_columns_to_types = self.columns(table_name)
-        low, high = [
-            time_formatter(dt, target_columns_to_types)
-            for dt in make_inclusive(start, end, self.dialect)
-        ]
         if isinstance(time_column, TimeColumn):
             time_column = time_column.column
-        where = exp.Between(
-            this=exp.to_column(time_column) if isinstance(time_column, str) else time_column,
-            low=low,
-            high=high,
-        )
+        column = exp.to_column(time_column) if isinstance(time_column, str) else time_column
+        if use_half_open_time_bounds:
+            # An inclusive end cast to a coarse timestamp can round into the next
+            # interval. Protected DELETE/INSERT refreshes must stay within [start, end).
+            low = time_formatter(to_datetime(start), target_columns_to_types)
+            high = time_formatter(make_exclusive(end), target_columns_to_types)
+            where = exp.and_(
+                exp.GTE(this=column.copy(), expression=low),
+                exp.LT(this=column.copy(), expression=high),
+            )
+        else:
+            low, high = [
+                time_formatter(dt, target_columns_to_types)
+                for dt in make_inclusive(start, end, self.dialect)
+            ]
+            where = exp.Between(this=column, low=low, high=high)
         return self._insert_overwrite_by_time_partition(
             table_name, source_queries, target_columns_to_types, where, **kwargs
+        )
+
+    def requires_refresh_invalidation(self, table_name: TableName) -> bool:
+        """Whether time-range replacement can commit a DELETE before INSERT fails."""
+        return (
+            not self.SUPPORTS_TRANSACTIONS
+            and self.INSERT_OVERWRITE_STRATEGY == InsertOverwriteStrategy.DELETE_INSERT
         )
 
     def _insert_overwrite_by_time_partition(
@@ -2620,7 +2641,16 @@ class EngineAdapter:
             self._connection_pool.rollback()
             raise e
         else:
-            self._connection_pool.commit()
+            try:
+                self._connection_pool.commit()
+            except Exception:
+                # This branch owns the transaction. COMMIT may have succeeded
+                # without an acknowledgement, so discard its connection, not its outcome.
+                try:
+                    self._connection_pool.close()
+                except Exception:
+                    logger.exception("Failed to close connection after COMMIT failure")
+                raise
 
     def _reset_connection_for_transaction(self, catalog: t.Optional[str]) -> None:
         self._connection_pool.close()

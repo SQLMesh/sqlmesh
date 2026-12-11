@@ -176,6 +176,10 @@ class TrinoEngineAdapter(
             **kwargs,
         )
 
+    def requires_refresh_invalidation(self, table_name: TableName) -> bool:
+        catalog = exp.to_table(table_name).catalog or self.get_current_catalog()
+        return self.get_catalog_type(catalog) != "hive"
+
     def _insert_overwrite_by_condition(
         self,
         table_name: TableName,

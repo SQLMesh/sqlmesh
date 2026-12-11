@@ -17,6 +17,63 @@ def adapter(duck_conn):
     return DuckDBEngineAdapter(lambda: duck_conn)
 
 
+@pytest.mark.parametrize(
+    "data_type,start,end,before,last",
+    [
+        ("TIMESTAMP_S", "12:00:01", "12:00:03", "12:00:00", "12:00:02"),
+        ("TIMESTAMP_MS", "12:00:00.123", "12:00:00.126", "12:00:00.122", "12:00:00.125"),
+        ("TIMESTAMP", "12:00:00.123456", "12:00:00.123459", "12:00:00.123455", "12:00:00.123458"),
+        (
+            "TIMESTAMP_NS",
+            "12:00:00.123456",
+            "12:00:00.123459",
+            "12:00:00.123455999",
+            "12:00:00.123458999",
+        ),
+    ],
+)
+def test_half_open_timestamp_delete(adapter, mocker, data_type, start, end, before, last):
+    from sqlmesh.utils.date import to_time_column
+
+    columns = {
+        "ds": exp.DataType.build(data_type, dialect="duckdb"),
+        "id": exp.DataType.build("INT"),
+    }
+    adapter.create_table("target", columns)
+    adapter.create_table("source", columns)
+    values = [before, start, last, end]
+    for i, value in enumerate(values):
+        adapter.execute(f"INSERT INTO target VALUES ('2026-11-05 {value}', {i})")
+        adapter.execute(f"INSERT INTO source VALUES ('2026-11-05 {value}', {i})")
+    failure = mocker.patch.object(
+        adapter, "_insert_append_query", side_effect=RuntimeError("INSERT failed")
+    )
+    with pytest.raises(RuntimeError, match="INSERT failed"):
+        adapter.insert_overwrite_by_time_partition(
+            "target",
+            parse_one("SELECT ds, id FROM source"),
+            start=f"2026-11-05 {start}",
+            end=f"2026-11-05 {end}",
+            time_formatter=lambda value, types: to_time_column(value, types["ds"], "duckdb"),
+            time_column="ds",
+            target_columns_to_types=columns,
+            use_half_open_time_bounds=True,
+        )
+    assert adapter.fetchall("SELECT id FROM target ORDER BY id") == [(0,), (3,)]
+    mocker.stop(failure)
+    adapter.insert_overwrite_by_time_partition(
+        "target",
+        parse_one("SELECT ds, id FROM source"),
+        start=f"2026-11-05 {start}",
+        end=f"2026-11-05 {end}",
+        time_formatter=lambda value, types: to_time_column(value, types["ds"], "duckdb"),
+        time_column="ds",
+        target_columns_to_types=columns,
+        use_half_open_time_bounds=True,
+    )
+    assert adapter.fetchall("SELECT id FROM target ORDER BY id") == [(0,), (1,), (2,), (3,)]
+
+
 def test_create_view(adapter: EngineAdapter, duck_conn):
     adapter.create_view("test_view", parse_one("SELECT a FROM tbl"))  # type: ignore
     adapter.create_view("test_view", parse_one("SELECT a FROM tbl"))  # type: ignore

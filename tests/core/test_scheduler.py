@@ -1213,3 +1213,222 @@ def test_dag_upstream_dependency_caching_with_complex_diamond(mocker: MockerFixt
         expected_g_node: {expected_a_node},
         expected_h_node: {expected_a_node},
     }
+
+
+@pytest.mark.parametrize(
+    "data_type,cron,time_format,start,end,allow_partials,safe",
+    [
+        ("DATE", "@daily", None, "2026-11-05", "2026-11-05", False, True),
+        ("TIMESTAMP", "@daily", None, "2026-11-05", "2026-11-05", False, True),
+        ("TEXT", "@daily", "%Y-%m-%d", "2026-11-05", "2026-11-05", False, True),
+        ("INT", "@daily", "%Y%m%d", "2026-11-05", "2026-11-05", False, True),
+        ("TIMESTAMP", "@hourly", None, "2026-11-05 12:00:00", "2026-11-05 18:00:00", False, True),
+        (
+            "TEXT",
+            "@hourly",
+            "%Y-%m-%d %H:%M:%S",
+            "2026-11-05 12:00:00",
+            "2026-11-05 18:00:00",
+            False,
+            True,
+        ),
+        (
+            "BIGINT",
+            "@hourly",
+            "%Y%m%d%H",
+            "2026-11-05 12:00:00",
+            "2026-11-05 18:00:00",
+            False,
+            True,
+        ),
+        (
+            "TIMESTAMP",
+            "@hourly",
+            None,
+            "2026-11-05 12:00:00",
+            "2026-11-05 18:00:00.000001",
+            False,
+            False,
+        ),
+        ("DATE", "@hourly", None, "2026-11-05 12:00:00", "2026-11-05 18:00:00", False, False),
+        ("TEXT", "@hourly", "%Y-%m-%d", "2026-11-05 12:00:00", "2026-11-05 18:00:00", False, False),
+        ("INT", "@hourly", "%Y%m%d", "2026-11-05 12:00:00", "2026-11-05 18:00:00", False, False),
+        ("DATE", "@daily", None, "2026-11-05 12:00:00", "2026-11-07 12:00:00", False, False),
+        ("TIMESTAMP", "@daily", None, "2026-11-05 12:00:00", "2026-11-07 12:00:00", False, False),
+        ("DATE", "@daily", None, "2026-11-05 00:00:00", "2026-11-05 12:00:00", True, False),
+        ("TEXT", "@daily", "%Y-%m", "2026-11-05", "2026-11-05", False, False),
+        (
+            "TIMESTAMP(0)",
+            "@hourly",
+            None,
+            "2026-11-05 12:00:00",
+            "2026-11-05 18:00:00",
+            False,
+            True,
+        ),
+    ],
+)
+def test_protected_refresh_time_bounds(
+    mocker, data_type, cron, time_format, start, end, allow_partials, safe, dialect="duckdb"
+):
+    from sqlglot import exp
+    from sqlmesh.utils.errors import SQLMeshError
+
+    model = SqlModel(
+        name="repro.bounds",
+        dialect="duckdb",
+        cron=cron,
+        allow_partials=allow_partials,
+        kind=IncrementalByTimeRangeKind(time_column=TimeColumn(column="ds", format=time_format)),
+        columns={"ds": exp.DataType.build(data_type, dialect=dialect)},
+        query=parse_one("SELECT ds FROM source"),
+    )
+    snapshot = Snapshot.from_node(model, nodes={model.fqn: model}, version="v")
+    snapshot.change_category = SnapshotChangeCategory.BREAKING
+    adapter = mocker.Mock()
+    adapter.wap_enabled = False
+    adapter.dialect = dialect
+    adapter.requires_refresh_invalidation.return_value = True
+    adapter.columns.return_value = model.columns_to_types
+    evaluator = mocker.Mock()
+    evaluator.get_adapter.return_value = adapter
+    state = mocker.Mock()
+    state.supports_refresh_invalidation = True
+    scheduler = Scheduler([snapshot], evaluator, state, default_catalog=None)
+    mocker.patch.object(scheduler, "_audit_snapshot", return_value=[])
+    args = (snapshot, start, end, end, DeployabilityIndex.all_deployable(), 0)
+    if safe:
+        scheduler.evaluate(*args, target_table_exists=True, invalidate_refresh=True)
+        state.invalidate_interval_for_refresh.assert_called_once()
+        evaluator.evaluate.assert_called_once()
+        assert evaluator.evaluate.call_args.kwargs["use_half_open_time_bounds"] is True
+    else:
+        with pytest.raises(SQLMeshError, match="[Rr]efresh"):
+            scheduler.evaluate(*args, target_table_exists=True, invalidate_refresh=True)
+        evaluator.evaluate.assert_not_called()
+        state.invalidate_interval_for_refresh.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "dialect,data_type,safe",
+    [
+        ("trino", "TIMESTAMP", False),
+        ("fabric", "DATETIME", False),
+        ("trino", "TIMESTAMP(6)", True),
+        ("trino", "TIMESTAMP(3)", True),
+        ("fabric", "DATETIME2", True),
+    ],
+)
+def test_protected_refresh_timestamp_default_precision(mocker, dialect, data_type, safe):
+    test_protected_refresh_time_bounds(
+        mocker,
+        data_type,
+        "@hourly",
+        None,
+        "2026-11-05 12:00:00",
+        "2026-11-05 18:00:00",
+        False,
+        safe,
+        dialect=dialect,
+    )
+
+
+@pytest.mark.parametrize(
+    "data_type,fraction,safe",
+    [
+        ("TIMESTAMP_S", 0, True),
+        ("TIMESTAMP_S", 1, False),
+        ("TIMESTAMP_MS", 123, True),
+        ("TIMESTAMP(0)", 0, True),
+        ("TIMESTAMP(0)", 123, False),
+        ("TIMESTAMP(2)", 120, True),
+        ("TIMESTAMP(2)", 123, False),
+        ("TIMESTAMP(3)", 123, True),
+        ("TIMESTAMP(6)", 123, True),
+        ("TIMESTAMP_NS", 123, True),
+    ],
+)
+@pytest.mark.parametrize("bound_index", [0, 1])
+def test_protected_timestamp_fractional_bounds(data_type, fraction, safe, bound_index):
+    from sqlglot import exp
+    from sqlmesh.core.scheduler import _validate_refresh_time_column
+    from sqlmesh.utils.errors import SQLMeshError
+
+    model = SqlModel(
+        name="repro.fractions",
+        dialect="duckdb",
+        kind=IncrementalByTimeRangeKind(time_column="ds"),
+        columns={"ds": exp.DataType.build(data_type, dialect="duckdb")},
+        query=parse_one("SELECT ds FROM source"),
+    )
+    snapshot = Snapshot.from_node(model, nodes={model.fqn: model}, version="v")
+    bounds = [to_timestamp("2026-11-05 12:00:00"), to_timestamp("2026-11-05 18:00:00")]
+    bounds[bound_index] += fraction
+    if safe:
+        _validate_refresh_time_column(snapshot, tuple(bounds), model.columns_to_types, "duckdb")
+    else:
+        with pytest.raises(SQLMeshError, match="bounds exceed"):
+            _validate_refresh_time_column(snapshot, tuple(bounds), model.columns_to_types, "duckdb")
+
+
+@pytest.mark.parametrize(
+    "data_type,time_format,value",
+    [
+        ("DATE", None, "2026-11-05"),
+        ("TEXT", "%Y-%m-%d", "2026-11-05"),
+        ("BIGINT", "%Y%m%d", "20261105"),
+    ],
+)
+def test_unprotected_hourly_load_preserves_coarse_time_rows(
+    tmp_path, data_type, time_format, value
+):
+    import duckdb
+    from sqlglot import exp
+    from sqlmesh.core.engine_adapter import create_engine_adapter
+    from sqlmesh.core.state_sync import EngineAdapterStateSync
+    from sqlmesh.utils import CompletionStatus
+
+    warehouse = create_engine_adapter(lambda: duckdb.connect(":memory:"), "duckdb")
+    state_adapter = create_engine_adapter(lambda: duckdb.connect(":memory:"), "duckdb")
+    evaluator = SnapshotEvaluator(warehouse)
+    state = EngineAdapterStateSync(state_adapter, schema="test_state", cache_dir=tmp_path)
+    try:
+        state.migrate()
+        assert state.supports_refresh_invalidation is False
+        model = SqlModel(
+            name="compatibility.hourly",
+            dialect="duckdb",
+            cron="@hourly",
+            start="2026-11-05",
+            kind=IncrementalByTimeRangeKind(
+                time_column=TimeColumn(column="ds", format=time_format)
+            ),
+            columns={"ds": exp.DataType.build(data_type), "id": exp.DataType.build("INT")},
+            query=parse_one("SELECT ds, id FROM source"),
+        )
+        snapshot = Snapshot.from_node(model, nodes={model.fqn: model}, version="compatibility")
+        snapshot.change_category = SnapshotChangeCategory.BREAKING
+        state.push_snapshots([snapshot])
+        warehouse.create_schema("sqlmesh__compatibility")
+        for table in ("source", snapshot.table_name()):
+            warehouse.create_table(table, model.columns_to_types_or_raise)
+        warehouse.execute(f"INSERT INTO source VALUES ('{value}', 1)")
+        scheduler = Scheduler([snapshot], evaluator, state, default_catalog=None)
+        assert (
+            scheduler.run(
+                EnvironmentNamingInfo(name="prod"),
+                start="2026-11-05 12:00:00",
+                end="2026-11-05 18:00:00",
+                execution_time="2026-11-08",
+                ignore_cron=True,
+                end_bounded=True,
+            )
+            == CompletionStatus.SUCCESS
+        )
+        assert warehouse.fetchall(f"SELECT id FROM {snapshot.table_name()}") == [(1,)]
+        assert state.get_snapshots([snapshot])[snapshot.snapshot_id].intervals == [
+            (to_timestamp("2026-11-05 12:00:00"), to_timestamp("2026-11-05 18:00:00"))
+        ]
+    finally:
+        evaluator.close()
+        state.close()

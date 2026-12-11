@@ -166,6 +166,7 @@ class SnapshotEvaluator:
         deployability_index: t.Optional[DeployabilityIndex] = None,
         batch_index: int = 0,
         target_table_exists: t.Optional[bool] = None,
+        use_half_open_time_bounds: bool = False,
         **kwargs: t.Any,
     ) -> t.Optional[str]:
         """Renders the snapshot's model, executes it and stores the result in the snapshot's physical table.
@@ -181,6 +182,7 @@ class SnapshotEvaluator:
             deployability_index: Determines snapshots that are deployable in the context of this evaluation.
             batch_index: If the snapshot is part of a batch of related snapshots; which index in the batch is it
             target_table_exists: Whether the target table exists. If None, the table will be checked for existence.
+            use_half_open_time_bounds: Whether destructive time bounds were validated before refresh invalidation.
             kwargs: Additional kwargs to pass to the renderer.
 
         Returns:
@@ -200,6 +202,7 @@ class SnapshotEvaluator:
                 deployability_index=deployability_index,
                 batch_index=batch_index,
                 target_table_exists=target_table_exists,
+                use_half_open_time_bounds=use_half_open_time_bounds,
                 **kwargs,
             )
         if result is None or isinstance(result, str):
@@ -723,6 +726,7 @@ class SnapshotEvaluator:
         deployability_index: t.Optional[DeployabilityIndex],
         batch_index: int,
         target_table_exists: t.Optional[bool],
+        use_half_open_time_bounds: bool = False,
         **kwargs: t.Any,
     ) -> t.Optional[str]:
         """Renders the snapshot's model and executes it. The return value depends on whether the limit was specified.
@@ -878,6 +882,7 @@ class SnapshotEvaluator:
                 target_table_name=target_table_name,
                 is_first_insert=is_first_insert,
                 batch_index=batch_index,
+                use_half_open_time_bounds=use_half_open_time_bounds,
             )
 
             evaluation_strategy.run_post_statements(
@@ -995,6 +1000,7 @@ class SnapshotEvaluator:
         target_table_name: str,
         is_first_insert: bool,
         batch_index: int,
+        use_half_open_time_bounds: bool = False,
     ) -> None:
         if not snapshot.is_model or snapshot.is_seed:
             return
@@ -1052,6 +1058,7 @@ class SnapshotEvaluator:
                     physical_properties=rendered_physical_properties,
                     render_kwargs=create_render_kwargs,
                     is_snapshot_deployable=is_snapshot_deployable,
+                    **({"use_half_open_time_bounds": True} if use_half_open_time_bounds else {}),
                 )
 
         # DataFrames, unlike SQL expressions, can provide partial results by yielding dataframes. As a result,
