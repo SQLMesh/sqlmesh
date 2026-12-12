@@ -946,16 +946,3 @@ def test_delta_timestamps_with_empty_mapping(make_mocked_engine_adapter: t.Calla
         "ts": ts6,
         "ts_tz": ts3_tz,
     }
-
-
-def test_iceberg_snapshot(trino_mocked_engine_adapter, mocker):
-    adapter = trino_mocked_engine_adapter
-    fetch = mocker.patch.object(adapter, "fetchone", side_effect=[(17,), ()])
-    table = parse_one('SELECT * FROM ice.db."order items" AS i').find(exp.Table)
-    assert adapter.iceberg_snapshot_id(table) == 17
-    assert fetch.call_args.args[0].sql("trino") == (
-        """SELECT snapshot_id FROM "ice"."db"."order items$refs" WHERE name = 'main'"""
-    )
-    assert adapter.iceberg_snapshot_id(table) is None
-    adapter.pin_iceberg_snapshot(table, 17)
-    assert table.sql("trino") == 'ice.db."order items" FOR VERSION AS OF 17 AS i'

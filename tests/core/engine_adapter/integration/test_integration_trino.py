@@ -84,35 +84,45 @@ def test_macros_in_physical_properties(
     assert sorted_by_property.sql(dialect="trino") == "sorted_by=ARRAY['col_a ASC NULLS FIRST']"
 
 
-def test_dynamic_table(ctx: TestContext, engine_adapter: TrinoEngineAdapter):
-    from sqlmesh.core.dialect import parse
-    from sqlmesh.core.model import load_sql_based_model
-    from sqlmesh.core.snapshot.evaluator import DynamicTableStrategy
+def test_iceberg_partition_move(ctx: TestContext, engine_adapter: TrinoEngineAdapter):
+    from sqlmesh.core.table_changes import ChangeWindow
 
     if "iceberg" not in ctx.gateway:
-        pytest.skip("Requires Iceberg")
+        pytest.skip("Requires the Iceberg connector")
 
     schema = ctx.schema()
     engine_adapter.create_schema(schema)
-    source = f"{schema}.refresh_source"
-    target = f"{schema}.refresh_target"
-    engine_adapter.execute(f"CREATE TABLE {source} AS SELECT 1 AS id")
-    query = f"SELECT id FROM {source} AS src"
-    model = load_sql_based_model(
-        parse(f"MODEL (name {target}, kind DYNAMIC_TABLE (target_lag '15 minutes', refresh_mode AUTO)); {query}")
+    name = f"{schema}.partition_move"
+    engine_adapter.execute(
+        f"CREATE TABLE {name} WITH (partitioning = ARRAY['day_id']) AS SELECT 1 AS day_id, 42 AS id"
     )
-    strategy = DynamicTableStrategy(engine_adapter)
+    reader = engine_adapter.iceberg_change_reader()
+    before = reader.current_version(name)
+    engine_adapter.execute(f"UPDATE {name} SET day_id = 2 WHERE id = 42")
+    after = reader.current_version(name)
+    changes = reader.discover(ChangeWindow(name, "day_id", before, after))
+    assert changes.partitions == {1, 2}
+    pinned = engine_adapter.pin_iceberg_snapshot(exp.to_table(name), before)
+    assert engine_adapter.fetchone(exp.select("day_id").from_(pinned))[0] == 1
+    assert engine_adapter.fetchone(exp.select("day_id").from_(name))[0] == 2
 
-    def refresh(first: bool = False) -> t.Optional[int]:
-        strategy.insert(target, parse_one(query), model, first, {})
-        return engine_adapter.iceberg_snapshot_id(exp.to_table(target))
 
-    initial = refresh(True)
-    assert initial is not None
-    assert refresh() == initial
-    engine_adapter.execute(f"INSERT INTO {source} VALUES (2)")
-    assert refresh() != initial
-    rows = engine_adapter.fetchall(f"SELECT id FROM {target} ORDER BY id")
-    assert [row[0] for row in rows] == [1, 2]
-    strategy.delete(target, physical_schema=exp.to_table(target).db)
-    assert not engine_adapter.table_exists(strategy._checkpoint(exp.to_table(target)))
+def test_iceberg_partition_replace(ctx: TestContext, engine_adapter: TrinoEngineAdapter):
+    if "iceberg" not in ctx.gateway:
+        pytest.skip("Requires the Iceberg connector")
+    schema = ctx.schema()
+    engine_adapter.create_schema(schema)
+    target = f"{schema}.orders_target"
+    source = f"{schema}.orders_source"
+    engine_adapter.execute(
+        f"CREATE TABLE {target} WITH (partitioning = ARRAY['day_id']) AS "
+        "SELECT * FROM (VALUES (1,1),(1,2),(2,3),(3,4)) r(day_id, id)"
+    )
+    engine_adapter.execute(
+        f"CREATE TABLE {source} AS SELECT * FROM (VALUES (2,5),(2,6),(3,7),(4,8)) r(day_id,id)"
+    )
+    query = exp.select("day_id", "id").from_(source)
+    for _ in range(2):
+        engine_adapter.replace_iceberg_partitions(target, query, "day_id", {1, 2, 4})
+        rows = engine_adapter.fetchall(f"SELECT day_id, id FROM {target} ORDER BY 1, 2")
+        assert [tuple(row) for row in rows] == [(2, 5), (2, 6), (3, 4), (4, 8)]

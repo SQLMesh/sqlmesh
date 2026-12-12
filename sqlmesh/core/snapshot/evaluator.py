@@ -39,6 +39,7 @@ from sqlmesh.core.execution_observation import (
 
 from sqlglot import exp, select
 from sqlglot.optimizer.scope import traverse_scope
+from sqlmesh.core.table_changes import ChangeKind
 from sqlglot.executor import execute
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_not_exception_type
 
@@ -100,6 +101,7 @@ else:
     import importlib_metadata as metadata  # type: ignore
 
 if t.TYPE_CHECKING:
+    from sqlmesh.core.state_sync.checkpoint import RefreshRun
     from sqlmesh.core.engine_adapter._typing import DF, QueryOrDF
     from sqlmesh.core.engine_adapter.base import EngineAdapter
     from sqlmesh.core.environment import EnvironmentNamingInfo
@@ -747,6 +749,7 @@ class SnapshotEvaluator:
 
         model = snapshot.model
 
+        refresh_run = kwargs.pop("refresh_run", None)
         logger.info("Evaluating snapshot %s", snapshot.snapshot_id)
 
         adapter = self.get_adapter(model.gateway)
@@ -868,6 +871,7 @@ class SnapshotEvaluator:
                 target_table_name = adapter.wap_prepare(target_table_name, wap_id)
 
             self._render_and_insert_snapshot(
+                refresh_run=refresh_run,
                 start=start,
                 end=end,
                 execution_time=execution_time,
@@ -997,6 +1001,7 @@ class SnapshotEvaluator:
         target_table_name: str,
         is_first_insert: bool,
         batch_index: int,
+        refresh_run: t.Optional[RefreshRun] = None,
     ) -> None:
         if not snapshot.is_model or snapshot.is_seed:
             return
@@ -1007,6 +1012,9 @@ class SnapshotEvaluator:
         adapter = self.get_adapter(model.gateway)
         evaluation_strategy = _evaluation_strategy(snapshot, adapter)
         is_snapshot_deployable = deployability_index.is_deployable(snapshot)
+
+        if isinstance(evaluation_strategy, DynamicTableStrategy):
+            evaluation_strategy.run = refresh_run
 
         queries_or_dfs = self._render_snapshot_for_evaluation(
             snapshot,
@@ -2524,22 +2532,53 @@ class FullRefreshStrategy(MaterializableStrategy):
         self._replace_query_for_model(model, table_name, query_or_df, render_kwargs, **kwargs)
 
 
-class DynamicTableStrategy(FullRefreshStrategy):
-    """Replace a deterministic query result only when its pinned inputs change."""
-
-    @staticmethod
-    def _checkpoint(target: exp.Table) -> exp.Table:
-        digest = hashlib.sha256(target.sql(identify=True).encode()).hexdigest()
-        return exp.table_(
-            f"__sqlmesh_iceberg_{digest}",
-            db=target.db or None,
-            catalog=target.catalog or None,
-            quoted=True,
+def _dynamic_partition_key(query: exp.Query, partitioned_by: t.List[exp.Expr]) -> str:
+    """Only push filters into a single scan preserving a bare partition key."""
+    if len(partitioned_by) != 1 or not isinstance(partitioned_by[0], exp.Column):
+        return ""
+    key = partitioned_by[0].name
+    if not isinstance(query, exp.Select) or any(
+        value and arg not in {"expressions", "from_", "where", "group", "having", "distinct"}
+        for arg, value in query.args.items()
+    ):
+        return ""
+    source = query.args.get("from_")
+    if not source or not isinstance(source.this, exp.Table) or source.this.alias_column_names:
+        return ""
+    if (
+        query.find(exp.Window, exp.Subquery, exp.TableSample, exp.Unnest)
+        or len(list(query.find_all(exp.Select))) != 1
+    ):
+        return ""
+    if query.args.get("distinct") and query.args["distinct"].args.get("on"):
+        return ""
+    group = query.args.get("group")
+    if group and (
+        any(v for k, v in group.args.items() if k != "expressions")
+        or not any(isinstance(expr, exp.Column) and expr.name == key for expr in group.expressions)
+    ):
+        return ""
+    if not group and query.find(exp.AggFunc):
+        return ""
+    names = [expr.output_name for expr in query.selects]
+    if not all(names) or "*" in names or len(set(names)) != len(names):
+        return ""
+    return (
+        key
+        if any(
+            expr.output_name == key
+            and isinstance(expr.unalias(), exp.Column)
+            and expr.unalias().name == key
+            for expr in query.selects
         )
+        else ""
+    )
 
-    def delete(self, name: str, **kwargs: t.Any) -> None:
-        super().delete(name, **kwargs)
-        self.adapter.drop_view(self._checkpoint(exp.to_table(name, dialect=self.adapter.dialect)))
+
+class DynamicTableStrategy(FullRefreshStrategy):
+    """The scheduler owns the checkpoint lifetime through blocking audits."""
+
+    run: t.Optional[RefreshRun] = None
 
     def insert(
         self,
@@ -2550,14 +2589,21 @@ class DynamicTableStrategy(FullRefreshStrategy):
         render_kwargs: t.Dict[str, t.Any],
         **kwargs: t.Any,
     ) -> None:
-        if not isinstance(query_or_df, exp.Query):
-            raise SQLMeshError("DYNAMIC_TABLE requires a SQL query")
+        from sqlmesh.core.engine_adapter.trino import TrinoEngineAdapter
+        from sqlmesh.core.state_sync.checkpoint import checkpoint_refresh
 
-        dialect = self.adapter.dialect
-        target = exp.to_table(table_name, dialect=dialect)
-        checkpoint = self._checkpoint(target)
+        if not isinstance(self.adapter, TrinoEngineAdapter) or not isinstance(
+            query_or_df, exp.Query
+        ):
+            raise SQLMeshError("DYNAMIC_TABLE requires a Trino SQL model over Iceberg tables")
+        # A SQLMesh view has no immutable Iceberg version. Never infer an
+        # unchanged result from just the other inputs of a mixed query.
+        if any(parent.is_view for parent in kwargs.get("snapshots", {}).values()):
+            self._replace_query_for_model(model, table_name, query_or_df, render_kwargs, **kwargs)
+            return
+        adapter = self.adapter
         query = query_or_df.copy()
-        versions: t.Dict[str, int] = {}
+        tables: t.Dict[str, t.List[exp.Table]] = {}
         for scope in traverse_scope(query):
             for _, source in scope.selected_sources.values():
                 if not isinstance(source, exp.Table):
@@ -2566,33 +2612,53 @@ class DynamicTableStrategy(FullRefreshStrategy):
                     raise SQLMeshError("DYNAMIC_TABLE requires unversioned Iceberg tables")
                 table = source.copy()
                 table.set("alias", None)
-                key = table.sql(dialect=dialect, identify=True)
-                if key not in versions:
-                    snapshot_id = self.adapter.iceberg_snapshot_id(table)
-                    if snapshot_id is None:
-                        raise SQLMeshError(f"No main Iceberg snapshot for {key}")
-                    versions[key] = snapshot_id
-                self.adapter.pin_iceberg_snapshot(source, versions[key])
-
-        if not versions:
+                key = table.sql(dialect=adapter.dialect, identify=True)
+                tables.setdefault(key, []).append(source)
+        if not tables:
             raise SQLMeshError("DYNAMIC_TABLE requires at least one Iceberg source")
 
-        fingerprint = hashlib.sha256(query.sql(dialect=dialect).encode()).hexdigest()
-        if not is_first_insert and self.adapter.table_exists(checkpoint):
-            row = self.adapter.fetchone(exp.select("fingerprint").from_(checkpoint))
-            current = self.adapter.iceberg_snapshot_id(target)
-            if current is not None and row and row[0] == f"{fingerprint}:{current}":
-                return
+        from sqlmesh.core.model.kind import DynamicTableKind
 
-        self._replace_query_for_model(model, table_name, query, render_kwargs, **kwargs)
-        # Tie the checkpoint to this output so a failed checkpoint write or an
-        # independent target change cannot incorrectly suppress a later refresh.
-        output = self.adapter.iceberg_snapshot_id(target)
-        if output is not None:
-            self.adapter.create_view(
-                checkpoint,
-                exp.select(exp.Literal.string(f"{fingerprint}:{output}").as_("fingerprint")),
+        assert isinstance(model.kind, DynamicTableKind)
+        column = (
+            _dynamic_partition_key(query, model.partitioned_by)
+            if model.kind.refresh_mode == "AUTO"
+            else ""
+        )
+        reader = adapter.iceberg_change_reader()
+        partitions: t.Set[int] = set()
+        fingerprint = hashlib.sha256(query.sql(dialect=adapter.dialect).encode()).hexdigest()
+        if self.run:
+            changes = self.run.stack.enter_context(
+                checkpoint_refresh(
+                    self.run.state_sync,
+                    self.run.environment,
+                    table_name,
+                    fingerprint,
+                    {key: (column, reader) for key in tables},
+                    force=is_first_insert,
+                    output_version=lambda: reader.current_version(table_name),
+                )
             )
+            if all(change.kind == ChangeKind.UNCHANGED for change in changes.values()):
+                return
+            if column and len(changes) == 1:
+                change = next(iter(changes.values()))
+                if change.kind == ChangeKind.PARTITIONS and all(
+                    type(k) is int for k in change.partitions
+                ):
+                    partitions = {int(k) for k in change.partitions}
+            versions = {key: change.window.current for key, change in changes.items()}
+        else:
+            # Direct evaluation outside a scheduled run has no audit completion signal.
+            versions = {key: reader.current_version(key) for key in tables}
+        for key, refs in tables.items():
+            for ref in refs:
+                ref.replace(adapter.pin_iceberg_snapshot(ref, versions[key]))
+        if partitions:
+            adapter.replace_iceberg_partitions(table_name, query, column, partitions)
+            return
+        self._replace_query_for_model(model, table_name, query, render_kwargs, **kwargs)
 
 
 class SeedStrategy(MaterializableStrategy):
