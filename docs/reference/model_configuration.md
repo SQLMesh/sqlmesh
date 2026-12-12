@@ -235,7 +235,7 @@ The experimental [`DYNAMIC_TABLE` kind](../concepts/models/model_kinds.md#dynami
 | Option | Description | Type | Required |
 |---|---|---|---|
 | `target_lag` | Polling interval. Choose `'5 minutes'`, `'15 minutes'`, `'30 minutes'`, `'1 hour'` or `'1 day'`. Overrides project cron defaults. Omit to use normal cron scheduling. | string | N |
-| `refresh_mode` | `AUTO` (default) or `FULL`. Both currently rebuild the full result when inputs change. | string | N |
+| `refresh_mode` | `AUTO` (default) or `FULL`. AUTO can replace affected partitions. FULL rebuilds the result when inputs change. | string | N |
 
 ### `FULL` models
 

@@ -670,59 +670,6 @@ Depending on the target engine, models of the `INCREMENTAL_BY_UNIQUE_KEY` kind a
 | Postgres   | MERGE ON unique key                 |
 | DuckDB     | DELETE ON matched + INSERT new rows |
 
-## DYNAMIC_TABLE
-
-The experimental `DYNAMIC_TABLE` kind keeps a SQL query result up to date by checking
-Iceberg snapshots when a model is due. SQLMesh currently supports Trino. Use this
-kind for deterministic queries where source data changes less often than the
-scheduled checks.
-
-```sql
-MODEL (
-  name iceberg.analytics.order_counts,
-  kind DYNAMIC_TABLE (
-    target_lag '15 minutes',
-    refresh_mode AUTO
-  ),
-  dialect trino
-);
-
-SELECT customer_id, COUNT(*) AS order_count
-FROM iceberg.raw.orders
-GROUP BY customer_id;
-```
-
-Run `sqlmesh run` at least every 15 minutes for this example. The target lag sets
-a polling schedule. Job delays, upstream readiness and query runtime can increase
-actual lag. Omit `target_lag` to use the model's normal cron schedule.
-
-Both `AUTO` (default) and `FULL` skip unchanged results. When a refresh is needed,
-`AUTO` currently selects a full rebuild. `FULL` explicitly requests that strategy.
-See the [configuration reference](../../reference/model_configuration.md#dynamic_table-models)
-for supported intervals.
-
-Use a Trino Iceberg catalog for the physical target and all source tables. Grant
-access to the sources' and target's `$refs` metadata and permission to create,
-replace and drop tables and views in the physical schema.
-
-On the first run SQLMesh reads each source's main snapshot ID and pins each read
-with `FOR VERSION AS OF`. A source without a main snapshot must receive its first
-commit before evaluation. Each source is pinned independently. A commit arriving
-after that source's check will be visible on a later scheduled run.
-
-SQLMesh stores a hash of the pinned SQL and the resulting target snapshot ID in
-a companion `__sqlmesh_iceberg_...` view. When both match, evaluation skips the
-table write. A changed query, source rollback, compaction, changed output snapshot,
-missing checkpoint or full restatement triggers a full rebuild. A checkpoint write
-failure can cause another rebuild on retry. SQLMesh drops the view with the
-physical table.
-
-Use deterministic SQL over Iceberg tables and serialize writes to each target.
-Avoid volatile functions, implicit session inputs, self-references, views and
-explicit time travel. Changes to those inputs may go undetected or fail lookup.
-Scheduling, hooks, audits and downstream interval processing still apply. This
-mode provides neither row-level incremental maintenance nor a target-lag guarantee.
-
 ## FULL
 Models of the `FULL` kind cause the dataset associated with a model to be fully refreshed (rewritten) upon each model evaluation.
 
@@ -1549,6 +1496,68 @@ Due to there being no standard, each vendor has a different implementation with 
 We would recommend using standard SQLMesh model types in the first instance. However, if you do need to use Managed models, you still gain other SQLMesh benefits like the ability to use them in [virtual environments](../../concepts/overview#build-a-virtual-environment).
 
 See [Managed Models](./managed_models.md) for more information on which engines are supported and which properties are available.
+
+## DYNAMIC_TABLE
+
+The experimental `DYNAMIC_TABLE` kind checks Iceberg source snapshots when a SQL model
+is due. It currently requires Trino and an Iceberg target. Use deterministic queries
+whose results depend only on the rendered SQL and source contents.
+
+```sql
+MODEL (
+  name iceberg.analytics.daily_revenue,
+  kind DYNAMIC_TABLE (
+    target_lag '15 minutes',
+    refresh_mode AUTO
+  ),
+  partitioned_by day_id,
+  dialect trino
+);
+
+SELECT day_id, SUM(cents) AS revenue
+FROM iceberg.raw.orders
+GROUP BY day_id;
+```
+
+Run `sqlmesh run` at least every 15 minutes for this example. The target lag sets a
+polling schedule. Job delays, upstream readiness and runtime can increase actual lag.
+Omit `target_lag` to use the normal model cron schedule.
+
+### How refreshes work
+
+SQLMesh pins each physical Iceberg input to a snapshot. When the input versions,
+rendered query and output version match the last successful check, both modes skip
+the write. The scheduler still runs audits and records the interval.
+
+- `AUTO` can replace affected partitions for a single table with one fixed integer
+  identity partition. Declare the same bare key in `partitioned_by` and project it
+  unchanged. For aggregations, include the key in the grouping. A single Trino
+  `MERGE` removes the old rows and inserts the recomputed rows, including when a
+  partition becomes empty. This requires Iceberg row-level write support.
+- Joins, windows, unsupported query shapes, missing history, rollbacks and
+  incomplete change metadata trigger full replacement when a refresh is needed.
+  Metadata access errors fail the run. `FULL` always uses replacement for changes.
+- A SQLMesh view input causes full evaluation on every check without snapshot
+  pinning. Embedded models expand into the rendered query. Other physical parents
+  must expose Iceberg metadata. External views and pre-versioned inputs are unsupported.
+- Downstream models follow their own scheduling and update rules. A late correction
+  outside a downstream time range or deletion upstream of a unique-key merge may
+  require explicit restatement.
+
+### Operational considerations
+
+Migrate SQLMesh state before use. Checkpoints live in `_refresh_checkpoints` and are
+scoped by environment and physical target. A first run after migration from the
+experimental checkpoint-view implementation rebuilds the target. Old checkpoint
+views are ignored. Serialize writers to each physical target. Keep source table
+identity and partition layouts stable and restate after changing them. Avoid volatile
+expressions such as `random()` and `current_timestamp` that can change without a
+source commit.
+
+A blocking audit prevents checkpoint advancement. Trino may already have published
+the target, so readers can observe failed data until the next successful refresh.
+A changed target version forces a full rebuild on retry. A warehouse commit and a
+SQLMesh state update are separate operations.
 
 ## INCREMENTAL_BY_PARTITION
 

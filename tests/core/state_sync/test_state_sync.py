@@ -42,6 +42,7 @@ from sqlmesh.core.state_sync.base import (
     SQLGLOT_VERSION,
     Versions,
 )
+from sqlmesh.core.state_sync.checkpoint import RefreshCheckpoint
 from sqlmesh.core.state_sync.common import (
     ExpiredBatchRange,
     LimitBoundary,
@@ -1164,8 +1165,13 @@ def test_delete_expired_environments(state_sync: EngineAdapterStateSync, make_sn
     assert not state_sync.get_environment_statements(env_b.name)
     assert state_sync.get_environment_statements(env_a.name) == environment_statements
 
+    checkpoint = RefreshCheckpoint("v1", (("db.a", "day", "a1"),))
+    for env in (env_a, env_b):
+        state_sync.update_refresh_checkpoint(env.name, "target", None, checkpoint)
     deleted_environments = state_sync.delete_expired_environments()
     assert deleted_environments == [env_a.summary]
+    assert state_sync.get_refresh_checkpoint(env_a.name, "target") is None
+    assert state_sync.get_refresh_checkpoint(env_b.name, "target") == checkpoint
 
     assert state_sync.get_environment(env_a.name) is None
     assert state_sync.get_environment(env_b.name) == env_b

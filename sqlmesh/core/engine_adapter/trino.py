@@ -10,6 +10,7 @@ from sqlglot.helper import seq_get
 from tenacity import retry, wait_fixed, stop_after_attempt, retry_if_result
 
 from sqlmesh.core.dialect import schema_, to_schema
+from sqlmesh.core.engine_adapter.iceberg import TrinoIcebergReader
 from sqlmesh.core.engine_adapter.mixins import (
     GetCurrentCatalogFromFunctionMixin,
     HiveMetastoreTablePropertiesMixin,
@@ -145,18 +146,48 @@ class TrinoEngineAdapter(
         finally:
             self.execute("RESET SESSION AUTHORIZATION")
 
-    def iceberg_snapshot_id(self, table: exp.Table) -> t.Optional[int]:
-        # A rollback can move main to an older snapshot.
-        refs = exp.table_(
-            f"{table.name}$refs", db=table.db or None, catalog=table.catalog or None, quoted=True
-        )
-        row = self.fetchone(exp.select("snapshot_id").from_(refs).where(exp.column("name").eq("main")))
-        return int(row[0]) if row else None
+    def iceberg_change_reader(self) -> TrinoIcebergReader:
+        return TrinoIcebergReader(self)
 
-    def pin_iceberg_snapshot(self, table: exp.Table, snapshot_id: int) -> None:
-        table.set(
+    def pin_iceberg_snapshot(self, table: exp.Table, version: str) -> exp.Table:
+        """Return a pinned copy, preserving aliases on the rendered source."""
+        if table.args.get("version"):
+            raise SQLMeshError("Source already specifies a version")
+        pinned = table.copy()
+        pinned.set(
             "version",
-            exp.Version(this="VERSION", kind="AS OF", expression=exp.Literal.number(snapshot_id)),
+            exp.Version(this="VERSION", kind="AS OF", expression=exp.Literal.number(int(version))),
+        )
+        return pinned
+
+    def replace_iceberg_partitions(
+        self, table_name: TableName, query: exp.Query, column: str, partitions: t.Set[int]
+    ) -> None:
+        """One delete marker matches old rows even when the new partition is empty.
+
+        All replacement rows deliberately miss the join and become inserts. Both
+        actions publish together in a single Iceberg commit.
+        """
+        if not partitions or any(type(k) is not int for k in partitions):
+            raise SQLMeshError("Expected nonempty integer partition keys")
+        target = exp.to_table(table_name, dialect=self.dialect).sql(self.dialect, identify=True)
+        predicate = exp.column(column, quoted=True).isin(*sorted(partitions))
+        filtered = query.where(predicate).sql(self.dialect, identify=True)
+        names = [
+            exp.to_identifier(e.output_name, quoted=True).sql(self.dialect) for e in query.selects
+        ]
+        aliases = ", ".join(f"v{i}" for i in range(len(names)))
+        values = ", ".join(f"s.v{i}" for i in range(len(names)))
+        nulls = ", ".join("NULL" for _ in names)
+        condition = (
+            exp.column(column, table="t", quoted=True).isin(*sorted(partitions)).sql(self.dialect)
+        )
+        self.execute(
+            f"MERGE INTO {target} AS t USING ("
+            f"SELECT TRUE, {nulls} UNION ALL SELECT FALSE, r.* FROM ({filtered}) AS r"
+            f") AS s (remove_old, {aliases}) ON s.remove_old AND {condition} "
+            f"WHEN MATCHED THEN DELETE "
+            f"WHEN NOT MATCHED AND NOT s.remove_old THEN INSERT ({', '.join(names)}) VALUES ({values})"
         )
 
     def replace_query(

@@ -1546,14 +1546,6 @@ class EngineAdapter:
             if column_name and column_name.strip() and column_type and column_type.strip()
         }
 
-    def iceberg_snapshot_id(self, table: exp.Table) -> t.Optional[int]:
-        """Return the current main snapshot, or None for an empty snapshot history."""
-        raise SQLMeshError(f"{self.dialect} does not support Iceberg snapshot lookup")
-
-    def pin_iceberg_snapshot(self, table: exp.Table, snapshot_id: int) -> None:
-        """Constrain a query's table reference to the specified snapshot in place."""
-        raise SQLMeshError(f"{self.dialect} does not support Iceberg time travel")
-
     def table_exists(self, table_name: TableName) -> bool:
         table = exp.to_table(table_name)
         data_object_cache_key = _get_data_object_cache_key(table.catalog, table.db, table.name)

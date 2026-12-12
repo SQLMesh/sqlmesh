@@ -1,0 +1,23 @@
+gateways:
+  demo:
+    connection:
+      type: trino
+      host: 127.0.0.1
+      port: 18081
+      user: demo
+      catalog: iceberg
+      http_scheme: http
+      concurrent_tasks: 1
+    state_connection:
+      type: postgres
+      host: 127.0.0.1
+      port: 15432
+      user: postgres
+      password: demo
+      database: sqlmesh
+    state_schema: demo_run_state
+default_gateway: demo
+model_defaults:
+  dialect: trino
+  start: '2025-01-01'
+  cron: '@daily'

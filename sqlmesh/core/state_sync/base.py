@@ -9,6 +9,7 @@ import typing as t
 from sqlglot import __version__ as SQLGLOT_VERSION
 
 from sqlmesh import migrations
+from sqlmesh.core.state_sync.checkpoint import RefreshCheckpoint
 from sqlmesh.core.environment import (
     Environment,
     EnvironmentStatements,
@@ -218,6 +219,12 @@ class StateReader(abc.ABC):
         Returns:
             A list of the Environment Statements.
         """
+
+    def get_refresh_checkpoint(
+        self, environment: str, target: str
+    ) -> t.Optional[RefreshCheckpoint]:
+        """Read the last successful refresh of a physical target."""
+        raise NotImplementedError("This state backend does not support refresh checkpoints")
 
     def get_versions(self, validate: bool = True) -> Versions:
         """Get the current versions of the SQLMesh schema and libraries.
@@ -543,6 +550,16 @@ class StateSync(StateReader, abc.ABC):
             clear: Whether or not to clear existing state before inserting state from the stream
         """
 
+    def update_refresh_checkpoint(
+        self,
+        environment: str,
+        target: str,
+        expected: t.Optional[RefreshCheckpoint],
+        checkpoint: t.Optional[RefreshCheckpoint],
+    ) -> None:
+        """Replace or invalidate a checkpoint only if it still matches expected."""
+        raise NotImplementedError("This state backend does not support refresh checkpoints")
+
 
 class DelegatingStateSync(StateSync):
     def __init__(self, state_sync: StateSync) -> None:
@@ -557,5 +574,5 @@ def _create_delegate_method(name: str) -> t.Callable:
 
 
 DelegatingStateSync.__abstractmethods__ = frozenset()
-for name in StateSync.__abstractmethods__:
+for name in StateSync.__abstractmethods__ | {"get_refresh_checkpoint", "update_refresh_checkpoint"}:
     setattr(DelegatingStateSync, name, _create_delegate_method(name))
