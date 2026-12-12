@@ -21,6 +21,7 @@ from sqlglot.errors import ErrorLevel
 from sqlglot.helper import ensure_list, seq_get
 from sqlglot.optimizer.qualify_columns import quote_identifiers
 
+from sqlmesh.core.table_changes import DynamicTableSupport
 from sqlmesh.core.dialect import (
     add_table,
     schema_,
@@ -481,6 +482,14 @@ class EngineAdapter:
             self._catalog_type_overrides.get(catalog, self.DEFAULT_CATALOG_TYPE)
             if catalog
             else self.DEFAULT_CATALOG_TYPE
+        )
+
+    def dynamic_table_support(
+        self, target: str, sources: t.Iterable[str]
+    ) -> DynamicTableSupport:
+        """Check the whole query before reading version metadata for any input."""
+        return DynamicTableSupport(
+            unsupported_reason=f"{self.dialect} has no dynamic refresh implementation"
         )
 
     def get_catalog_type_from_table(self, table: TableName) -> str:

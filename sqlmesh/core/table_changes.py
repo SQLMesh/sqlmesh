@@ -8,6 +8,28 @@ from dataclasses import dataclass
 from enum import Enum
 
 
+if t.TYPE_CHECKING:
+    from sqlglot import exp
+
+
+@dataclass(frozen=True)
+class DynamicTableSupport:
+    """Operations available for the complete set of inputs and the target."""
+
+    reader: t.Optional[TableChangeReader] = None
+    pin: t.Optional[t.Callable[[exp.Table, str], exp.Table]] = None
+    replace_partitions: t.Optional[t.Callable[[str, exp.Query, str, t.Set[int]], None]] = None
+    native_refresh: t.Optional[t.Callable[[str, exp.Query], None]] = None
+    unsupported_reason: str = ""
+
+    def error(self, target: str) -> str:
+        return (
+            f"DYNAMIC_TABLE {target}: {self.unsupported_reason}. "
+            "Use Trino with Iceberg tables or set on_unsupported FULL "
+            "to rebuild the entire query on every scheduled run."
+        )
+
+
 class ChangeKind(Enum):
     UNCHANGED = "unchanged"
     PARTITIONS = "partitions"

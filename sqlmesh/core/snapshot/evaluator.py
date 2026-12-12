@@ -2589,18 +2589,13 @@ class DynamicTableStrategy(FullRefreshStrategy):
         render_kwargs: t.Dict[str, t.Any],
         **kwargs: t.Any,
     ) -> None:
-        from sqlmesh.core.engine_adapter.trino import TrinoEngineAdapter
+        from sqlmesh.core.model.kind import DynamicTableKind
         from sqlmesh.core.state_sync.checkpoint import checkpoint_refresh
+        from sqlmesh.core.table_changes import DynamicTableSupport
 
-        if not isinstance(self.adapter, TrinoEngineAdapter) or not isinstance(
-            query_or_df, exp.Query
-        ):
-            raise SQLMeshError("DYNAMIC_TABLE requires a Trino SQL model over Iceberg tables")
-        # A SQLMesh view has no immutable Iceberg version. Never infer an
-        # unchanged result from just the other inputs of a mixed query.
-        if any(parent.is_view for parent in kwargs.get("snapshots", {}).values()):
-            self._replace_query_for_model(model, table_name, query_or_df, render_kwargs, **kwargs)
-            return
+        if not isinstance(query_or_df, exp.Query):
+            raise SQLMeshError("DYNAMIC_TABLE requires a SQL query")
+        assert isinstance(model.kind, DynamicTableKind)
         adapter = self.adapter
         query = query_or_df.copy()
         tables: t.Dict[str, t.List[exp.Table]] = {}
@@ -2614,18 +2609,27 @@ class DynamicTableStrategy(FullRefreshStrategy):
                 table.set("alias", None)
                 key = table.sql(dialect=adapter.dialect, identify=True)
                 tables.setdefault(key, []).append(source)
-        if not tables:
-            raise SQLMeshError("DYNAMIC_TABLE requires at least one Iceberg source")
-
-        from sqlmesh.core.model.kind import DynamicTableKind
-
-        assert isinstance(model.kind, DynamicTableKind)
+        if any(parent.is_view for parent in kwargs.get("snapshots", {}).values()):
+            support = DynamicTableSupport(unsupported_reason="SQLMesh views have no snapshot")
+        else:
+            support = adapter.dynamic_table_support(table_name, tables)
+        if support.unsupported_reason:
+            if model.kind.on_unsupported == "ERROR":
+                raise SQLMeshError(support.error(table_name))
+            logger.info("Rebuilding %s: %s", table_name, support.unsupported_reason)
+            self._replace_query_for_model(model, table_name, query, render_kwargs, **kwargs)
+            return
+        if support.native_refresh:
+            support.native_refresh(table_name, query)
+            return
+        reader = support.reader
+        if reader is None or support.pin is None:
+            raise SQLMeshError("Incomplete dynamic table adapter implementation")
         column = (
             _dynamic_partition_key(query, model.partitioned_by)
-            if model.kind.refresh_mode == "AUTO"
+            if model.kind.refresh_mode == "AUTO" and support.replace_partitions
             else ""
         )
-        reader = adapter.iceberg_change_reader()
         partitions: t.Set[int] = set()
         fingerprint = hashlib.sha256(query.sql(dialect=adapter.dialect).encode()).hexdigest()
         if self.run:
@@ -2654,9 +2658,9 @@ class DynamicTableStrategy(FullRefreshStrategy):
             versions = {key: reader.current_version(key) for key in tables}
         for key, refs in tables.items():
             for ref in refs:
-                ref.replace(adapter.pin_iceberg_snapshot(ref, versions[key]))
-        if partitions:
-            adapter.replace_iceberg_partitions(table_name, query, column, partitions)
+                ref.replace(support.pin(ref, versions[key]))
+        if partitions and support.replace_partitions:
+            support.replace_partitions(table_name, query, column, partitions)
             return
         self._replace_query_for_model(model, table_name, query, render_kwargs, **kwargs)
 

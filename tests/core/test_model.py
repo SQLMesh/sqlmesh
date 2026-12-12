@@ -13653,18 +13653,20 @@ def test_blueprint_catalog_not_cross_contaminated():
 
 
 @pytest.mark.parametrize("mode", ["AUTO", "FULL"])
-def test_dynamic_table_kind(mode):
+@pytest.mark.parametrize("policy", ["ERROR", "FULL"])
+def test_dynamic_table_kind(mode, policy):
     from sqlmesh.core.model import DynamicTableKind
 
     model = load_sql_based_model(
         d.parse(
             f"MODEL (name db.orders, kind DYNAMIC_TABLE (target_lag '15 minutes', "
-            f"refresh_mode {mode})); SELECT id FROM db.raw_orders"
+            f"refresh_mode {mode}, on_unsupported {policy.lower()})); SELECT id FROM db.raw_orders"
         ),
         defaults={"cron": "@daily"},
     )
     assert isinstance(model.kind, DynamicTableKind)
     assert model.kind.refresh_mode == mode
+    assert model.kind.on_unsupported == policy
     assert model.kind.is_materialized and model.kind.is_dynamic_table
     assert model.kind.only_execution_time and model.kind.full_history_restatement_only
     assert not model.kind.supports_python_models
@@ -13680,6 +13682,7 @@ def test_dynamic_table_kind(mode):
     [
         ("(target_lag '1 minute')", "target_lag"),
         ("(refresh_mode INCREMENTAL)", "refresh_mode"),
+        ("(on_unsupported SKIP)", "on_unsupported"),
         ("(target_lag '15 minutes'), cron '@daily'", "conflicts"),
     ],
 )
@@ -13697,3 +13700,4 @@ def test_dynamic_table_uses_normal_cron_without_lag():
     assert model.cron == "@hourly"
     assert model.kind.is_dynamic_table
     assert model.kind.refresh_mode == "AUTO"
+    assert model.kind.on_unsupported == "ERROR"

@@ -230,12 +230,13 @@ Python model kind `name` enum value: [ModelKindName.VIEW](https://sqlmesh.readth
 
 ### `DYNAMIC_TABLE` models
 
-The experimental [`DYNAMIC_TABLE` kind](../concepts/models/model_kinds.md#dynamic_table) supports SQL models on Trino with Iceberg sources and targets.
+The experimental [`DYNAMIC_TABLE` kind](../concepts/models/model_kinds.md#dynamic_table) supports snapshot checks on Trino with Iceberg sources and targets. Other engines can opt into full replacement.
 
 | Option | Description | Type | Required |
 |---|---|---|---|
 | `target_lag` | Polling interval. Choose `'5 minutes'`, `'15 minutes'`, `'30 minutes'`, `'1 hour'` or `'1 day'`. Overrides project cron defaults. Omit to use normal cron scheduling. | string | N |
 | `refresh_mode` | `AUTO` (default) or `FULL`. AUTO can replace affected partitions. FULL rebuilds the result when inputs change. | string | N |
+| `on_unsupported` | `ERROR` (default) rejects unsupported engines or connectors. `FULL` rebuilds the whole query on each scheduled check when discovery is unavailable. | string | N |
 
 ### `FULL` models
 
