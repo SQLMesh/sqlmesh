@@ -23,11 +23,12 @@ For more information about audits, see `sqlmesh.core.audit`.
 from __future__ import annotations
 
 import abc
+import hashlib
 import logging
 import typing as t
 import sys
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import reduce
 from sqlmesh.core.execution_observation import (
     action,
@@ -37,6 +38,9 @@ from sqlmesh.core.execution_observation import (
 )
 
 from sqlglot import exp, select
+from sqlglot.optimizer.scope import traverse_scope
+from sqlmesh.core.refresh import RefreshAction, RefreshPlanner, RefreshReport
+from sqlmesh.core.table_changes import ChangeWindow, DynamicTableSupport, TableChanges
 from sqlglot.executor import execute
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_not_exception_type
 
@@ -98,6 +102,7 @@ else:
     import importlib_metadata as metadata  # type: ignore
 
 if t.TYPE_CHECKING:
+    from sqlmesh.core.state_sync.checkpoint import RefreshRun
     from sqlmesh.core.engine_adapter._typing import DF, QueryOrDF
     from sqlmesh.core.engine_adapter.base import EngineAdapter
     from sqlmesh.core.environment import EnvironmentNamingInfo
@@ -745,6 +750,7 @@ class SnapshotEvaluator:
 
         model = snapshot.model
 
+        refresh_run = kwargs.pop("refresh_run", None)
         logger.info("Evaluating snapshot %s", snapshot.snapshot_id)
 
         adapter = self.get_adapter(model.gateway)
@@ -866,6 +872,7 @@ class SnapshotEvaluator:
                 target_table_name = adapter.wap_prepare(target_table_name, wap_id)
 
             self._render_and_insert_snapshot(
+                refresh_run=refresh_run,
                 start=start,
                 end=end,
                 execution_time=execution_time,
@@ -995,6 +1002,7 @@ class SnapshotEvaluator:
         target_table_name: str,
         is_first_insert: bool,
         batch_index: int,
+        refresh_run: t.Optional[RefreshRun] = None,
     ) -> None:
         if not snapshot.is_model or snapshot.is_seed:
             return
@@ -1005,6 +1013,9 @@ class SnapshotEvaluator:
         adapter = self.get_adapter(model.gateway)
         evaluation_strategy = _evaluation_strategy(snapshot, adapter)
         is_snapshot_deployable = deployability_index.is_deployable(snapshot)
+
+        if isinstance(evaluation_strategy, DynamicTableStrategy):
+            evaluation_strategy.run = refresh_run
 
         queries_or_dfs = self._render_snapshot_for_evaluation(
             snapshot,
@@ -1705,6 +1716,8 @@ def _evaluation_strategy(snapshot: SnapshotInfoLike, adapter: EngineAdapter) -> 
         klass = EmbeddedStrategy
     elif snapshot.is_symbolic or snapshot.is_audit:
         klass = SymbolicStrategy
+    elif snapshot.is_dynamic_table:
+        klass = DynamicTableStrategy
     elif snapshot.is_full:
         klass = FullRefreshStrategy
     elif snapshot.is_seed:
@@ -2233,7 +2246,7 @@ class MaterializableStrategy(PromotableStrategy, abc.ABC):
             name: The name of the target table.
             query_or_df: The query or DataFrame to replace the target table with.
         """
-        if (model.is_seed or model.kind.is_full) and model.annotated:
+        if (model.is_seed or model.kind.is_full or model.kind.is_dynamic_table) and model.annotated:
             columns_to_types = model.columns_to_types_or_raise
             source_columns: t.Optional[t.List[str]] = list(columns_to_types)
         else:
@@ -2518,6 +2531,136 @@ class FullRefreshStrategy(MaterializableStrategy):
         **kwargs: t.Any,
     ) -> None:
         self._replace_query_for_model(model, table_name, query_or_df, render_kwargs, **kwargs)
+
+
+class DynamicTableStrategy(FullRefreshStrategy):
+    """The scheduler owns the checkpoint lifetime through blocking audits."""
+
+    run: t.Optional[RefreshRun] = None
+
+    def insert(
+        self,
+        table_name: str,
+        query_or_df: QueryOrDF,
+        model: Model,
+        is_first_insert: bool,
+        render_kwargs: t.Dict[str, t.Any],
+        **kwargs: t.Any,
+    ) -> None:
+        from sqlmesh.core.model.kind import DynamicTableKind
+
+        if not isinstance(query_or_df, exp.Query):
+            raise SQLMeshError("DYNAMIC_TABLE requires a SQL query")
+        assert isinstance(model.kind, DynamicTableKind)
+        report = RefreshReport(
+            str(model.name),
+            table_name,
+            self.run.environment if self.run else None,
+            model.kind.refresh_mode,
+            self.run.notify if self.run else None,
+        )
+        with ExitStack() as local:
+            stack = self.run.stack if self.run else local
+            stack.enter_context(report.track())
+            self._refresh(report, query_or_df, model, is_first_insert, render_kwargs, **kwargs)
+
+    def _refresh(
+        self,
+        report: RefreshReport,
+        query_or_df: exp.Query,
+        model: Model,
+        is_first_insert: bool,
+        render_kwargs: t.Dict[str, t.Any],
+        **kwargs: t.Any,
+    ) -> None:
+        from sqlmesh.core.model.kind import DynamicTableKind
+        from sqlmesh.core.state_sync.checkpoint import checkpoint_refresh
+
+        assert isinstance(model.kind, DynamicTableKind)
+        table_name = report.target
+        adapter = self.adapter
+        query = query_or_df.copy()
+        tables: t.Dict[str, t.List[exp.Table]] = {}
+        for scope in traverse_scope(query):
+            for _, source in scope.selected_sources.values():
+                if not isinstance(source, exp.Table):
+                    continue
+                if not isinstance(source.this, exp.Identifier) or source.args.get("version"):
+                    raise SQLMeshError("DYNAMIC_TABLE requires unversioned Iceberg tables")
+                table = source.copy()
+                table.set("alias", None)
+                key = table.sql(dialect=adapter.dialect, identify=True)
+                tables.setdefault(key, []).append(source)
+        if any(parent.is_view for parent in kwargs.get("snapshots", {}).values()):
+            support = DynamicTableSupport(unsupported_reason="SQLMesh views have no snapshot")
+        else:
+            support = adapter.dynamic_table_support(table_name, tables)
+        planner = RefreshPlanner.for_query(
+            query, model.partitioned_by, report.mode, support, table_name, model.kind.on_unsupported
+        )
+        reader = support.reader
+        published_version: t.Optional[str] = None
+
+        if planner.fixed_plan:
+            plan = planner.fixed_plan
+        else:
+            if reader is None or support.pin is None:
+                raise SQLMeshError("Incomplete dynamic table adapter implementation")
+            current_version = reader.current_version
+
+            def output_version() -> str:
+                version = current_version(table_name)
+                if published_version is not None and version != published_version:
+                    raise SQLMeshError(f"Refresh target changed during evaluation of {table_name}")
+                return version
+
+            if self.run:
+                fingerprint = hashlib.sha256(
+                    query.sql(dialect=adapter.dialect).encode()
+                ).hexdigest()
+                changes = self.run.stack.enter_context(
+                    checkpoint_refresh(
+                        self.run.state_sync,
+                        self.run.environment,
+                        table_name,
+                        fingerprint,
+                        {key: (planner.column, reader) for key in tables},
+                        force=is_first_insert,
+                        output_version=output_version,
+                        report=report,
+                        full_reason=planner.full_reason,
+                    )
+                )
+            else:
+                changes = {
+                    key: TableChanges.full(
+                        ChangeWindow(key, planner.column, None, current_version(key)),
+                        "Direct evaluation without a scheduler checkpoint",
+                    )
+                    for key in tables
+                }
+            plan = planner.plan(changes)
+
+        report.plan = plan
+        report.emit("PLANNED")
+        if plan.action == RefreshAction.SKIPPED:
+            return
+        for window in plan.windows:
+            assert support.pin
+            for ref in tables[window.table]:
+                ref.replace(support.pin(ref, window.current))
+        if plan.action == RefreshAction.NATIVE:
+            assert support.native_refresh
+            support.native_refresh(table_name, query)
+        elif plan.action == RefreshAction.INCREMENTAL:
+            assert support.replace_partitions
+            support.replace_partitions(table_name, query, planner.column, set(plan.partitions))
+        else:
+            self._replace_query_for_model(model, table_name, query, render_kwargs, **kwargs)
+        report.write_completed = True
+        if self.run and plan.windows:
+            assert reader
+            published_version = reader.current_version(table_name)
 
 
 class SeedStrategy(MaterializableStrategy):

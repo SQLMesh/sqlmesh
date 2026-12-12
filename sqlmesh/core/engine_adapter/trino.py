@@ -10,6 +10,8 @@ from sqlglot.helper import seq_get
 from tenacity import retry, wait_fixed, stop_after_attempt, retry_if_result
 
 from sqlmesh.core.dialect import schema_, to_schema
+from sqlmesh.core.engine_adapter.iceberg import TrinoIcebergReader
+from sqlmesh.core.table_changes import DynamicTableSupport
 from sqlmesh.core.engine_adapter.mixins import (
     GetCurrentCatalogFromFunctionMixin,
     HiveMetastoreTablePropertiesMixin,
@@ -116,7 +118,8 @@ class TrinoEngineAdapter(
                 return catalog_type_override
             row = (
                 self.fetchone(
-                    f"select connector_name from system.metadata.catalogs where catalog_name='{catalog}'"
+                    "select connector_name from system.metadata.catalogs where catalog_name="
+                    + exp.Literal.string(catalog).sql(self.dialect)
                 )
                 or ()
             )
@@ -144,6 +147,67 @@ class TrinoEngineAdapter(
             yield
         finally:
             self.execute("RESET SESSION AUTHORIZATION")
+
+    def dynamic_table_support(self, target: str, sources: t.Iterable[str]) -> DynamicTableSupport:
+        tables = list(sources)
+        for name in [target, *tables]:
+            table = exp.to_table(name, dialect=self.dialect)
+            connector = self.get_catalog_type_from_table(table)
+            if connector.lower() != "iceberg":
+                return DynamicTableSupport(
+                    unsupported_reason=f"{name} uses the {connector} connector, expected Iceberg"
+                )
+        if not tables:
+            return DynamicTableSupport(unsupported_reason="no physical input tables")
+        return DynamicTableSupport(
+            reader=self.iceberg_change_reader(),
+            pin=self.pin_iceberg_snapshot,
+            replace_partitions=self.replace_iceberg_partitions,
+        )
+
+    def iceberg_change_reader(self) -> TrinoIcebergReader:
+        return TrinoIcebergReader(self)
+
+    def pin_iceberg_snapshot(self, table: exp.Table, version: str) -> exp.Table:
+        """Return a pinned copy, preserving aliases on the rendered source."""
+        if table.args.get("version"):
+            raise SQLMeshError("Source already specifies a version")
+        pinned = table.copy()
+        pinned.set(
+            "version",
+            exp.Version(this="VERSION", kind="AS OF", expression=exp.Literal.number(int(version))),
+        )
+        return pinned
+
+    def replace_iceberg_partitions(
+        self, table_name: TableName, query: exp.Query, column: str, partitions: t.Set[int]
+    ) -> None:
+        """One delete marker matches old rows even when the new partition is empty.
+
+        All replacement rows deliberately miss the join and become inserts. Both
+        actions publish together in a single Iceberg commit.
+        """
+        if not partitions or any(type(k) is not int for k in partitions):
+            raise SQLMeshError("Expected nonempty integer partition keys")
+        target = exp.to_table(table_name, dialect=self.dialect).sql(self.dialect, identify=True)
+        predicate = exp.column(column, quoted=True).isin(*sorted(partitions))
+        filtered = query.where(predicate).sql(self.dialect, identify=True)
+        names = [
+            exp.to_identifier(e.output_name, quoted=True).sql(self.dialect) for e in query.selects
+        ]
+        aliases = ", ".join(f"v{i}" for i in range(len(names)))
+        values = ", ".join(f"s.v{i}" for i in range(len(names)))
+        nulls = ", ".join("NULL" for _ in names)
+        condition = (
+            exp.column(column, table="t", quoted=True).isin(*sorted(partitions)).sql(self.dialect)
+        )
+        self.execute(
+            f"MERGE INTO {target} AS t USING ("
+            f"SELECT TRUE, {nulls} UNION ALL SELECT FALSE, r.* FROM ({filtered}) AS r"
+            f") AS s (remove_old, {aliases}) ON s.remove_old AND {condition} "
+            f"WHEN MATCHED THEN DELETE "
+            f"WHEN NOT MATCHED AND NOT s.remove_old THEN INSERT ({', '.join(names)}) VALUES ({values})"
+        )
 
     def replace_query(
         self,

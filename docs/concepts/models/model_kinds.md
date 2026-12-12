@@ -1497,6 +1497,138 @@ We would recommend using standard SQLMesh model types in the first instance. How
 
 See [Managed Models](./managed_models.md) for more information on which engines are supported and which properties are available.
 
+## DYNAMIC_TABLE
+
+The experimental `DYNAMIC_TABLE` kind checks Iceberg source snapshots when a SQL model
+is due. Snapshot-aware refresh requires Trino and an Iceberg target. Use deterministic queries
+whose results depend only on the rendered SQL and source contents.
+
+```sql
+MODEL (
+  name iceberg.analytics.daily_revenue,
+  kind DYNAMIC_TABLE (
+    target_lag '15 minutes',
+    refresh_mode AUTO
+  ),
+  partitioned_by day_id,
+  dialect trino
+);
+
+SELECT day_id, SUM(cents) AS revenue
+FROM iceberg.raw.orders
+GROUP BY day_id;
+```
+
+Run `sqlmesh run` at least every 15 minutes for this example. The target lag sets a
+polling schedule. Job delays, upstream readiness and runtime can increase actual lag.
+Omit `target_lag` to use the normal model cron schedule.
+
+### Engine support and fallback
+
+| Target and inputs | Default (`on_unsupported ERROR`) | `on_unsupported FULL` |
+|---|---|---|
+| Trino with Iceberg tables | Snapshot checks and eligible partition refresh | Same |
+| Trino with unpartitioned Iceberg inputs | Snapshot checks and replacement on change | Same |
+| Trino with a non-Iceberg connector anywhere in the query | Planning error | Rebuild every check |
+| SQLMesh view as an input | Planning error | Rebuild every check |
+| DuckDB or PostgreSQL | Planning error | Rebuild every check |
+| Other adapters without discovery support | Planning error | Requires normal SQLMesh full replacement support |
+
+Trino with Iceberg is the only combination with snapshot discovery enabled.
+The fallback requires a writable target and a query supported by the engine.
+For example, the following DuckDB model runs a full replacement every hour.
+
+```sql
+MODEL (
+  name analytics.order_totals,
+  kind DYNAMIC_TABLE (on_unsupported FULL),
+  cron '@hourly',
+  dialect duckdb
+);
+
+SELECT customer_id, SUM(cents) AS total
+FROM raw.orders
+GROUP BY customer_id;
+```
+
+`refresh_mode FULL` still checks supported snapshots and skips unchanged writes.
+`on_unsupported FULL` controls what happens when snapshot discovery is unavailable.
+If any input uses an unsupported connector, SQLMesh rebuilds the entire query
+without pinning inputs or recording a new checkpoint. It never decides to skip a
+mixed query based on only some of its inputs.
+
+Planning checks the configured adapter and known catalogs. Evaluation rechecks
+the rendered physical tables. An Iceberg catalog alone does not guarantee that
+an external object has readable snapshot metadata. External views within an
+Iceberg catalog, missing tables and permission failures can still fail at runtime.
+The fallback does not suppress metadata or execution errors.
+
+### How refreshes work
+
+On Trino with Iceberg, SQLMesh pins each physical Iceberg input to a snapshot. When the input versions,
+rendered query and output version match the last successful check, both modes skip
+the write. The scheduler still runs audits and records the interval.
+
+- `AUTO` can replace affected partitions for a single table with one fixed integer
+  identity partition. Declare the same bare key in `partitioned_by` and project it
+  unchanged. For aggregations, include the key in the grouping. A single Trino
+  `MERGE` removes the old rows and inserts the recomputed rows, including when a
+  partition becomes empty. This requires Iceberg row-level write support.
+- Joins, windows, unsupported query shapes, missing history, rollbacks and
+  incomplete change metadata trigger full replacement when a refresh is needed.
+  Metadata access errors fail the run. `FULL` always uses replacement for changes.
+- Embedded models expand into the rendered query. Snapshot-aware queries require
+  physical Iceberg tables without pre-existing version clauses.
+- Downstream models follow their own scheduling and update rules. A late correction
+  outside a downstream time range or deletion upstream of a unique-key merge may
+  require explicit restatement.
+
+### Reading a refresh decision
+
+The scheduler prints a summary for each dynamic table. A quiet check can still
+run audits. A successful write can still fail a blocking audit.
+
+```text
+analytics.daily_revenue · AUTO · SKIPPED · Inputs and target match checkpoint · SUCCEEDED · checkpoint UNCHANGED
+analytics.daily_revenue · AUTO · INCREMENTAL (3 partitions) · Query preserves the changed identity partitions · SUCCEEDED · checkpoint ADVANCED
+analytics.customer_totals · AUTO · FULL · Join may affect other partitions · FAILED · checkpoint NOT_CONFIRMED
+```
+
+For details, enable INFO logging for `sqlmesh.core.refresh`. Each `DYNAMIC_TABLE`
+record carries JSON and a Python logging attribute named `dynamic_refresh`.
+Match records by `run_id`. A `PLANNED` event describes the intended action. The
+terminal `SUCCEEDED` or `FAILED` event covers evaluation through checkpoint handling.
+A failure before planning completes has no decision. Failures log at WARNING.
+
+- `model`, `target`, `environment`, `mode`, `decision` and `reason` explain the choice.
+- `sources` lists previous and current versions for pinned inputs. A missing previous
+  version means there was no recorded version for that input. Unpinned fallback
+  has no source versions. `partition_count` is the number selected for replacement
+  and is null for other actions. Reporting does not scan the table for a total.
+- `write_completed` means the write call returned successfully. Check `outcome`,
+  `error_type` and `checkpoint` before treating the result as successful.
+  `ADVANCED` confirms a checkpoint update, `UNCHANGED` retains the previous state,
+  and `NOT_APPLICABLE` means no checkpoint was involved. `PENDING` is provisional.
+  On failure, `NOT_CONFIRMED` means the run cannot confirm successful checkpoint
+  completion. It does not imply a warehouse rollback.
+
+### Operational considerations
+
+Migrate SQLMesh state before use. Checkpoints live in `_refresh_checkpoints` and are
+scoped by environment and physical target. A first run after migration from the
+experimental checkpoint-view implementation rebuilds the target. Old checkpoint
+views are ignored. Serialize writers to each physical target. SQLMesh checks the target
+snapshot again after audits and fails the run if it changed unexpectedly. Avoid
+post-statements that write to the same target. Keep source table
+identity and partition layouts stable and restate after changing them. Avoid volatile
+expressions such as `random()` and `current_timestamp` that can change without a
+source commit.
+
+A blocking audit prevents checkpoint advancement. Trino may already have published
+the target, so readers can observe failed data until the next successful refresh.
+A changed target version forces a full rebuild on retry. A warehouse commit and a
+SQLMesh state update are separate operations.
+
 ## INCREMENTAL_BY_PARTITION
 
 Models of the `INCREMENTAL_BY_PARTITION` kind are computed incrementally based on partition. A set of columns defines the model's partitioning key, and a partition is the group of rows with the same partitioning key value.
