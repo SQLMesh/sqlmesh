@@ -57,10 +57,12 @@ def check(engine: str, fallback: bool) -> str:
                     return str(error)
                 raise AssertionError("Expected planning failure")
             ctx.plan("prod", execution_time=START, auto_apply=True, no_prompts=True)
-            assert adapter.fetchone(f"SELECT id FROM {schema}.result")[0] == 1
+            row = adapter.fetchone(f"SELECT id FROM {schema}.result")
+            assert row and row[0] == 1
             adapter.execute(f"UPDATE {schema}.raw_data SET id=2")
             assert ctx.run(execution_time=START + timedelta(days=1), skip_janitor=True).is_success
-            assert adapter.fetchone(f"SELECT id FROM {schema}.result")[0] == 2
+            row = adapter.fetchone(f"SELECT id FROM {schema}.result")
+            assert row and row[0] == 2
             target = ctx.table_name(f"{schema}.result", prod=True)
             assert ctx.state_reader.get_refresh_checkpoint("prod", target) is None
             return "FULL refreshed changed rows without a checkpoint"

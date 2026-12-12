@@ -103,8 +103,10 @@ def test_iceberg_partition_move(ctx: TestContext, engine_adapter: TrinoEngineAda
     changes = reader.discover(ChangeWindow(name, "day_id", before, after))
     assert changes.partitions == {1, 2}
     pinned = engine_adapter.pin_iceberg_snapshot(exp.to_table(name), before)
-    assert engine_adapter.fetchone(exp.select("day_id").from_(pinned))[0] == 1
-    assert engine_adapter.fetchone(exp.select("day_id").from_(name))[0] == 2
+    row = engine_adapter.fetchone(exp.select("day_id").from_(pinned))
+    assert row and row[0] == 1
+    row = engine_adapter.fetchone(exp.select("day_id").from_(name))
+    assert row and row[0] == 2
 
 
 def test_iceberg_partition_replace(ctx: TestContext, engine_adapter: TrinoEngineAdapter):

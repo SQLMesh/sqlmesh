@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from sqlmesh import Context
+from sqlmesh.core.engine_adapter import TrinoEngineAdapter
 
 if t.TYPE_CHECKING or __package__:
     from examples.dynamic_tables.demo import ROOT, START, connect
@@ -102,6 +103,7 @@ def view_probe(path: Path, cursor: t.Any) -> t.Dict[str, t.Any]:
     try:
         ctx.plan("prod", execution_time=START, auto_apply=True, no_prompts=True)
         table = ctx.table_name(f"{schema}.after_view", prod=True)
+        assert isinstance(ctx.engine_adapter, TrinoEngineAdapter)
         reader = ctx.engine_adapter.iceberg_change_reader()
         versions = [reader.current_version(table)]
         for day in (1, 2):
@@ -157,6 +159,7 @@ def trial(path: Path, cursor: t.Any) -> t.List[t.Dict[str, t.Any]]:
                 results[name] = sql(f"SELECT order_id,cents FROM {model} ORDER BY order_id")
                 if kind != "VIEW":
                     table = ctx.table_name(model, prod=True)
+                    assert isinstance(ctx.engine_adapter, TrinoEngineAdapter)
                     snapshots[name] = ctx.engine_adapter.iceberg_change_reader().current_version(
                         table
                     )
