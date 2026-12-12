@@ -44,6 +44,7 @@ def test_unsafe_partition_pushdown(sql):
 @pytest.mark.parametrize("mode", ["AUTO", "FULL"])
 def test_scheduled_refresh(mode):
     adapter = TrinoEngineAdapter(lambda: None)
+    adapter.get_catalog_type_from_table = Mock(return_value="iceberg")
     reader = Mock()
     heads = {'"db"."t"': "100", "db.out": "10"}
     reader.current_version.side_effect = heads.__getitem__
@@ -94,16 +95,106 @@ def test_scheduled_refresh(mode):
     assert adapter.replace_iceberg_partitions.call_count == (2 if mode == "AUTO" else 0)
 
 
-def test_view_input_always_refreshes():
+def test_view_input_requires_explicit_fallback():
     strategy = DynamicTableStrategy(TrinoEngineAdapter(lambda: None))
     strategy._replace_query_for_model = Mock()
     query = parse_one("SELECT v.id FROM db.v AS v JOIN db.t AS t ON t.id = v.id")
+    with pytest.raises(SQLMeshError, match="views have no snapshot"):
+        strategy.insert(
+            "db.out",
+            query,
+            Mock(kind=DynamicTableKind()),
+            False,
+            {},
+            snapshots={"v": Mock(is_view=True)},
+        )
     strategy.insert(
         "db.out",
         query,
-        Mock(),
+        Mock(kind=DynamicTableKind(on_unsupported="FULL")),
         False,
         {},
         snapshots={"v": Mock(is_view=True), "t": Mock(is_view=False)},
     )
     strategy._replace_query_for_model.assert_called_once()
+
+
+@pytest.mark.parametrize("connector", ["hive", "delta_lake", "postgresql"])
+def test_mixed_connector_is_all_or_nothing(connector):
+    adapter = TrinoEngineAdapter(lambda: None)
+    adapter.get_catalog_type = lambda name: "iceberg" if name == "lake" else connector
+    adapter.iceberg_change_reader = Mock()
+    strategy = DynamicTableStrategy(adapter)
+    strategy._replace_query_for_model = Mock()
+    query = parse_one("SELECT a.id FROM lake.db.a AS a JOIN other.db.b AS b ON a.id=b.id")
+    model = Mock(kind=DynamicTableKind())
+    with pytest.raises(SQLMeshError, match=f"{connector} connector.*on_unsupported FULL"):
+        strategy.insert("lake.db.out", query, model, False, {})
+    strategy._replace_query_for_model.assert_not_called()
+    model.kind = DynamicTableKind(on_unsupported="FULL")
+    strategy.insert("lake.db.out", query, model, False, {})
+    assert strategy._replace_query_for_model.call_args.args[2] == query
+    adapter.iceberg_change_reader.assert_not_called()
+    assert (
+        connector in adapter.dynamic_table_support("other.db.out", ["lake.db.a"]).unsupported_reason
+    )
+
+
+def test_metadata_access_errors_are_not_format_fallbacks():
+    adapter = TrinoEngineAdapter(lambda: None)
+    adapter.get_catalog_type = Mock(return_value="iceberg")
+    adapter.fetchone = Mock(side_effect=PermissionError("access denied"))
+    strategy = DynamicTableStrategy(adapter)
+    strategy._replace_query_for_model = Mock()
+    with pytest.raises(PermissionError, match="access denied"):
+        strategy.insert(
+            "lake.db.out",
+            parse_one("SELECT id FROM lake.db.a"),
+            Mock(kind=DynamicTableKind(on_unsupported="FULL"), partitioned_by=[]),
+            False,
+            {},
+        )
+    strategy._replace_query_for_model.assert_not_called()
+
+
+def test_adapter_refresh_hooks():
+    from sqlmesh.core.table_changes import DynamicTableSupport
+
+    adapter = TrinoEngineAdapter(lambda: None)
+    strategy = DynamicTableStrategy(adapter)
+    strategy._replace_query_for_model = Mock()
+    model = Mock(kind=DynamicTableKind(), partitioned_by=[exp.column("day_id")])
+    query = parse_one("SELECT day_id FROM db.a")
+    native = Mock()
+    adapter.dynamic_table_support = Mock(return_value=DynamicTableSupport(native_refresh=native))
+    strategy.insert("db.target", query, model, False, {})
+    native.assert_called_once_with("db.target", query)
+    strategy._replace_query_for_model.assert_not_called()
+    reader = Mock()
+    reader.current_version.return_value = "123"
+    adapter.dynamic_table_support.return_value = DynamicTableSupport(
+        reader=reader, pin=adapter.pin_iceberg_snapshot
+    )
+    strategy.insert("db.target", query, model, False, {})
+    sql = strategy._replace_query_for_model.call_args.args[2].sql("trino")
+    assert "FOR VERSION AS OF 123" in sql
+
+
+def test_unsupported_duckdb_plan(tmp_path):
+    from sqlmesh import Context
+    from sqlmesh.utils.errors import PlanError
+
+    (tmp_path / "config.yaml").write_text(
+        "gateways:\n  local:\n    connection:\n      type: duckdb\n"
+        "model_defaults:\n  dialect: duckdb\n"
+    )
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models" / "orders.sql").write_text(
+        "MODEL (name db.orders, kind DYNAMIC_TABLE); SELECT id FROM db.raw_orders"
+    )
+    ctx = Context(paths=tmp_path)
+    try:
+        with pytest.raises(PlanError, match="duckdb.*on_unsupported FULL"):
+            ctx.plan_builder("prod")
+    finally:
+        ctx.close()

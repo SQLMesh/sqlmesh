@@ -6,6 +6,7 @@ its Trino and Postgres extras, then run these commands from this directory.
 ```sh
 docker compose up -d
 # Wait for Trino to finish starting and for SHOW SCHEMAS FROM iceberg to work.
+python compatibility.py
 python mixed.py
 python retry.py
 python partitions.py
@@ -16,10 +17,13 @@ tables in the demo services for inspection. The configuration uses local credent
 and raises the Iceberg open partition writer limit to 500 for the 400-partition build.
 Stop the disposable stack with `docker compose down` when finished.
 
+- `compatibility.py` tests the default planning error and explicit `on_unsupported FULL`
+  on DuckDB, PostgreSQL and a Trino join across Iceberg and the system connector.
+  It checks that changed rows reach the output without creating a snapshot checkpoint.
 - `mixed.py` checks an initial plan, a quiet run, a late change with an insert, and
   a deletion across dynamic, full, time-range, unique-key, embedded and view models.
   It asserts expected differences in downstream results. A separate view probe
-  checks the upstream view fallback.
+  checks the explicit upstream view fallback.
 - `retry.py` changes one of two joined inputs and deliberately fails a blocking
   audit. It checks that the target changed but the checkpoint did not advance,
   then fixes the input and retries the same interval.

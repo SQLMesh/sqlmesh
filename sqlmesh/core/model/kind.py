@@ -744,10 +744,11 @@ class DynamicTableKind(_ModelKind):
     name: t.Literal[ModelKindName.DYNAMIC_TABLE] = ModelKindName.DYNAMIC_TABLE
     target_lag: t.Optional[str] = None
     refresh_mode: t.Literal["AUTO", "FULL"] = "AUTO"
+    on_unsupported: t.Literal["ERROR", "FULL"] = "ERROR"
 
-    @field_validator("refresh_mode", mode="before")
+    @field_validator("refresh_mode", "on_unsupported", mode="before")
     @classmethod
-    def _refresh_mode(cls, value: t.Any) -> str:
+    def _refresh_option(cls, value: t.Any) -> str:
         return validate_string(value).upper()
 
     @field_validator("target_lag", mode="before")
@@ -770,11 +771,17 @@ class DynamicTableKind(_ModelKind):
 
     @property
     def metadata_hash_values(self) -> t.List[t.Optional[str]]:
-        return [self.target_lag, self.refresh_mode]
+        return [self.target_lag, self.refresh_mode, self.on_unsupported]
 
     def to_expression(self, **kwargs: t.Any) -> d.ModelKind:
         return super().to_expression(
-            expressions=_properties({"target_lag": self.target_lag, "refresh_mode": self.refresh_mode}),
+            expressions=_properties(
+                {
+                    "target_lag": self.target_lag,
+                    "refresh_mode": self.refresh_mode,
+                    "on_unsupported": self.on_unsupported,
+                }
+            ),
             **kwargs,
         )
 

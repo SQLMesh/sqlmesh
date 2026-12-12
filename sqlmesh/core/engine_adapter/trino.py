@@ -11,6 +11,7 @@ from tenacity import retry, wait_fixed, stop_after_attempt, retry_if_result
 
 from sqlmesh.core.dialect import schema_, to_schema
 from sqlmesh.core.engine_adapter.iceberg import TrinoIcebergReader
+from sqlmesh.core.table_changes import DynamicTableSupport
 from sqlmesh.core.engine_adapter.mixins import (
     GetCurrentCatalogFromFunctionMixin,
     HiveMetastoreTablePropertiesMixin,
@@ -117,7 +118,8 @@ class TrinoEngineAdapter(
                 return catalog_type_override
             row = (
                 self.fetchone(
-                    f"select connector_name from system.metadata.catalogs where catalog_name='{catalog}'"
+                    "select connector_name from system.metadata.catalogs where catalog_name="
+                    + exp.Literal.string(catalog).sql(self.dialect)
                 )
                 or ()
             )
@@ -145,6 +147,25 @@ class TrinoEngineAdapter(
             yield
         finally:
             self.execute("RESET SESSION AUTHORIZATION")
+
+    def dynamic_table_support(
+        self, target: str, sources: t.Iterable[str]
+    ) -> DynamicTableSupport:
+        tables = list(sources)
+        for name in [target, *tables]:
+            table = exp.to_table(name, dialect=self.dialect)
+            connector = self.get_catalog_type_from_table(table)
+            if connector.lower() != "iceberg":
+                return DynamicTableSupport(
+                    unsupported_reason=f"{name} uses the {connector} connector, expected Iceberg"
+                )
+        if not tables:
+            return DynamicTableSupport(unsupported_reason="no physical input tables")
+        return DynamicTableSupport(
+            reader=self.iceberg_change_reader(),
+            pin=self.pin_iceberg_snapshot,
+            replace_partitions=self.replace_iceberg_partitions,
+        )
 
     def iceberg_change_reader(self) -> TrinoIcebergReader:
         return TrinoIcebergReader(self)

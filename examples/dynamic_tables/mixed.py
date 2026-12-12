@@ -74,7 +74,12 @@ def view_probe(path, cursor):
         f"CREATE TABLE {schema}.raw_orders AS SELECT 1 order_id, DATE '2025-01-01' ds, 100 cents"
     ).fetchall()
     ctx = project(
-        path, schema, {"read_view": ("VIEW", "raw_orders"), "after_view": (DYNAMIC, "read_view")}
+        path,
+        schema,
+        {
+            "read_view": ("VIEW", "raw_orders"),
+            "after_view": ("DYNAMIC_TABLE (on_unsupported FULL)", "read_view"),
+        },
     )
     try:
         ctx.plan("prod", execution_time=START, auto_apply=True, no_prompts=True)

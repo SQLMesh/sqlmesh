@@ -1500,7 +1500,7 @@ See [Managed Models](./managed_models.md) for more information on which engines 
 ## DYNAMIC_TABLE
 
 The experimental `DYNAMIC_TABLE` kind checks Iceberg source snapshots when a SQL model
-is due. It currently requires Trino and an Iceberg target. Use deterministic queries
+is due. Snapshot-aware refresh requires Trino and an Iceberg target. Use deterministic queries
 whose results depend only on the rendered SQL and source contents.
 
 ```sql
@@ -1523,9 +1523,49 @@ Run `sqlmesh run` at least every 15 minutes for this example. The target lag set
 polling schedule. Job delays, upstream readiness and runtime can increase actual lag.
 Omit `target_lag` to use the normal model cron schedule.
 
+### Engine support and fallback
+
+| Target and inputs | Default (`on_unsupported ERROR`) | `on_unsupported FULL` |
+|---|---|---|
+| Trino with Iceberg tables | Snapshot checks and eligible partition refresh | Same |
+| Trino with unpartitioned Iceberg inputs | Snapshot checks and replacement on change | Same |
+| Trino with a non-Iceberg connector anywhere in the query | Planning error | Rebuild every check |
+| SQLMesh view as an input | Planning error | Rebuild every check |
+| DuckDB or PostgreSQL | Planning error | Rebuild every check |
+| Other adapters without discovery support | Planning error | Requires normal SQLMesh full replacement support |
+
+Trino with Iceberg is the only combination with snapshot discovery enabled.
+The fallback requires a writable target and a query supported by the engine.
+For example, the following DuckDB model runs a full replacement every hour.
+
+```sql
+MODEL (
+  name analytics.order_totals,
+  kind DYNAMIC_TABLE (on_unsupported FULL),
+  cron '@hourly',
+  dialect duckdb
+);
+
+SELECT customer_id, SUM(cents) AS total
+FROM raw.orders
+GROUP BY customer_id;
+```
+
+`refresh_mode FULL` still checks supported snapshots and skips unchanged writes.
+`on_unsupported FULL` controls what happens when snapshot discovery is unavailable.
+If any input uses an unsupported connector, SQLMesh rebuilds the entire query
+without pinning inputs or recording a new checkpoint. It never decides to skip a
+mixed query based on only some of its inputs.
+
+Planning checks the configured adapter and known catalogs. Evaluation rechecks
+the rendered physical tables. An Iceberg catalog alone does not guarantee that
+an external object has readable snapshot metadata. External views within an
+Iceberg catalog, missing tables and permission failures can still fail at runtime.
+The fallback does not suppress metadata or execution errors.
+
 ### How refreshes work
 
-SQLMesh pins each physical Iceberg input to a snapshot. When the input versions,
+On Trino with Iceberg, SQLMesh pins each physical Iceberg input to a snapshot. When the input versions,
 rendered query and output version match the last successful check, both modes skip
 the write. The scheduler still runs audits and records the interval.
 
@@ -1537,9 +1577,8 @@ the write. The scheduler still runs audits and records the interval.
 - Joins, windows, unsupported query shapes, missing history, rollbacks and
   incomplete change metadata trigger full replacement when a refresh is needed.
   Metadata access errors fail the run. `FULL` always uses replacement for changes.
-- A SQLMesh view input causes full evaluation on every check without snapshot
-  pinning. Embedded models expand into the rendered query. Other physical parents
-  must expose Iceberg metadata. External views and pre-versioned inputs are unsupported.
+- Embedded models expand into the rendered query. Snapshot-aware queries require
+  physical Iceberg tables without pre-existing version clauses.
 - Downstream models follow their own scheduling and update rules. A late correction
   outside a downstream time range or deletion upstream of a unique-key merge may
   require explicit restatement.

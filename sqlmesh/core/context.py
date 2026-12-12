@@ -82,7 +82,7 @@ from sqlmesh.core.linter.definition import AnnotatedRuleViolation, Linter
 from sqlmesh.core.linter.rules import BUILTIN_RULES
 from sqlmesh.core.macros import ExecutableOrMacro, macro
 from sqlmesh.core.metric import Metric, rewrite
-from sqlmesh.core.model import Model, update_model_schemas
+from sqlmesh.core.model import DynamicTableKind, Model, update_model_schemas
 from sqlmesh.core.config.model import ModelDefaultsConfig
 from sqlmesh.core.notification_target import (
     NotificationEvent,
@@ -1874,6 +1874,31 @@ class GenericContext(BaseContext, t.Generic[C]):
             diff_rendered=diff_rendered,
             always_recreate_environment=self.config.plan.always_recreate_environment,
         )
+        # Validate known catalogs before creating physical objects. The evaluator
+        # repeats this check after macros, embedded models and table mapping.
+        for snapshot in context_diff.snapshots.values():
+            if not snapshot.is_dynamic_table:
+                continue
+            model = snapshot.model
+            assert isinstance(model.kind, DynamicTableKind)
+            if model.kind.on_unsupported == "FULL":
+                continue
+            adapter = self._get_engine_adapter(model.gateway)
+            sources = set(model.depends_on)
+            for parent_id in snapshot.parents:
+                parent = context_diff.snapshots.get(parent_id)
+                if parent and parent.is_view:
+                    raise PlanError(
+                        f"DYNAMIC_TABLE {snapshot.name} reads view {parent.name}. "
+                        "Set on_unsupported FULL to rebuild on every scheduled run."
+                    )
+                if parent and parent.is_embedded:
+                    sources.discard(parent.name)
+                    sources.update(parent.model.depends_on)
+            support = adapter.dynamic_table_support(snapshot.name, sorted(sources))
+            if support.unsupported_reason:
+                raise PlanError(support.error(snapshot.name))
+
         modified_model_names = {
             *context_diff.modified_snapshots,
             *[s.name for s in context_diff.added],
