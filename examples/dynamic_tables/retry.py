@@ -1,21 +1,26 @@
 """Verify a two-source refresh can recover after a blocking audit."""
 
 import json
+import typing as t
 import secrets
 import tempfile
 from datetime import timedelta
 from pathlib import Path
 
 from sqlmesh import Context
+from sqlmesh.core.state_sync.checkpoint import RefreshCheckpoint
 
-from demo import ROOT, START, connect
+if t.TYPE_CHECKING or __package__:
+    from examples.dynamic_tables.demo import ROOT, START, connect
+else:
+    from demo import ROOT, START, connect
 
 
-def trial(path, cursor):
+def trial(path: Path, cursor: t.Any) -> t.Dict[str, t.Any]:
     schema = "retry_" + secrets.token_hex(4)
     name = f"{schema}.priced"
 
-    def sql(query):
+    def sql(query: str) -> t.List[t.Any]:
         return cursor.execute(query).fetchall()
 
     sql(f"CREATE SCHEMA {schema}")
@@ -36,7 +41,7 @@ def trial(path, cursor):
         target = ctx.table_name(name, prod=True)
         reader = ctx.engine_adapter.iceberg_change_reader()
 
-        def checkpoint():
+        def checkpoint() -> t.Optional[RefreshCheckpoint]:
             return ctx.state_reader.get_refresh_checkpoint("prod", target)
 
         before = checkpoint()
@@ -51,7 +56,7 @@ def trial(path, cursor):
         sql(f"UPDATE {schema}.prices SET price=20")
         assert ctx.run(execution_time=clock, skip_janitor=True).is_success
         after = checkpoint()
-        assert after.output_version == reader.current_version(target) != failed_version
+        assert after and after.output_version == reader.current_version(target) != failed_version
         assert len(set(after.sources) & set(before.sources)) == 1
         assert sql(f"SELECT amount FROM {name}")[0][0] == 60
         return dict(

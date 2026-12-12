@@ -758,7 +758,9 @@ class DynamicTableKind(_ModelKind):
             return None
         lag = validate_string(value).strip().lower()
         if lag not in _DYNAMIC_TABLE_SCHEDULES:
-            raise ConfigError(f"Expected target_lag to be one of {', '.join(_DYNAMIC_TABLE_SCHEDULES)}")
+            raise ConfigError(
+                f"Expected target_lag to be one of {', '.join(_DYNAMIC_TABLE_SCHEDULES)}"
+            )
         return lag
 
     @property
@@ -773,15 +775,20 @@ class DynamicTableKind(_ModelKind):
     def metadata_hash_values(self) -> t.List[t.Optional[str]]:
         return [self.target_lag, self.refresh_mode, self.on_unsupported]
 
-    def to_expression(self, **kwargs: t.Any) -> d.ModelKind:
+    def to_expression(
+        self, expressions: t.Optional[t.List[exp.Expr]] = None, **kwargs: t.Any
+    ) -> d.ModelKind:
         return super().to_expression(
-            expressions=_properties(
-                {
-                    "target_lag": self.target_lag,
-                    "refresh_mode": self.refresh_mode,
-                    "on_unsupported": self.on_unsupported,
-                }
-            ),
+            expressions=[
+                *(expressions or []),
+                *_properties(
+                    {
+                        "target_lag": self.target_lag,
+                        "refresh_mode": self.refresh_mode,
+                        "on_unsupported": self.on_unsupported,
+                    }
+                ),
+            ],
             **kwargs,
         )
 
