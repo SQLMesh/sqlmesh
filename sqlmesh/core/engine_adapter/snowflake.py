@@ -83,6 +83,15 @@ class SnowflakeEngineAdapter(
             exp.DataType.build("TIMESTAMP_NTZ", dialect=DIALECT).this: [(9,)],
             exp.DataType.build("TIMESTAMP_TZ", dialect=DIALECT).this: [(9,)],
         },
+        "type_aliases": {
+            # In Snowflake, INT, INTEGER, BIGINT, SMALLINT, TINYINT and BYTEINT are synonyms for NUMBER(38, 0).
+            exp.DataType.build(alias, dialect="snowflake").this: exp.DataType.build(
+                "NUMBER(38, 0)", dialect="snowflake"
+            )
+            for alias in ("INT", "INTEGER", "BIGINT", "SMALLINT", "TINYINT", "BYTEINT")
+        },
+        # Snowflake rejects in-place ALTER COLUMN SET DATA TYPE when NUMBER scale changes (error 040052).
+        "fixed_scale_types": {exp.DataType.build("DECIMAL", dialect=DIALECT).this},
     }
     MANAGED_TABLE_KIND = "DYNAMIC TABLE"
     SNOWPARK = "snowpark"
