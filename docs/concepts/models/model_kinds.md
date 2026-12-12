@@ -1616,13 +1616,6 @@ Expiring an environment leaves the checkpoint intact. The janitor removes it
 when it retires the physical table. Dropping only the development table preserves
 the production table's checkpoint.
 
-Stop all refresh workers before running `sqlmesh migrate` on a draft installation.
-Migration 104 removes checkpoints without a recorded target. Migration 105 keeps
-a single identifiable checkpoint per target. If multiple environments recorded
-checkpoints for one target, SQLMesh cannot infer the last writer from Iceberg
-snapshot IDs. It discards those checkpoints and rebuilds the target once on the
-next scheduled refresh. Old experimental checkpoint views are ignored.
-
 Scheduled refreshes sharing a state store claim the physical target before evaluation
 and release it after audits and checkpoint handling. A competing refresh fails and
 can be retried. Use a state store with strongly consistent reads of committed writes.

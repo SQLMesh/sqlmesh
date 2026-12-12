@@ -96,6 +96,14 @@ def test_upgrade_and_rollback(state):
     state.engine_adapter.drop_table(table)
     state.version_state.update_versions(schema_version=102)
     state.migrate()
+    # One migration creates the final checkpoint schema.
+    assert state.get_versions(validate=False).schema_version == 103
+    assert set(state.engine_adapter.columns(table)) == {
+        "checkpoint_id",
+        "environment_name",
+        "target",
+        "payload",
+    }
     checkpoint = RefreshCheckpoint("v1", (("db.a", "day", "a1"),))
     state.update_refresh_checkpoint("prod", "target", None, checkpoint)
     state.rollback()
@@ -213,25 +221,6 @@ def test_retire_target_keeps_other_versions_and_active_claims(state):
     assert state.get_refresh_checkpoint("active") == checkpoint
 
 
-@pytest.mark.parametrize("has_target", [False, True])
-def test_draft_checkpoint_upgrade_and_rollback(state, has_target):
-    table = state.checkpoint_state.table
-    checkpoint = RefreshCheckpoint("v1", (("db.a", "day", "a1"),), "out1")
-    state.update_refresh_checkpoint("prod", "target", None, checkpoint)
-    if not has_target:
-        state.engine_adapter.execute(f"ALTER TABLE {table} DROP COLUMN target")
-    state.version_state.update_versions(schema_version=103)
-    state.migrate()
-    assert "target" in state.engine_adapter.columns(table)
-    assert state.get_refresh_checkpoint("target") == (checkpoint if has_target else None)
-    with state.lock_refresh_target("target"):
-        pass
-    state.rollback()
-    assert state.get_versions(validate=False).schema_version == 103
-    assert ("target" in state.engine_adapter.columns(table)) == has_target
-    assert state.get_refresh_checkpoint("target") == checkpoint
-
-
 def test_alternating_environments_share_physical_checkpoint(state):
     reader = Reader()
     sources = {"db.a": ("day", reader)}
@@ -266,27 +255,3 @@ def test_alternating_environments_share_physical_checkpoint(state):
         assert changes["db.a"].kind == ChangeKind.FULL
     with refresh("prod") as changes:
         assert changes["db.a"].kind == ChangeKind.FULL
-
-
-def test_migrate_shared_targets(state):
-    import hashlib
-    import json
-    from dataclasses import asdict
-
-    table = state.checkpoint_state.table
-    for env, target in (("prod", "shared"), ("dev", "shared"), ("dev", "single")):
-        key = hashlib.sha256(json.dumps([env, target]).encode()).hexdigest()
-        checkpoint = RefreshCheckpoint("v1", (("db.a", "day", "a1"),), env)
-        state.checkpoint_state._insert(key, env, target, json.dumps(asdict(checkpoint)))
-    state.checkpoint_state._insert("owner", "", "single", "{}")
-    state.version_state.update_versions(schema_version=104)
-    state.migrate()
-    assert state.get_refresh_checkpoint("shared") is None
-    assert state.get_refresh_checkpoint("single") == checkpoint
-    with pytest.raises(SQLMeshError, match="Concurrent refresh"):
-        with state.lock_refresh_target("single"):
-            pytest.fail("Migration removed a claim")
-    assert state.engine_adapter.fetchone(f"SELECT COUNT(*) FROM {table}")[0] == 2
-    state.rollback()
-    assert state.get_versions(validate=False).schema_version == 104
-    assert state.engine_adapter.fetchone(f"SELECT COUNT(*) FROM {table}")[0] == 4
