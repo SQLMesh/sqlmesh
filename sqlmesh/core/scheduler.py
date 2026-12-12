@@ -242,6 +242,7 @@ class Scheduler:
                         self.state_sync,
                         environment_naming_info.name if environment_naming_info else c.PROD,
                         stack,
+                        self.console.log_status_update,
                     ),
                 )
             wap_id = self.snapshot_evaluator.evaluate(

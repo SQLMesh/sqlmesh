@@ -10,6 +10,7 @@ from sqlmesh.core.table_changes import ChangeKind, ChangeWindow, TableChangeRead
 from sqlmesh.utils.errors import SQLMeshError
 
 if t.TYPE_CHECKING:
+    from sqlmesh.core.refresh import RefreshReport
     from sqlmesh.core.state_sync.base import StateSync
 
 
@@ -26,6 +27,7 @@ class RefreshRun:
     state_sync: StateSync
     environment: str
     stack: ExitStack
+    notify: t.Optional[t.Callable[[str], None]] = None
 
 
 @contextmanager
@@ -37,6 +39,8 @@ def checkpoint_refresh(
     sources: t.Mapping[str, t.Tuple[str, TableChangeReader]],
     *,
     force: bool = False,
+    report: t.Optional[RefreshReport] = None,
+    full_reason: str = "",
     output_version: t.Optional[t.Callable[[], str]] = None,
 ) -> t.Iterator[t.Mapping[str, TableChanges]]:
     """Yield pinned source decisions and advance only on successful context exit.
@@ -56,20 +60,28 @@ def checkpoint_refresh(
             for name, (column, reader) in sorted(sources.items())
         ),
     )
-    versions = {}
-    if (
-        previous
-        and not force
-        and (not output_version or previous.output_version == output_version())
-        and previous.fingerprint == fingerprint
-        and [(name, column) for name, column, _ in previous.sources]
-        == [(name, column) for name, column, _ in current.sources]
-    ):
-        versions = {name: version for name, _, version in previous.sources}
-    changes = {
-        name: sources[name][1].discover(ChangeWindow(name, column, versions.get(name), version))
-        for name, column, version in current.sources
-    }
+    versions = {name: version for name, _, version in previous.sources} if previous else {}
+    invalid = ""
+    if previous is None:
+        invalid = "No previous checkpoint"
+    elif force:
+        invalid = "Initial load or restatement"
+    elif previous.fingerprint != fingerprint:
+        invalid = "Rendered query changed"
+    elif [(n, c) for n, c, _ in previous.sources] != [(n, c) for n, c, _ in current.sources]:
+        invalid = "Source set or partition layout changed"
+    elif output_version and previous.output_version != output_version():
+        invalid = "Target changed since the last checkpoint"
+
+    changes = {}
+    for name, column, version in current.sources:
+        window = ChangeWindow(name, column, versions.get(name), version)
+        reason = invalid or (full_reason if window.previous != version else "")
+        changes[name] = (
+            TableChanges.full(window, reason) if reason else sources[name][1].discover(window)
+        )
+    if report:
+        report.checkpoint = "PENDING"
     yield changes
     if output_version:
         version = output_version()
@@ -82,3 +94,5 @@ def checkpoint_refresh(
         current = RefreshCheckpoint(fingerprint, current.sources, version)
     if previous != current:
         state_sync.update_refresh_checkpoint(environment, target, previous, current)
+    if report:
+        report.checkpoint = "ADVANCED" if previous != current else "UNCHANGED"

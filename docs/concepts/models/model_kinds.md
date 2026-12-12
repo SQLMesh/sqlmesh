@@ -1583,6 +1583,35 @@ the write. The scheduler still runs audits and records the interval.
   outside a downstream time range or deletion upstream of a unique-key merge may
   require explicit restatement.
 
+### Reading a refresh decision
+
+The scheduler prints a summary for each dynamic table. A quiet check can still
+run audits. A successful write can still fail a blocking audit.
+
+```text
+analytics.daily_revenue · AUTO · SKIPPED · Inputs and target match checkpoint · SUCCEEDED · checkpoint UNCHANGED
+analytics.daily_revenue · AUTO · INCREMENTAL (3 partitions) · Query preserves the changed identity partitions · SUCCEEDED · checkpoint ADVANCED
+analytics.customer_totals · AUTO · FULL · Join may affect other partitions · FAILED · checkpoint NOT_CONFIRMED
+```
+
+For details, enable INFO logging for `sqlmesh.core.refresh`. Each `DYNAMIC_TABLE`
+record carries JSON and a Python logging attribute named `dynamic_refresh`.
+Match records by `run_id`. A `PLANNED` event describes the intended action. The
+terminal `SUCCEEDED` or `FAILED` event covers evaluation through checkpoint handling.
+A failure before planning completes has no decision. Failures log at WARNING.
+
+- `model`, `target`, `environment`, `mode`, `decision` and `reason` explain the choice.
+- `sources` lists previous and current versions for pinned inputs. A missing previous
+  version means there was no recorded version for that input. Unpinned fallback
+  has no source versions. `partition_count` is the number selected for replacement
+  and is null for other actions. Reporting does not scan the table for a total.
+- `write_completed` means the write call returned successfully. Check `outcome`,
+  `error_type` and `checkpoint` before treating the result as successful.
+  `ADVANCED` confirms a checkpoint update, `UNCHANGED` retains the previous state,
+  and `NOT_APPLICABLE` means no checkpoint was involved. `PENDING` is provisional.
+  On failure, `NOT_CONFIRMED` means the run cannot confirm successful checkpoint
+  completion. It does not imply a warehouse rollback.
+
 ### Operational considerations
 
 Migrate SQLMesh state before use. Checkpoints live in `_refresh_checkpoints` and are

@@ -12,9 +12,9 @@ from sqlmesh.core.engine_adapter import TrinoEngineAdapter
 from sqlmesh.core.state_sync.checkpoint import RefreshCheckpoint
 
 if t.TYPE_CHECKING or __package__:
-    from examples.dynamic_tables.demo import ROOT, START, connect
+    from examples.dynamic_tables.demo import ROOT, START, capture_refreshes, connect
 else:
-    from demo import ROOT, START, connect
+    from demo import ROOT, START, capture_refreshes, connect
 
 
 def trial(path: Path, cursor: t.Any) -> t.Dict[str, t.Any]:
@@ -70,5 +70,12 @@ def trial(path: Path, cursor: t.Any) -> t.Dict[str, t.Any]:
 
 if __name__ == "__main__":
     with connect() as conn, tempfile.TemporaryDirectory() as temp:
-        result = trial(Path(temp), conn.cursor())
+        with capture_refreshes() as events:
+            result = trial(Path(temp), conn.cursor())
+        initial, failed, retried = events[1::2]
+        assert initial["checkpoint"] == retried["checkpoint"] == "ADVANCED"
+        assert failed["outcome"] == "FAILED" and failed["write_completed"]
+        assert failed["checkpoint"] == "NOT_CONFIRMED"
+        assert retried["decision"] == "FULL"
+        result["events"] = events
         Path("report-retry.json").write_text(json.dumps(result, indent=2))

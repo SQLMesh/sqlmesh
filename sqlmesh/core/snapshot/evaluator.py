@@ -28,7 +28,7 @@ import logging
 import typing as t
 import sys
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import reduce
 from sqlmesh.core.execution_observation import (
     action,
@@ -39,7 +39,8 @@ from sqlmesh.core.execution_observation import (
 
 from sqlglot import exp, select
 from sqlglot.optimizer.scope import traverse_scope
-from sqlmesh.core.table_changes import ChangeKind
+from sqlmesh.core.refresh import RefreshAction, RefreshPlanner, RefreshReport
+from sqlmesh.core.table_changes import ChangeWindow, DynamicTableSupport, TableChanges
 from sqlglot.executor import execute
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_not_exception_type
 
@@ -2532,49 +2533,6 @@ class FullRefreshStrategy(MaterializableStrategy):
         self._replace_query_for_model(model, table_name, query_or_df, render_kwargs, **kwargs)
 
 
-def _dynamic_partition_key(query: exp.Query, partitioned_by: t.List[exp.Expr]) -> str:
-    """Only push filters into a single scan preserving a bare partition key."""
-    if len(partitioned_by) != 1 or not isinstance(partitioned_by[0], exp.Column):
-        return ""
-    key = partitioned_by[0].name
-    if not isinstance(query, exp.Select) or any(
-        value and arg not in {"expressions", "from_", "where", "group", "having", "distinct"}
-        for arg, value in query.args.items()
-    ):
-        return ""
-    source = query.args.get("from_")
-    if not source or not isinstance(source.this, exp.Table) or source.this.alias_column_names:
-        return ""
-    if (
-        query.find(exp.Window, exp.Subquery, exp.TableSample, exp.Unnest)
-        or len(list(query.find_all(exp.Select))) != 1
-    ):
-        return ""
-    if query.args.get("distinct") and query.args["distinct"].args.get("on"):
-        return ""
-    group = query.args.get("group")
-    if group and (
-        any(v for k, v in group.args.items() if k != "expressions")
-        or not any(isinstance(expr, exp.Column) and expr.name == key for expr in group.expressions)
-    ):
-        return ""
-    if not group and query.find(exp.AggFunc):
-        return ""
-    names = [expr.output_name for expr in query.selects]
-    if not all(names) or "*" in names or len(set(names)) != len(names):
-        return ""
-    return (
-        key
-        if any(
-            expr.output_name == key
-            and isinstance(expr.unalias(), exp.Column)
-            and expr.unalias().name == key
-            for expr in query.selects
-        )
-        else ""
-    )
-
-
 class DynamicTableStrategy(FullRefreshStrategy):
     """The scheduler owns the checkpoint lifetime through blocking audits."""
 
@@ -2590,12 +2548,36 @@ class DynamicTableStrategy(FullRefreshStrategy):
         **kwargs: t.Any,
     ) -> None:
         from sqlmesh.core.model.kind import DynamicTableKind
-        from sqlmesh.core.state_sync.checkpoint import checkpoint_refresh
-        from sqlmesh.core.table_changes import DynamicTableSupport
 
         if not isinstance(query_or_df, exp.Query):
             raise SQLMeshError("DYNAMIC_TABLE requires a SQL query")
         assert isinstance(model.kind, DynamicTableKind)
+        report = RefreshReport(
+            str(model.name),
+            table_name,
+            self.run.environment if self.run else None,
+            model.kind.refresh_mode,
+            self.run.notify if self.run else None,
+        )
+        with ExitStack() as local:
+            stack = self.run.stack if self.run else local
+            stack.enter_context(report.track())
+            self._refresh(report, query_or_df, model, is_first_insert, render_kwargs, **kwargs)
+
+    def _refresh(
+        self,
+        report: RefreshReport,
+        query_or_df: exp.Query,
+        model: Model,
+        is_first_insert: bool,
+        render_kwargs: t.Dict[str, t.Any],
+        **kwargs: t.Any,
+    ) -> None:
+        from sqlmesh.core.model.kind import DynamicTableKind
+        from sqlmesh.core.state_sync.checkpoint import checkpoint_refresh
+
+        assert isinstance(model.kind, DynamicTableKind)
+        table_name = report.target
         adapter = self.adapter
         query = query_or_df.copy()
         tables: t.Dict[str, t.List[exp.Table]] = {}
@@ -2613,66 +2595,71 @@ class DynamicTableStrategy(FullRefreshStrategy):
             support = DynamicTableSupport(unsupported_reason="SQLMesh views have no snapshot")
         else:
             support = adapter.dynamic_table_support(table_name, tables)
-        if support.unsupported_reason:
-            if model.kind.on_unsupported == "ERROR":
-                raise SQLMeshError(support.error(table_name))
-            logger.info("Rebuilding %s: %s", table_name, support.unsupported_reason)
-            self._replace_query_for_model(model, table_name, query, render_kwargs, **kwargs)
-            return
-        if support.native_refresh:
-            support.native_refresh(table_name, query)
-            return
-        if support.reader is None or support.pin is None:
-            raise SQLMeshError("Incomplete dynamic table adapter implementation")
-        reader = support.reader
-        column = (
-            _dynamic_partition_key(query, model.partitioned_by)
-            if model.kind.refresh_mode == "AUTO" and support.replace_partitions
-            else ""
+        planner = RefreshPlanner.for_query(
+            query, model.partitioned_by, report.mode, support, table_name, model.kind.on_unsupported
         )
-        partitions: t.Set[int] = set()
-        fingerprint = hashlib.sha256(query.sql(dialect=adapter.dialect).encode()).hexdigest()
+        reader = support.reader
         published_version: t.Optional[str] = None
 
-        def output_version() -> str:
-            version = reader.current_version(table_name)
-            if published_version is not None and version != published_version:
-                raise SQLMeshError(f"Refresh target changed during evaluation of {table_name}")
-            return version
-
-        if self.run:
-            changes = self.run.stack.enter_context(
-                checkpoint_refresh(
-                    self.run.state_sync,
-                    self.run.environment,
-                    table_name,
-                    fingerprint,
-                    {key: (column, reader) for key in tables},
-                    force=is_first_insert,
-                    output_version=output_version,
-                )
-            )
-            if all(change.kind == ChangeKind.UNCHANGED for change in changes.values()):
-                return
-            if column and len(changes) == 1:
-                change = next(iter(changes.values()))
-                if change.kind == ChangeKind.PARTITIONS and all(
-                    type(k) is int for k in change.partitions
-                ):
-                    partitions = {int(k) for k in change.partitions}
-            versions = {key: change.window.current for key, change in changes.items()}
+        if planner.fixed_plan:
+            plan = planner.fixed_plan
         else:
-            # Direct evaluation outside a scheduled run has no audit completion signal.
-            versions = {key: reader.current_version(key) for key in tables}
-        for key, refs in tables.items():
-            for ref in refs:
-                ref.replace(support.pin(ref, versions[key]))
-        if partitions and support.replace_partitions:
-            support.replace_partitions(table_name, query, column, partitions)
+            if reader is None or support.pin is None:
+                raise SQLMeshError("Incomplete dynamic table adapter implementation")
+            current_version = reader.current_version
+
+            def output_version() -> str:
+                version = current_version(table_name)
+                if published_version is not None and version != published_version:
+                    raise SQLMeshError(f"Refresh target changed during evaluation of {table_name}")
+                return version
+
+            if self.run:
+                fingerprint = hashlib.sha256(
+                    query.sql(dialect=adapter.dialect).encode()
+                ).hexdigest()
+                changes = self.run.stack.enter_context(
+                    checkpoint_refresh(
+                        self.run.state_sync,
+                        self.run.environment,
+                        table_name,
+                        fingerprint,
+                        {key: (planner.column, reader) for key in tables},
+                        force=is_first_insert,
+                        output_version=output_version,
+                        report=report,
+                        full_reason=planner.full_reason,
+                    )
+                )
+            else:
+                changes = {
+                    key: TableChanges.full(
+                        ChangeWindow(key, planner.column, None, current_version(key)),
+                        "Direct evaluation without a scheduler checkpoint",
+                    )
+                    for key in tables
+                }
+            plan = planner.plan(changes)
+
+        report.plan = plan
+        report.emit("PLANNED")
+        if plan.action == RefreshAction.SKIPPED:
+            return
+        for window in plan.windows:
+            assert support.pin
+            for ref in tables[window.table]:
+                ref.replace(support.pin(ref, window.current))
+        if plan.action == RefreshAction.NATIVE:
+            assert support.native_refresh
+            support.native_refresh(table_name, query)
+        elif plan.action == RefreshAction.INCREMENTAL:
+            assert support.replace_partitions
+            support.replace_partitions(table_name, query, planner.column, set(plan.partitions))
         else:
             self._replace_query_for_model(model, table_name, query, render_kwargs, **kwargs)
-        if self.run:
-            # Capture the write before post-statements and blocking audits run.
+        report.write_completed = True
+        if self.run and plan.windows:
+            assert reader
             published_version = reader.current_version(table_name)
 
 

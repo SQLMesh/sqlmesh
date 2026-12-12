@@ -6,7 +6,8 @@ from sqlglot import exp, parse_one
 
 from sqlmesh.core.engine_adapter import TrinoEngineAdapter
 from sqlmesh.core.model import DynamicTableKind
-from sqlmesh.core.snapshot.evaluator import DynamicTableStrategy, _dynamic_partition_key
+from sqlmesh.core.snapshot.evaluator import DynamicTableStrategy
+from sqlmesh.core.refresh import _dynamic_partition_key
 from sqlmesh.core.state_sync.checkpoint import RefreshCheckpoint, RefreshRun
 from sqlmesh.core.table_changes import ChangeKind, TableChanges
 from sqlmesh.utils.errors import SQLMeshError
