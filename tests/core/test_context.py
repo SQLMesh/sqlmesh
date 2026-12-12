@@ -36,6 +36,7 @@ from sqlmesh.core.config import (
     SnowflakeConnectionConfig,
 )
 from sqlmesh.core.context import Context
+from sqlmesh.core.node import IntervalUnit
 from sqlmesh.core.console import create_console, get_console
 from sqlmesh.core.dialect import parse, schema_
 from sqlmesh.core.engine_adapter.duckdb import DuckDBEngineAdapter
@@ -3197,6 +3198,70 @@ def grant_usage_role(evaluator, schemas, role):
             "GRANT SELECT ON VIEW memory.db__dev.test_after_model /* sqlglot.meta replace=false */ TO ROLE admin_role",
         ]
     )
+
+
+def test_plan_warns_on_large_interval_ranges(tmp_path: pathlib.Path, mocker: MockerFixture) -> None:
+    """Regression test for https://github.com/SQLMesh/sqlmesh/issues/5286.
+
+    A model whose [start, end) range spans an excessive number of data intervals triggers a
+    single console warning naming it; a normal model does not.
+    """
+    from sqlmesh.core.snapshot.definition import _reset_interval_warning_cache
+
+    _reset_interval_warning_cache()
+
+    models_dir = pathlib.Path("models")
+    config = Config(model_defaults=ModelDefaultsConfig(dialect="duckdb"))
+
+    exploding_model = """
+MODEL (
+  name db.exploding_model,
+  kind INCREMENTAL_BY_TIME_RANGE (
+    time_column ds
+  ),
+  start '1970-01-01',
+  cron '*/5 * * * *'
+);
+
+SELECT @start_ds::DATE AS ds, 1 AS v
+"""
+    normal_model = """
+MODEL (
+  name db.normal_model,
+  kind INCREMENTAL_BY_TIME_RANGE (
+    time_column ds
+  ),
+  start '2025-01-01',
+  cron '@daily'
+);
+
+SELECT @start_ds::DATE AS ds, 1 AS v
+"""
+    create_temp_file(tmp_path, pathlib.Path(models_dir, "exploding_model.sql"), exploding_model)
+    create_temp_file(tmp_path, pathlib.Path(models_dir, "normal_model.sql"), normal_model)
+
+    context = Context(paths=tmp_path, config=config)
+    mock_console = mocker.MagicMock()
+    mocker.patch("sqlmesh.core.console.get_console", return_value=mock_console)
+
+    # Bound `end` (allowed for a non-prod plan) so the test exercises the real plan-building
+    # pipeline without paying the cost of actually expanding ~56 years of 5-minute intervals:
+    # ~115k five-minute intervals is already comfortably over the 100k default threshold.
+    start_ts = to_timestamp("1970-01-01")
+    end_ts = start_ts + 115_000 * IntervalUnit.FIVE_MINUTE.milliseconds
+
+    plan = context.plan_builder("dev", end=end_ts, skip_tests=True).build()
+    # A real console prints the plan diff, which is what actually triggers evaluation of the
+    # lazy `Plan.missing_intervals` property (and therefore our warning). Force that here, the
+    # same way `TerminalConsole.plan()` would, instead of mocking the console deeper than needed.
+    assert plan.requires_backfill
+
+    assert mock_console.log_warning.call_count == 1
+    long_message = mock_console.log_warning.call_args[0][1]
+    assert "exploding_model" in long_message
+    assert "normal_model" not in long_message
+
+    _reset_interval_warning_cache()
 
 
 def test_plan_environment_statements(tmp_path: pathlib.Path):
