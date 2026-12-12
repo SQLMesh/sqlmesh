@@ -23,6 +23,7 @@ For more information about audits, see `sqlmesh.core.audit`.
 from __future__ import annotations
 
 import abc
+import itertools
 import logging
 import typing as t
 import sys
@@ -446,8 +447,17 @@ class SnapshotEvaluator:
         for snapshot in target_snapshots:
             if not snapshot.is_model or snapshot.is_symbolic:
                 continue
-            if snapshot.snapshot_id not in existing_data_objects or (
-                snapshot.is_seed and not snapshot.intervals
+            existing_object = existing_data_objects.get(snapshot.snapshot_id)
+            if existing_object is None or (
+                snapshot.is_seed
+                and (
+                    not snapshot.intervals
+                    or (
+                        snapshot.virtual_environment_mode.is_dev_only
+                        and deployability_index.is_deployable(snapshot)
+                        and not existing_object.type.is_table
+                    )
+                )
             ):
                 snapshots_to_create.append(snapshot)
 
@@ -1133,7 +1143,7 @@ class SnapshotEvaluator:
             logger.info(f"Cloning table '{source_table_name}' into '{target_table_name}'")
             adapter.clone_table(
                 target_table_name,
-                snapshot.table_name(),
+                source_table_name,
                 rendered_physical_properties=rendered_physical_properties,
                 table_format=snapshot.model.table_format,
             )
@@ -1388,7 +1398,7 @@ class SnapshotEvaluator:
         snapshot = snapshot.table_info
 
         table_names = [(False, snapshot.table_name(is_deployable=False))]
-        if not dev_table_only:
+        if not dev_table_only and snapshot.virtual_environment_mode.is_full:
             table_names.append((True, snapshot.table_name(is_deployable=True)))
 
         evaluation_strategy = _evaluation_strategy(snapshot, adapter)
@@ -1572,7 +1582,7 @@ class SnapshotEvaluator:
 
     def _can_clone(self, snapshot: Snapshot, deployability_index: DeployabilityIndex) -> bool:
         adapter = self.get_adapter(snapshot.model.gateway)
-        return (
+        if not (
             snapshot.is_forward_only
             and snapshot.is_materialized
             and bool(snapshot.previous_versions)
@@ -1581,8 +1591,12 @@ class SnapshotEvaluator:
             and not snapshot.is_managed
             and not snapshot.is_dbt_custom
             and not deployability_index.is_deployable(snapshot)
-            # If the deployable table is missing we can't clone it
-            and adapter.table_exists(snapshot.table_name())
+        ):
+            return False
+        # If the deployable object is missing or is not a physical table (e.g. a virtual VIEW in prod), we can't clone it
+        source_data_object = adapter.get_data_object(snapshot.table_name(), safe_to_cache=True)
+        return source_data_object is not None and bool(
+            source_data_object.type.is_table or source_data_object.type.is_managed_table
         )
 
     def _get_physical_data_objects(
@@ -2531,49 +2545,80 @@ class SeedStrategy(MaterializableStrategy):
         **kwargs: t.Any,
     ) -> None:
         model = t.cast(SeedModel, model)
-        if not model.is_hydrated and self.adapter.table_exists(table_name):
-            # This likely means that the table was created and populated previously, but the evaluation stage
-            # failed before the interval could be added for this model.
-            logger.warning(
-                "Seed model '%s' is not hydrated, but the table '%s' exists. Skipping creation",
-                model.name,
-                table_name,
-            )
-            return
-
-        super().create(
-            table_name,
-            model,
-            is_table_deployable,
-            render_kwargs,
-            skip_grants=True,  # Skip grants; they're applied after data insertion
-            **kwargs,
+        existing_object = (
+            self.adapter.get_data_object(table_name)
+            if is_table_deployable and model.virtual_environment_mode.is_dev_only
+            else None
         )
-        # For seeds we insert data at the time of table creation.
+        replace_existing_object = existing_object is not None and not existing_object.type.is_table
+        if not model.is_hydrated:
+            if replace_existing_object:
+                raise SQLMeshError(
+                    f"Seed model '{model.name}' is not hydrated and cannot replace the "
+                    f"existing non-table object '{table_name}'."
+                )
+            if self.adapter.table_exists(table_name):
+                # The existing table may have been populated by an earlier interrupted evaluation.
+                logger.warning(
+                    "Seed model '%s' is not hydrated, but the table '%s' already exists. "
+                    "Leaving it untouched",
+                    model.name,
+                    table_name,
+                )
+                return
+
+        # Render the first chunk before touching the target so that a failure to produce the seed
+        # content doesn't remove an existing object that can't be restored.
+        seed_chunks = model.render_seed()
+        first_chunk = next(seed_chunks, None)
+
+        # Load the replacement into a staging table before dropping a mismatched object.
+        load_name = (
+            self.adapter._get_temp_table(table_name).sql(dialect=self.adapter.dialect)
+            if replace_existing_object
+            else table_name
+        )
+        created = False
         try:
-            for index, df in enumerate(model.render_seed()):
-                if index == 0:
-                    self._replace_query_for_model(
-                        model,
-                        table_name,
-                        df,
-                        render_kwargs,
-                        skip_grants=True,  # Skip grants; they're applied after data insertion
-                        **kwargs,
-                    )
-                else:
-                    self.adapter.insert_append(
-                        table_name, df, target_columns_to_types=model.columns_to_types
-                    )
+            super().create(
+                load_name,
+                model,
+                is_table_deployable,
+                render_kwargs,
+                skip_grants=True,  # Skip grants; they're applied after data insertion
+                **kwargs,
+            )
+            created = True
+            if first_chunk is not None:
+                for index, df in enumerate(itertools.chain([first_chunk], seed_chunks)):
+                    if index == 0:
+                        self._replace_query_for_model(
+                            model,
+                            load_name,
+                            df,
+                            render_kwargs,
+                            skip_grants=True,  # Skip grants; they're applied after data insertion
+                            **kwargs,
+                        )
+                    else:
+                        self.adapter.insert_append(
+                            load_name, df, target_columns_to_types=model.columns_to_types
+                        )
 
             if not skip_grants:
                 # Apply grants after seed table creation and data insertion
                 is_snapshot_deployable = kwargs.get("is_snapshot_deployable", False)
                 self._apply_grants(
-                    model, table_name, GrantsTargetLayer.PHYSICAL, is_snapshot_deployable
+                    model, load_name, GrantsTargetLayer.PHYSICAL, is_snapshot_deployable
                 )
+            if replace_existing_object:
+                self.adapter.drop_data_object_on_type_mismatch(
+                    existing_object, DataObjectType.TABLE
+                )
+                self.adapter.rename_table(load_name, table_name)
         except Exception:
-            self.adapter.drop_table(table_name)
+            if created or replace_existing_object:
+                self.adapter.drop_table(load_name)
             raise
 
     def migrate(
