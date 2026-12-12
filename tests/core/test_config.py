@@ -1044,6 +1044,67 @@ model_defaults:
     assert config.model_defaults.cron_tz.key == "America/Los_Angeles"
 
 
+def test_model_defaults_grants_from_yaml(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        """
+model_defaults:
+  dialect: duckdb
+  grants:
+    select: [analyst_role, bi_role]
+    insert: admin_role
+  grants_target_layer: all
+""",
+        encoding="utf-8",
+    )
+
+    config = load_config_from_paths(Config, project_paths=[config_path])
+
+    assert config.model_defaults.grants == {
+        "select": ["analyst_role", "bi_role"],
+        "insert": ["admin_role"],
+    }
+    from sqlmesh.core.model.meta import GrantsTargetLayer
+
+    assert config.model_defaults.grants_target_layer == GrantsTargetLayer.ALL
+
+
+def test_model_defaults_grants_python() -> None:
+    from sqlmesh.core.model.meta import GrantsTargetLayer
+
+    defaults = ModelDefaultsConfig(
+        dialect="duckdb",
+        grants={"select": "analyst_role"},
+        grants_target_layer=GrantsTargetLayer.PHYSICAL,
+    )
+    assert defaults.grants == {"select": ["analyst_role"]}
+    assert defaults.grants_target_layer == GrantsTargetLayer.PHYSICAL
+
+    # None is a valid "not set" value
+    assert ModelDefaultsConfig(dialect="duckdb").grants is None
+    assert ModelDefaultsConfig(dialect="duckdb").grants_target_layer is None
+
+
+@pytest.mark.parametrize(
+    "grants, expected_message",
+    [
+        ("not-a-dict", "must map privileges to lists of grantees"),
+        ({"": ["x"]}, "empty privilege name"),
+        ({"select": [1]}, "must be a list of non-empty strings"),
+        ({"select": [""]}, "must be a list of non-empty strings"),
+        ({"select": ["a"], "SELECT": ["b"]}, "more than once"),
+    ],
+)
+def test_model_defaults_grants_validation_errors(grants: t.Any, expected_message: str) -> None:
+    with pytest.raises(ConfigError, match=expected_message):
+        ModelDefaultsConfig(dialect="duckdb", grants=grants)
+
+
+def test_model_defaults_grants_target_layer_validation_error() -> None:
+    with pytest.raises(ValueError):
+        ModelDefaultsConfig(dialect="duckdb", grants_target_layer="not-a-layer")
+
+
 def test_gateway_model_defaults_cron_tz(tmp_path):
     """Test that cron_tz can be set in gateway-specific model_defaults."""
     import zoneinfo

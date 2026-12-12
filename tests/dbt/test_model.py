@@ -975,6 +975,35 @@ def test_model_empty_grants() -> None:
     assert grants_config is None
 
 
+def test_model_ignores_model_defaults_grants() -> None:
+    """model_defaults.grants/grants_target_layer are out of scope for dbt models (#5602)."""
+    from sqlmesh.core.config import ModelDefaultsConfig
+
+    model_config = ModelConfig(
+        name="test_model_ignores_model_defaults_grants",
+        sql="SELECT 1 as id",
+        path=Path("test_model_ignores_model_defaults_grants.sql"),
+    )
+
+    context = DbtContext()
+    context.project_name = "test_project"
+    context.target = DuckDbConfig(name="target", schema="test_schema")
+    context.sqlmesh_config.model_defaults = ModelDefaultsConfig(
+        dialect="duckdb",
+        grants={"select": ["analyst_role"]},
+        grants_target_layer="all",
+    )
+
+    sqlmesh_model = model_config.to_sqlmesh(
+        context, virtual_environment_mode=VirtualEnvironmentMode.FULL
+    )
+
+    assert sqlmesh_model.grants is None
+    from sqlmesh.core.model.meta import GrantsTargetLayer
+
+    assert sqlmesh_model.grants_target_layer == GrantsTargetLayer.VIRTUAL  # class default, unset
+
+
 def test_model_grants_valid_special_characters() -> None:
     valid_grantees = [
         "user@domain.com",

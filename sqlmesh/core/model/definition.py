@@ -2683,6 +2683,31 @@ def _create_model(
     if default_audits := defaults.pop("audits", None):
         kwargs["audits"] = default_audits + d.extract_function_calls(kwargs.pop("audits", []))
 
+    # Merge model_defaults.grants (and grants_target_layer) with the model's own grants, one
+    # privilege at a time. See https://github.com/SQLMesh/sqlmesh/issues/5602.
+    default_grants = defaults.pop("grants", None)
+    default_grants_target_layer = defaults.pop("grants_target_layer", None)
+    grants_explicitly_set = "grants" in kwargs
+    provided_grants = kwargs.get("grants")
+
+    if grants_explicitly_set and _is_null_grants_value(provided_grants):
+        # `grants NULL` (or a Python `grants=None`, or a conditional macro rendered to NULL):
+        # opt out of managed grants entirely, regardless of any default.
+        kwargs["grants"] = None
+    elif default_grants:
+        effective_kind = _effective_model_kind(klass, dialect, defaults, kwargs)
+        if effective_kind is not None and effective_kind.supports_grants:
+            kwargs["grants"] = _resolve_grants(default_grants, provided_grants)
+        # else: an unsupported kind silently drops the default; an *explicit* model-level grant
+        # is left untouched so the existing "grants cannot be set for <KIND> models" check fires.
+
+    if kwargs.get("grants") is not None and "grants_target_layer" not in kwargs:
+        if default_grants_target_layer is not None:
+            kwargs["grants_target_layer"] = default_grants_target_layer
+    # else: no merged grants (or the model opted out) -> never touch grants_target_layer, so a
+    # project that only sets model_defaults.grants_target_layer doesn't re-fingerprint every
+    # model (grants_target_layer is always part of the metadata hash).
+
     model = klass(
         name=name,
         **{
@@ -2882,6 +2907,104 @@ def _resolve_properties(
         return exp.Tuple(expressions=list(properties.values()))
 
     return None
+
+
+def _is_null_grants_value(v: t.Any) -> bool:
+    """Whether a raw (not-yet-validated) `grants` kwarg value means "opt out of managed grants".
+
+    Covers a bare `NULL` in a SQL MODEL block (`exp.Null`), `None` from a Python model
+    (`@model(grants=None)`), and a conditional macro that rendered down to `NULL`/`None`
+    (already normalized to Python `None` by `render_meta_fields`).
+    """
+    if v is None or isinstance(v, exp.Null):
+        return True
+    if isinstance(v, str) and v.strip().lower() in {"none", "null"}:
+        return True
+    return False
+
+
+def _effective_model_kind(
+    klass: t.Type[_Model],
+    dialect: t.Optional[str],
+    defaults: t.Dict[str, t.Any],
+    kwargs: t.Dict[str, t.Any],
+) -> t.Optional[ModelKind]:
+    """Best-effort resolution of the kind a model will end up with, for default-grants purposes.
+
+    By this point `kwargs["kind"]` has already been resolved by `create_model_kind` if the model
+    set one explicitly. Otherwise fall back to `model_defaults.kind`, and finally to the class's
+    own field default (e.g. ViewKind for SQL models, SeedKind for seed models, EXTERNAL for
+    external models).
+    """
+    explicit_kind = kwargs.get("kind")
+    if explicit_kind is not None:
+        return t.cast(ModelKind, explicit_kind)
+
+    default_kind = defaults.get("kind")
+    if default_kind is not None:
+        return create_model_kind(default_kind, dialect or "", defaults)
+
+    default_field = klass.all_field_infos().get("kind")
+    return default_field.default if default_field is not None else None
+
+
+def _resolve_grants(
+    default: t.Dict[str, t.List[str]],
+    provided: t.Any,
+) -> t.Optional[exp.Tuple]:
+    """Merges default grants with a model's own grants, one privilege at a time.
+
+    `provided` may be `None`/absent, an `exp.Tuple`/`exp.Paren` (SQL MODEL block), or a `dict`
+    (Python `@model(grants=...)`). The model's value for a privilege always replaces (never
+    merges with) the default's list for that privilege; a privilege explicitly set to `NULL` in
+    the model drops that inherited default. An explicit empty tuple (`grants ()`) is preserved
+    as-is (revoke everything) and does not inherit any default privilege. If the model instead
+    drops every privilege via explicit `NULL`s so that nothing is left to merge, the result is
+    `None` (unmanaged), distinct from an explicit `grants ()`.
+    """
+    provided_exprs: t.List[exp.Expr] = []
+    if isinstance(provided, dict):
+        provided_exprs = [exp.Literal.string(k).eq(exp.convert(v)) for k, v in provided.items()]
+    elif isinstance(provided, exp.Paren):
+        provided_exprs = [provided.unnest()]
+    elif isinstance(provided, exp.Tuple):
+        provided_exprs = list(provided.expressions)
+
+    # `grants ()`: the model explicitly asked to revoke everything; don't inherit any default,
+    # and keep this distinct from the "nothing left" case below (stays managed, not unmanaged).
+    explicit_empty = provided is not None and not provided_exprs
+    if explicit_empty:
+        return exp.Tuple(expressions=[])
+
+    # casefold(privilege) -> (original-cased privilege name, value expr or None if dropped)
+    merged: t.Dict[str, t.Tuple[str, t.Optional[exp.Expr]]] = {}
+    for eq_expr in provided_exprs:
+        privilege = eq_expr.this.name if hasattr(eq_expr.this, "name") else str(eq_expr.this)
+        value = eq_expr.expression
+        is_null = isinstance(value, exp.Null) or (
+            isinstance(value, exp.Literal) and value.name.strip().lower() in {"none", "null"}
+        )
+        merged[privilege.casefold()] = (privilege, None if is_null else value)
+
+    for privilege, grantees in default.items():
+        key = privilege.casefold()
+        if key in merged:
+            continue  # the model's value (including an explicit NULL drop) wins
+        merged[key] = (
+            privilege,
+            exp.Array(expressions=[exp.convert(g) for g in grantees]),
+        )
+
+    expressions = [
+        exp.Literal.string(privilege).eq(value)
+        for privilege, value in merged.values()
+        if value is not None
+    ]
+    if not expressions:
+        # Every privilege (model-provided and inherited) was explicitly dropped: nothing is
+        # left to manage, so treat this the same as `grants NULL` rather than `grants ()`.
+        return None
+    return exp.Tuple(expressions=expressions)
 
 
 def _list_of_calls_to_exp(value: t.List[t.Tuple[str, t.Dict[str, t.Any]]]) -> exp.Expr:
@@ -3140,6 +3263,14 @@ def render_meta_fields(
                     and value.lower() in CRON_SHORTCUTS
                 ):
                     rendered_dict[key] = value
+                elif field == "grants" and isinstance(value, list):
+                    rendered_grantees = [
+                        rendered_grantee
+                        for grantee in value
+                        if (rendered_grantee := render_field_value(grantee)) is not None
+                    ]
+                    if rendered_grantees:
+                        rendered_dict[key] = rendered_grantees
                 elif (rendered := render_field_value(value)) is not None:
                     rendered_dict[key] = rendered
 
