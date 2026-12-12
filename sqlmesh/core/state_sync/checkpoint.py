@@ -42,6 +42,7 @@ def checkpoint_refresh(
     *,
     force: bool = False,
     report: t.Optional[RefreshReport] = None,
+    full_reason: str = "",
     output_version: t.Optional[t.Callable[[], str]] = None,
 ) -> t.Iterator[t.Mapping[str, TableChanges]]:
     """Yield pinned source decisions and advance only on successful context exit.
@@ -78,8 +79,9 @@ def checkpoint_refresh(
     changes = {}
     for name, column, version in current.sources:
         window = ChangeWindow(name, column, versions.get(name), version)
+        reason = invalid or (full_reason if window.previous != version else "")
         changes[name] = (
-            TableChanges.full(window, invalid) if invalid else sources[name][1].discover(window)
+            TableChanges.full(window, reason) if reason else sources[name][1].discover(window)
         )
     if report:
         report.checkpoint = "PENDING"

@@ -39,7 +39,7 @@ from sqlmesh.core.execution_observation import (
 
 from sqlglot import exp, select
 from sqlglot.optimizer.scope import traverse_scope
-from sqlmesh.core.refresh import RefreshAction, RefreshPlan, RefreshReport
+from sqlmesh.core.refresh import RefreshAction, RefreshPlanner, RefreshReport
 from sqlmesh.core.table_changes import ChangeWindow, DynamicTableSupport, TableChanges
 from sqlglot.executor import execute
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_not_exception_type
@@ -2595,13 +2595,14 @@ class DynamicTableStrategy(FullRefreshStrategy):
             support = DynamicTableSupport(unsupported_reason="SQLMesh views have no snapshot")
         else:
             support = adapter.dynamic_table_support(table_name, tables)
+        planner = RefreshPlanner.for_query(
+            query, model.partitioned_by, report.mode, support, table_name, model.kind.on_unsupported
+        )
         reader = support.reader
         published_version: t.Optional[str] = None
 
-        if support.unsupported_reason:
-            if model.kind.on_unsupported != "FULL":
-                raise SQLMeshError(support.error(table_name))
-            plan = RefreshPlan(RefreshAction.FULL, support.unsupported_reason)
+        if planner.fixed_plan:
+            plan = planner.fixed_plan
         else:
             if reader is None or support.pin is None:
                 raise SQLMeshError("Incomplete dynamic table adapter implementation")
@@ -2623,21 +2624,22 @@ class DynamicTableStrategy(FullRefreshStrategy):
                         self.run.environment,
                         table_name,
                         fingerprint,
-                        {key: ("", reader) for key in tables},
+                        {key: (planner.column, reader) for key in tables},
                         force=is_first_insert,
                         output_version=output_version,
                         report=report,
+                        full_reason=planner.full_reason,
                     )
                 )
             else:
                 changes = {
                     key: TableChanges.full(
-                        ChangeWindow(key, "", None, current_version(key)),
+                        ChangeWindow(key, planner.column, None, current_version(key)),
                         "Direct evaluation without a scheduler checkpoint",
                     )
                     for key in tables
                 }
-            plan = RefreshPlan.from_changes(changes)
+            plan = planner.plan(changes)
 
         report.plan = plan
         report.emit("PLANNED")
@@ -2647,7 +2649,11 @@ class DynamicTableStrategy(FullRefreshStrategy):
             assert support.pin
             for ref in tables[window.table]:
                 ref.replace(support.pin(ref, window.current))
-        self._replace_query_for_model(model, table_name, query, render_kwargs, **kwargs)
+        if plan.action == RefreshAction.INCREMENTAL:
+            assert support.replace_partitions
+            support.replace_partitions(table_name, query, planner.column, set(plan.partitions))
+        else:
+            self._replace_query_for_model(model, table_name, query, render_kwargs, **kwargs)
         report.write_completed = True
         if self.run and plan.windows:
             assert reader

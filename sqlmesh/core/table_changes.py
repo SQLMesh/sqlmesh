@@ -9,6 +9,7 @@ import typing as t
 from dataclasses import dataclass
 from enum import Enum
 
+
 if t.TYPE_CHECKING:
     from sqlglot import exp
 
@@ -19,6 +20,7 @@ class DynamicTableSupport:
 
     reader: t.Optional[TableChangeReader] = None
     pin: t.Optional[t.Callable[[exp.Table, str], exp.Table]] = None
+    replace_partitions: t.Optional[t.Callable[[str, exp.Query, str, t.Set[int]], None]] = None
     unsupported_reason: str = ""
 
     def error(self, target: str) -> str:
@@ -31,6 +33,7 @@ class DynamicTableSupport:
 
 class ChangeKind(Enum):
     UNCHANGED = "unchanged"
+    PARTITIONS = "partitions"
     FULL = "full"
 
 
@@ -54,11 +57,14 @@ class TableChanges:
 
     window: ChangeWindow
     kind: ChangeKind
+    partitions: t.FrozenSet[t.Union[int, str]] = frozenset()
     reason: str = ""
 
     def __post_init__(self) -> None:
         if self.kind == ChangeKind.UNCHANGED and self.window.previous != self.window.current:
             raise ValueError("Only identical versions can be unchanged")
+        if bool(self.partitions) != (self.kind == ChangeKind.PARTITIONS):
+            raise ValueError("A partition refresh requires a nonempty set of partitions")
         if self.kind == ChangeKind.FULL and not self.reason:
             raise ValueError("A full refresh requires a reason")
 
@@ -79,4 +85,8 @@ class TableChangeReader(abc.ABC):
             return TableChanges.full(window, "No previous version")
         if window.previous == window.current:
             return TableChanges(window, ChangeKind.UNCHANGED)
-        return TableChanges.full(window, "Source snapshot changed")
+        return self._discover(window)
+
+    @abc.abstractmethod
+    def _discover(self, window: ChangeWindow) -> TableChanges:
+        """Return all potentially affected partitions or explicitly require a full refresh."""

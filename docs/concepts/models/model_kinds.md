@@ -1527,7 +1527,8 @@ Omit `target_lag` to use the normal model cron schedule.
 
 | Target and inputs | Default (`on_unsupported ERROR`) | `on_unsupported FULL` |
 |---|---|---|
-| Trino with Iceberg inputs | Snapshot checks and replacement on change | Same |
+| Trino with Iceberg tables | Snapshot checks and eligible partition refresh | Same |
+| Trino with unpartitioned Iceberg inputs | Snapshot checks and replacement on change | Same |
 | Trino with a non-Iceberg connector anywhere in the query | Planning error | Rebuild every check |
 | SQLMesh view as an input | Planning error | Rebuild every check |
 | DuckDB or PostgreSQL | Planning error | Rebuild every check |
@@ -1568,9 +1569,14 @@ On Trino with Iceberg, SQLMesh pins each physical Iceberg input to a snapshot. W
 rendered query and output version match the last successful check, both modes skip
 the write. The scheduler still runs audits and records the interval.
 
-- Both `AUTO` and `FULL` rebuild the entire result when a source snapshot changes.
-  The first run, a changed query or a changed target also requires a full rebuild.
-  Metadata access errors fail the run.
+- `AUTO` can replace affected partitions for a single table with one fixed integer
+  identity partition. Declare the same bare key in `partitioned_by` and project it
+  unchanged. For aggregations, include the key in the grouping. A single Trino
+  `MERGE` removes the old rows and inserts the recomputed rows, including when a
+  partition becomes empty. This requires Iceberg row-level write support.
+- Joins, windows, unsupported query shapes, missing history, rollbacks and
+  incomplete change metadata trigger full replacement when a refresh is needed.
+  Metadata access errors fail the run. `FULL` always uses replacement for changes.
 - Embedded models expand into the rendered query. Snapshot-aware queries require
   physical Iceberg tables without pre-existing version clauses.
 - Downstream models follow their own scheduling and update rules. A late correction
@@ -1584,7 +1590,8 @@ run audits. A successful write can still fail a blocking audit.
 
 ```text
 analytics.daily_revenue · AUTO · SKIPPED · Inputs and target match checkpoint · SUCCEEDED · checkpoint UNCHANGED
-analytics.customer_totals · AUTO · FULL · Source snapshot changed · FAILED · checkpoint NOT_CONFIRMED
+analytics.daily_revenue · AUTO · INCREMENTAL (3 partitions) · Query preserves the changed identity partitions · SUCCEEDED · checkpoint ADVANCED
+analytics.customer_totals · AUTO · FULL · Join may affect other partitions · FAILED · checkpoint NOT_CONFIRMED
 ```
 
 For details, enable INFO logging for `sqlmesh.core.refresh`. Each `DYNAMIC_TABLE`
@@ -1596,7 +1603,8 @@ A failure before planning completes has no decision. Failures log at WARNING.
 - `model`, `target`, `environment`, `mode`, `decision` and `reason` explain the choice.
 - `sources` lists previous and current versions for pinned inputs. A missing previous
   version means there was no recorded version for that input. Unpinned fallback
-  has no source versions.
+  has no source versions. `partition_count` is the number selected for replacement
+  and is null for other actions. Reporting does not scan the table for a total.
 - `write_completed` means the write call returned successfully. Check `outcome`,
   `error_type` and `checkpoint` before treating the result as successful.
   `ADVANCED` confirms a checkpoint update, `UNCHANGED` retains the previous state,

@@ -6,16 +6,22 @@ import pytest
 from sqlmesh.core.engine_adapter import create_engine_adapter
 from sqlmesh.core.state_sync import CachingStateSync, EngineAdapterStateSync
 from sqlmesh.core.state_sync.checkpoint import RefreshCheckpoint, checkpoint_refresh
-from sqlmesh.core.table_changes import ChangeKind, TableChangeReader
+from sqlmesh.core.table_changes import ChangeKind, ChangeWindow, TableChangeReader, TableChanges
 from sqlmesh.utils.errors import SQLMeshError
 
 
 class Reader(TableChangeReader):
     def __init__(self):
         self.versions = {"db.a": "a1", "db.b": "b1"}
+        self.expired = False
 
     def current_version(self, table: str) -> str:
         return self.versions[table]
+
+    def _discover(self, window: ChangeWindow) -> TableChanges:
+        if self.expired:
+            return TableChanges.full(window, "Expired snapshot")
+        return TableChanges(window, ChangeKind.PARTITIONS, frozenset({42}))
 
 
 def open_state(path):
@@ -51,10 +57,11 @@ def test_refresh_restart_and_retry(tmp_path):
         assert sync.get_refresh_checkpoint("other") is None
         with pytest.raises(RuntimeError, match="audit"):
             with checkpoint_refresh(sync, "prod", "target", "v1", sources) as changes:
-                assert changes["db.a"].kind == ChangeKind.FULL
+                assert changes["db.a"].partitions == {42}
                 assert changes["db.b"].kind == ChangeKind.UNCHANGED
                 raise RuntimeError("audit failed")
         assert sync.get_refresh_checkpoint("target") == original
+        reader.expired = True
         with checkpoint_refresh(sync, "prod", "target", "v1", sources) as changes:
             assert changes["db.a"].kind == ChangeKind.FULL
             assert changes["db.a"].window.previous == "a1"
@@ -217,7 +224,7 @@ def test_alternating_environments_share_physical_checkpoint(state):
 
     reader.versions["db.a"] = "a2"
     with refresh("dev") as changes:
-        assert changes["db.a"].kind == ChangeKind.FULL
+        assert changes["db.a"].partitions == {42}
         output = "out2"
     with refresh("prod") as changes:
         assert changes["db.a"].kind == ChangeKind.UNCHANGED

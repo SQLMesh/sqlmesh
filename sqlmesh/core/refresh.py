@@ -12,8 +12,9 @@ from dataclasses import dataclass, field
 from enum import Enum
 from uuid import uuid4
 
+from sqlglot import exp
 
-from sqlmesh.core.table_changes import ChangeKind, ChangeWindow, TableChanges
+from sqlmesh.core.table_changes import ChangeKind, ChangeWindow, DynamicTableSupport, TableChanges
 from sqlmesh.utils.errors import SQLMeshError
 
 logger = logging.getLogger(__name__)
@@ -21,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 class RefreshAction(str, Enum):
     SKIPPED = "SKIPPED"
+    INCREMENTAL = "INCREMENTAL"
     FULL = "FULL"
 
 
@@ -29,16 +31,72 @@ class RefreshPlan:
     action: RefreshAction
     reason: str
     windows: t.Tuple[ChangeWindow, ...] = ()
+    partitions: t.FrozenSet[int] = frozenset()
+
+
+@dataclass(frozen=True)
+class RefreshPlanner:
+    """Select discovery granularity first, then decide from the resulting evidence."""
+
+    column: str
+    full_reason: str
+    fixed_plan: t.Optional[RefreshPlan] = None
 
     @classmethod
-    def from_changes(cls, changes: t.Mapping[str, TableChanges]) -> RefreshPlan:
+    def for_query(
+        cls,
+        query: exp.Query,
+        partitioned_by: t.List[exp.Expr],
+        mode: str,
+        support: DynamicTableSupport,
+        target: str,
+        on_unsupported: str,
+    ) -> RefreshPlanner:
+        if support.unsupported_reason:
+            if on_unsupported != "FULL":
+                raise SQLMeshError(support.error(target))
+            return cls("", "", RefreshPlan(RefreshAction.FULL, support.unsupported_reason))
+        if mode == "FULL":
+            return cls("", "Model requests FULL on change")
+        if not support.replace_partitions:
+            return cls("", "Adapter cannot replace individual partitions")
+        if query.find(exp.Join):
+            return cls("", "Join may affect other partitions")
+        if query.find(exp.Window):
+            return cls("", "Window may span multiple partitions")
+        if not partitioned_by:
+            return cls("", "No output partition key declared")
+        column = _dynamic_partition_key(query, partitioned_by)
+        return cls(column, "" if column else "Query does not preserve a single partition key")
+
+    def plan(self, changes: t.Mapping[str, TableChanges]) -> RefreshPlan:
+        if self.fixed_plan:
+            return self.fixed_plan
         if not changes:
             raise SQLMeshError("Snapshot refresh requires source evidence")
         windows = tuple(change.window for change in changes.values())
+        if all(change.kind == ChangeKind.UNCHANGED for change in changes.values()):
+            return RefreshPlan(RefreshAction.SKIPPED, "Inputs and target match checkpoint", windows)
         for change in changes.values():
             if change.kind == ChangeKind.FULL:
-                return cls(RefreshAction.FULL, change.reason, windows)
-        return cls(RefreshAction.SKIPPED, "Inputs and target match checkpoint", windows)
+                return RefreshPlan(RefreshAction.FULL, change.reason, windows)
+        if self.full_reason:
+            return RefreshPlan(RefreshAction.FULL, self.full_reason, windows)
+        if len(changes) == 1:
+            change = next(iter(changes.values()))
+            if (
+                self.column
+                and self.column == change.window.partition_column
+                and change.kind == ChangeKind.PARTITIONS
+                and all(type(key) is int for key in change.partitions)
+            ):
+                return RefreshPlan(
+                    RefreshAction.INCREMENTAL,
+                    "Query preserves the changed identity partitions",
+                    windows,
+                    frozenset(int(key) for key in change.partitions),
+                )
+        return RefreshPlan(RefreshAction.FULL, "Cannot isolate affected partitions", windows)
 
 
 @dataclass
@@ -63,11 +121,12 @@ class RefreshReport:
             mode=self.mode,
             decision=plan.action.value if plan else None,
             reason=plan.reason if plan else "Planning failed",
-            sources=(
-                [dict(table=w.table, previous=w.previous, current=w.current) for w in plan.windows]
-                if plan
-                else []
-            ),
+            sources=[
+                dict(table=w.table, previous=w.previous, current=w.current) for w in plan.windows
+            ]
+            if plan
+            else [],
+            partition_count=len(plan.partitions) if plan and plan.partitions else None,
             outcome=outcome,
             write_completed=self.write_completed,
             checkpoint=self.checkpoint,
@@ -81,9 +140,10 @@ class RefreshReport:
         )
 
         if self.notify and plan and outcome != "PLANNED":
+            count = f" ({len(plan.partitions)} partitions)" if plan.partitions else ""
             try:
                 self.notify(
-                    f"{self.model} · {self.mode} · {plan.action.value} · {plan.reason} "
+                    f"{self.model} · {self.mode} · {plan.action.value}{count} · {plan.reason} "
                     f"· {outcome} · checkpoint {self.checkpoint}"
                 )
             except Exception:
@@ -102,3 +162,46 @@ class RefreshReport:
             raise
         else:
             self.emit("SUCCEEDED")
+
+
+def _dynamic_partition_key(query: exp.Query, partitioned_by: t.List[exp.Expr]) -> str:
+    """Only push filters into a single scan preserving a bare partition key."""
+    if len(partitioned_by) != 1 or not isinstance(partitioned_by[0], exp.Column):
+        return ""
+    key = partitioned_by[0].name
+    if not isinstance(query, exp.Select) or any(
+        value and arg not in {"expressions", "from_", "where", "group", "having", "distinct"}
+        for arg, value in query.args.items()
+    ):
+        return ""
+    source = query.args.get("from_")
+    if not source or not isinstance(source.this, exp.Table) or source.this.alias_column_names:
+        return ""
+    if (
+        query.find(exp.Window, exp.Subquery, exp.TableSample, exp.Unnest)
+        or len(list(query.find_all(exp.Select))) != 1
+    ):
+        return ""
+    if query.args.get("distinct") and query.args["distinct"].args.get("on"):
+        return ""
+    group = query.args.get("group")
+    if group and (
+        any(v for k, v in group.args.items() if k != "expressions")
+        or not any(isinstance(expr, exp.Column) and expr.name == key for expr in group.expressions)
+    ):
+        return ""
+    if not group and query.find(exp.AggFunc):
+        return ""
+    names = [expr.output_name for expr in query.selects]
+    if not all(names) or "*" in names or len(set(names)) != len(names):
+        return ""
+    return (
+        key
+        if any(
+            expr.output_name == key
+            and isinstance(expr.unalias(), exp.Column)
+            and expr.unalias().name == key
+            for expr in query.selects
+        )
+        else ""
+    )

@@ -9,9 +9,59 @@ from sqlglot import exp, parse_one
 
 from sqlmesh.core.engine_adapter import TrinoEngineAdapter
 from sqlmesh.core.model import DynamicTableKind
+from sqlmesh.core.refresh import RefreshAction, RefreshPlanner
 from sqlmesh.core.snapshot.evaluator import DynamicTableStrategy
 from sqlmesh.core.state_sync.checkpoint import RefreshRun
-from sqlmesh.core.table_changes import ChangeKind, TableChanges
+from sqlmesh.core.table_changes import ChangeKind, ChangeWindow, DynamicTableSupport, TableChanges
+
+
+def planner(sql="SELECT day_id FROM db.src", mode="AUTO"):
+    return RefreshPlanner.for_query(
+        parse_one(sql),
+        [exp.column("day_id")],
+        mode,
+        DynamicTableSupport(replace_partitions=Mock()),
+        "db.out",
+        "ERROR",
+    )
+
+
+@pytest.mark.parametrize(
+    "sql,mode,reason",
+    [
+        ("SELECT day_id FROM db.src", "FULL", "requests FULL"),
+        ("SELECT day_id FROM db.src JOIN db.b USING (day_id)", "AUTO", "Join"),
+        ("SELECT day_id, sum(v) OVER () AS total FROM db.src", "AUTO", "Window"),
+        ("SELECT day_id FROM db.src LIMIT 1", "AUTO", "preserve"),
+    ],
+)
+def test_conservative_plan(sql, mode, reason):
+    p = planner(sql, mode)
+    before = ChangeWindow("db.src", "day_id", "1", "1")
+    assert (
+        p.plan({"db.src": TableChanges(before, ChangeKind.UNCHANGED)}).action
+        == RefreshAction.SKIPPED
+    )
+    after = ChangeWindow("db.src", "day_id", "1", "2")
+    change = TableChanges(after, ChangeKind.PARTITIONS, frozenset({42}))
+    result = p.plan({"db.src": change})
+    assert result.action == RefreshAction.FULL and reason in result.reason
+    assert result.windows == (after,) and not result.partitions
+
+
+def test_partition_evidence_and_expired_history():
+    window = ChangeWindow("db.src", "day_id", "1", "2")
+    changes = {"db.src": TableChanges(window, ChangeKind.PARTITIONS, frozenset({2, 4}))}
+    result = planner().plan(changes)
+    assert result.action == RefreshAction.INCREMENTAL
+    assert result.partitions == {2, 4}
+    changes["db.other"] = TableChanges.full(
+        ChangeWindow("db.other", "day_id", "3", "5"), "Previous snapshot expired"
+    )
+    result = planner().plan(changes)
+    assert result.action == RefreshAction.FULL
+    assert result.reason == "Previous snapshot expired"
+    assert len(result.windows) == 2
 
 
 def test_refresh_events_follow_write_and_checkpoint(caplog):
@@ -24,9 +74,10 @@ def test_refresh_events_follow_write_and_checkpoint(caplog):
     reader.discover.side_effect = lambda w: (
         TableChanges(w, ChangeKind.UNCHANGED)
         if w.previous == w.current
-        else TableChanges.full(w, "Source snapshot changed")
+        else TableChanges(w, ChangeKind.PARTITIONS, frozenset({7, 8}))
     )
     adapter.iceberg_change_reader = Mock(return_value=reader)
+    adapter.replace_iceberg_partitions = Mock()
     strategy = DynamicTableStrategy(adapter)
     strategy._replace_query_for_model = Mock()
     model = Mock(kind=DynamicTableKind(), partitioned_by=[exp.column("day_id")])
@@ -66,14 +117,14 @@ def test_refresh_events_follow_write_and_checkpoint(caplog):
     end = events()[-1]
     assert end["outcome"] == "FAILED" and end["write_completed"]
     assert end["checkpoint"] == "NOT_CONFIRMED"
-    assert end["decision"] == "FULL"
+    assert end["partition_count"] == 2 and end["decision"] == "INCREMENTAL"
     assert end["sources"] == [dict(table='"db"."src"', previous="1", current="2")]
     assert "FAILED" in notices[-1]
-    strategy._replace_query_for_model.side_effect = RuntimeError("replace")
+    adapter.replace_iceberg_partitions.side_effect = RuntimeError("merge")
     with pytest.raises(RuntimeError):
         run()
     assert not events()[-1]["write_completed"]
-    strategy._replace_query_for_model.side_effect = None
+    adapter.replace_iceberg_partitions.side_effect = None
     state.update_refresh_checkpoint.side_effect = RuntimeError("state")
     with pytest.raises(RuntimeError):
         run()

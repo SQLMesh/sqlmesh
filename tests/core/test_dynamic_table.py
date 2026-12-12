@@ -12,9 +12,39 @@ from sqlglot import exp, parse_one
 from sqlmesh.core.engine_adapter import TrinoEngineAdapter
 from sqlmesh.core.model import DynamicTableKind
 from sqlmesh.core.snapshot.evaluator import DynamicTableStrategy
+from sqlmesh.core.refresh import _dynamic_partition_key
 from sqlmesh.core.state_sync.checkpoint import RefreshCheckpoint, RefreshRun
 from sqlmesh.core.table_changes import ChangeKind, TableChanges
 from sqlmesh.utils.errors import SQLMeshError
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT day_id, sum(v) AS total FROM db.t GROUP BY day_id",
+        "SELECT t.day_id AS day_id, v FROM db.t AS t WHERE v > 0",
+    ],
+)
+def test_partition_local(sql):
+    assert _dynamic_partition_key(parse_one(sql), [exp.column("day_id")]) == "day_id"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT day_id, row_number() OVER (ORDER BY v) AS n FROM db.t",
+        "SELECT day_id FROM db.t LIMIT 1",
+        "SELECT day_id FROM db.t WHERE v IN (SELECT v FROM db.other)",
+        "SELECT day_id FROM db.t JOIN db.x USING (v)",
+        "SELECT day_id + 1 AS day_id FROM db.t",
+        "SELECT v AS day_id FROM db.t",
+        "SELECT day_id FROM db.t GROUP BY ROLLUP(day_id)",
+        "SELECT * FROM db.t",
+        "SELECT day_id FROM db.t UNION ALL SELECT day_id FROM db.x",
+    ],
+)
+def test_unsafe_partition_pushdown(sql):
+    assert not _dynamic_partition_key(parse_one(sql), [exp.column("day_id")])
 
 
 @pytest.mark.parametrize("mode", ["AUTO", "FULL"])
@@ -28,10 +58,13 @@ def test_scheduled_refresh(mode):
     def discover(window):
         if window.previous == window.current:
             return TableChanges(window, ChangeKind.UNCHANGED)
-        return TableChanges.full(window, "Source snapshot changed")
+        if not window.previous or not window.partition_column:
+            return TableChanges.full(window, "Initial or full")
+        return TableChanges(window, ChangeKind.PARTITIONS, frozenset({4}))
 
     reader.discover.side_effect = discover
     adapter.iceberg_change_reader = Mock(return_value=reader)
+    adapter.replace_iceberg_partitions = Mock()
     strategy = DynamicTableStrategy(adapter)
     strategy._replace_query_for_model = Mock()
     model = Mock(kind=DynamicTableKind(refresh_mode=mode), partitioned_by=[exp.column("day_id")])
@@ -67,7 +100,8 @@ def test_scheduled_refresh(mode):
         evaluate(fail=True)
     state.update_refresh_checkpoint.assert_not_called()
     evaluate()
-    assert strategy._replace_query_for_model.call_count == 3
+    assert strategy._replace_query_for_model.call_count == (1 if mode == "AUTO" else 3)
+    assert adapter.replace_iceberg_partitions.call_count == (2 if mode == "AUTO" else 0)
 
     heads['"db"."t"'] = "102"
     with pytest.raises(SQLMeshError, match="target changed"):
