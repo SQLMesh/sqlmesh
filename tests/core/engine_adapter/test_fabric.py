@@ -1074,6 +1074,19 @@ def test_concat_columns_uses_varchar_max(adapter: FabricEngineAdapter):
     )
 
 
+def test_create_catalog_uses_raw_warehouse_name(
+    adapter: FabricEngineAdapter, fabric_http_client: FabricHttpClient
+) -> None:
+    adapter._connection_pool.set_attribute("api_client", fabric_http_client)
+    session = fabric_http_client.session
+    session.post.return_value.status_code = 201
+
+    adapter.create_catalog(exp.to_identifier("sales-west__dev", quoted=True))
+
+    session.post.assert_called_once()
+    assert session.post.call_args.kwargs["json"]["displayName"] == "sales-west__dev"
+
+
 def test_create_warehouse_already_exists_is_noop(
     fabric_http_client: FabricHttpClient, mocker: MockerFixture
 ) -> None:
@@ -1577,6 +1590,29 @@ def _delete_response(mocker: MockerFixture, status_code: int) -> t.Any:
     if status_code >= 400:
         resp.raise_for_status.side_effect = requests.HTTPError(response=resp)
     return resp
+
+
+def test_drop_catalog_uses_raw_warehouse_name(
+    adapter: FabricEngineAdapter, fabric_http_client: FabricHttpClient, mocker: MockerFixture
+) -> None:
+    warehouse_name = "sales-west__dev"
+    pool = adapter._connection_pool
+    adapter.set_current_catalog(warehouse_name)
+    pool.get()
+    adapter.set_current_catalog(None)
+    assert adapter._connected_catalog == warehouse_name
+
+    pool.set_attribute("api_client", fabric_http_client)
+    session = fabric_http_client.session
+    session.get.return_value = _warehouses_response(
+        mocker, (f"[{warehouse_name}]", "bracketed-id"), (warehouse_name, "dev-id")
+    )
+    session.delete.return_value = _delete_response(mocker, 200)
+
+    adapter.drop_catalog(exp.to_identifier(warehouse_name, quoted=True))
+
+    session.delete.assert_called_once_with(fabric_http_client._endpoint_url("warehouses/dev-id"))
+    assert adapter._connected_catalog is None
 
 
 def test_delete_warehouse_tries_every_id_with_the_name(
