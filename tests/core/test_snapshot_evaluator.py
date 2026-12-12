@@ -1861,6 +1861,50 @@ def test_migrate_snapshot_data_object_type_mismatch(
     )
 
 
+def test_migrate_existing_table_skips_transaction_for_nontransactional_alter(
+    mocker: MockerFixture,
+    make_snapshot,
+    make_mocked_engine_adapter,
+):
+    model = SqlModel(
+        name="test_schema.test_model",
+        kind=FullKind(),
+        storage_format="parquet",
+        query=parse_one("SELECT c, a FROM tbl"),
+    )
+    snapshot = make_snapshot(model, version="1")
+    snapshot.change_category = SnapshotChangeCategory.BREAKING
+    snapshot.forward_only = True
+    snapshot.previous_versions = snapshot.all_versions
+
+    adapter = make_mocked_engine_adapter(EngineAdapter)
+    adapter.with_settings = lambda **kwargs: adapter  # type: ignore
+    adapter.SUPPORTS_TRANSACTIONAL_ALTER_TABLE = False
+    mocker.patch.object(
+        adapter,
+        "columns",
+        return_value={
+            "c": exp.DataType.build("int"),
+            "a": exp.DataType.build("int"),
+        },
+    )
+    mocker.patch(
+        "sqlmesh.core.engine_adapter.base.EngineAdapter.get_data_objects",
+        return_value=[
+            DataObject(
+                schema="sqlmesh__test_schema",
+                name=f"test_schema__test_model__{snapshot.version}",
+                type=DataObjectType.TABLE,
+            )
+        ],
+    )
+    transaction = mocker.patch.object(adapter, "transaction", wraps=adapter.transaction)
+
+    SnapshotEvaluator(adapter).migrate([snapshot], {})
+
+    assert any(call.kwargs.get("condition") is False for call in transaction.call_args_list)
+
+
 def test_evaluate_creation_duckdb(
     snapshot: Snapshot,
     duck_conn,

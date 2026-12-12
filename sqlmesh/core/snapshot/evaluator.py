@@ -1182,16 +1182,22 @@ class SnapshotEvaluator:
             snapshot=snapshot, render_kwargs={**render_kwargs, "inside_transaction": False}
         )
 
+        table_exists = target_data_object is not None
+        if adapter.drop_data_object_on_type_mismatch(
+            target_data_object, _snapshot_to_data_object_type(snapshot)
+        ):
+            table_exists = False
+
+        # Some engines (e.g. Redshift) cannot run ALTER TABLE ... ALTER COLUMN inside a
+        # transaction. For existing tables the migration may issue such an ALTER, so it
+        # must be coordinated before the caller opens a transaction.
         with (
-            adapter.transaction(catalog=exp.to_table(target_table_name).catalog or None),
+            adapter.transaction(
+                condition=not (table_exists and not adapter.SUPPORTS_TRANSACTIONAL_ALTER_TABLE),
+                catalog=exp.to_table(target_table_name).catalog or None,
+            ),
             adapter.session(snapshot.model.render_session_properties(**render_kwargs)),
         ):
-            table_exists = target_data_object is not None
-            if adapter.drop_data_object_on_type_mismatch(
-                target_data_object, _snapshot_to_data_object_type(snapshot)
-            ):
-                table_exists = False
-
             rendered_physical_properties = snapshot.model.render_physical_properties(
                 **render_kwargs
             )
