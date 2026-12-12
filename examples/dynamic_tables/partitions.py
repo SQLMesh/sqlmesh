@@ -12,6 +12,7 @@ from pathlib import Path
 
 import requests
 from sqlmesh import Context
+from sqlmesh.core.engine_adapter import TrinoEngineAdapter
 
 if t.TYPE_CHECKING or __package__:
     from examples.dynamic_tables.demo import ROOT, START, connect
@@ -75,6 +76,7 @@ def measure(
     outputs = {}
     for n in names:
         table = ctx.table_name(schema + "." + n, prod=True)
+        assert isinstance(ctx.engine_adapter, TrinoEngineAdapter)
         outputs[n] = ctx.engine_adapter.iceberg_change_reader().current_version(table)
     changed = sorted(n for n in names if outputs[n] != previous.get(n))
     merges = sum("MERGE INTO" in q.upper() for _, q in queries)

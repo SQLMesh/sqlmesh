@@ -8,6 +8,7 @@ from datetime import timedelta
 from pathlib import Path
 
 from sqlmesh import Context
+from sqlmesh.core.engine_adapter import TrinoEngineAdapter
 from sqlmesh.core.state_sync.checkpoint import RefreshCheckpoint
 
 if t.TYPE_CHECKING or __package__:
@@ -39,6 +40,7 @@ def trial(path: Path, cursor: t.Any) -> t.Dict[str, t.Any]:
     try:
         ctx.plan("prod", execution_time=START, auto_apply=True, no_prompts=True)
         target = ctx.table_name(name, prod=True)
+        assert isinstance(ctx.engine_adapter, TrinoEngineAdapter)
         reader = ctx.engine_adapter.iceberg_change_reader()
 
         def checkpoint() -> t.Optional[RefreshCheckpoint]:
