@@ -6,7 +6,8 @@ import typing as t
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 
-from sqlmesh.core.table_changes import ChangeWindow, TableChangeReader, TableChanges
+from sqlmesh.core.table_changes import ChangeKind, ChangeWindow, TableChangeReader, TableChanges
+from sqlmesh.utils.errors import SQLMeshError
 
 if t.TYPE_CHECKING:
     from sqlmesh.core.state_sync.base import StateSync
@@ -65,11 +66,19 @@ def checkpoint_refresh(
         == [(name, column) for name, column, _ in current.sources]
     ):
         versions = {name: version for name, _, version in previous.sources}
-    yield {
+    changes = {
         name: sources[name][1].discover(ChangeWindow(name, column, versions.get(name), version))
         for name, column, version in current.sources
     }
+    yield changes
     if output_version:
-        current = RefreshCheckpoint(fingerprint, current.sources, output_version())
+        version = output_version()
+        if (
+            previous
+            and all(change.kind == ChangeKind.UNCHANGED for change in changes.values())
+            and previous.output_version != version
+        ):
+            raise SQLMeshError(f"Refresh target changed during evaluation of {target}")
+        current = RefreshCheckpoint(fingerprint, current.sources, version)
     if previous != current:
         state_sync.update_refresh_checkpoint(environment, target, previous, current)

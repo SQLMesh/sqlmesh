@@ -484,9 +484,7 @@ class EngineAdapter:
             else self.DEFAULT_CATALOG_TYPE
         )
 
-    def dynamic_table_support(
-        self, target: str, sources: t.Iterable[str]
-    ) -> DynamicTableSupport:
+    def dynamic_table_support(self, target: str, sources: t.Iterable[str]) -> DynamicTableSupport:
         """Check the whole query before reading version metadata for any input."""
         return DynamicTableSupport(
             unsupported_reason=f"{self.dialect} has no dynamic refresh implementation"

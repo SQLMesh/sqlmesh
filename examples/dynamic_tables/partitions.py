@@ -1,30 +1,43 @@
 """Compare sparse changes at equal row counts and different partition fan-outs."""
 
 import json
+import typing as t
 import re
 import time
 import secrets
 import tempfile
 from contextlib import ExitStack
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import requests
 from sqlmesh import Context
 
-from demo import ROOT, START, connect
+if t.TYPE_CHECKING or __package__:
+    from examples.dynamic_tables.demo import ROOT, START, connect
+else:
+    from demo import ROOT, START, connect
 
 SIZE = {unit: 1024**i for i, unit in enumerate(("B", "kB", "MB", "GB", "TB"))}
 
 
-def parse(value, units):
+def parse(value: str, units: t.Mapping[str, int]) -> float:
     match = re.fullmatch(r"([0-9.]+)([A-Za-z]+)", value)
     if not match:
         raise ValueError(value)
     return float(match[1]) * units[match[2]]
 
 
-def measure(sql, ctx, schema, clock, event, previous, names, raw):
+def measure(
+    sql: t.Callable[..., t.List[t.Any]],
+    ctx: Context,
+    schema: str,
+    clock: datetime,
+    event: str,
+    previous: t.Dict[str, str],
+    names: t.Tuple[str, ...],
+    raw: str,
+) -> t.Dict[str, t.Any]:
     marker = sql("SELECT current_timestamp")[0][0]
     start = time.monotonic()
     if event == "plan":
@@ -73,7 +86,7 @@ def measure(sql, ctx, schema, clock, event, previous, names, raw):
     )
 
 
-def model(stack, raw, kind):
+def model(stack: ExitStack, raw: str, kind: str) -> t.Tuple[str, str, Context, t.Dict[str, str]]:
     schema = "arm_" + secrets.token_hex(4)
     path = Path(stack.enter_context(tempfile.TemporaryDirectory()))
     (path / "models").mkdir()
@@ -89,7 +102,7 @@ def model(stack, raw, kind):
     return kind, schema, ctx, {}
 
 
-def seed_orders(sql):
+def seed_orders(sql: t.Callable[[str], t.List[t.Any]]) -> str:
     source = "days_" + secrets.token_hex(4)
     raw = source + ".orders"
     print("Creating", raw, flush=True)
@@ -99,7 +112,7 @@ def seed_orders(sql):
     for start in range(0, 400, 50):
         sql(f"""INSERT INTO {raw}
              SELECT d, n, mod(CAST(n AS bigint)*7919+d*37,100003)
-             FROM UNNEST(sequence({start},{start+49})) AS days(d)
+             FROM UNNEST(sequence({start},{start + 49})) AS days(d)
              CROSS JOIN UNNEST(sequence(0,4)) AS batches(b)
              CROSS JOIN UNNEST(sequence(1,5000)) AS ids(k)
              CROSS JOIN LATERAL (SELECT b*5000+k AS n)""")
@@ -110,23 +123,23 @@ def seed_orders(sql):
     return raw
 
 
-def main():
+def main() -> None:
     with ExitStack() as stack:
         cursor = stack.enter_context(connect()).cursor()
 
-        def sql(query, params=None):
+        def sql(query: str, params: t.Optional[t.List[t.Any]] = None) -> t.List[t.Any]:
             return cursor.execute(query, params).fetchall()
 
         raw = seed_orders(sql)
         arms = [model(stack, raw, k) for k in ("DYNAMIC_TABLE", "FULL")]
-        baseline = {}
+        baseline: t.Dict[int, int] = {}
         records = []
         for i, width in enumerate([0, 0, 1, 10, 80, 80, 10, 1]):
             event = "plan" if not i else "quiet" if not width else "update"
             touched = [j * 400 // width for j in range(width)]
             if width:
                 where = "day_id IN (" + ",".join(map(str, touched)) + ")"
-                sql(f"UPDATE {raw} SET cents=cents+1 WHERE {where} AND order_id <= {80//width}")
+                sql(f"UPDATE {raw} SET cents=cents+1 WHERE {where} AND order_id <= {80 // width}")
                 if cursor.rowcount != 80:
                     raise AssertionError(cursor.rowcount)
             pair = []

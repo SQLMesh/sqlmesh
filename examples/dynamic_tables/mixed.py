@@ -1,14 +1,18 @@
 """Exercise SQLMesh model boundaries against real Iceberg snapshots."""
 
 import json
+import typing as t
 import secrets
 import tempfile
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from sqlmesh import Context
 
-from demo import ROOT, START, connect
+if t.TYPE_CHECKING or __package__:
+    from examples.dynamic_tables.demo import ROOT, START, connect
+else:
+    from demo import ROOT, START, connect
 
 DYNAMIC = "DYNAMIC_TABLE"
 MODELS = {
@@ -26,7 +30,7 @@ MODELS = {
 }
 
 
-def project(path, schema, models=MODELS):
+def project(path: Path, schema: str, models: t.Mapping[str, t.Tuple[str, str]] = MODELS) -> Context:
     (path / "models").mkdir()
     (path / "config.yaml").write_text(
         (ROOT / "config.yaml").read_text().replace("demo_run", schema)
@@ -44,7 +48,14 @@ def project(path, schema, models=MODELS):
     return Context(paths=path)
 
 
-def check(i, clock, results, snapshots, changed, ends):
+def check(
+    i: int,
+    clock: datetime,
+    results: t.Dict[str, t.Any],
+    snapshots: t.Dict[str, str],
+    changed: t.List[str],
+    ends: t.Dict[str, int],
+) -> None:
     if (
         None in snapshots.values()
         or len(ends) != len(results)
@@ -52,8 +63,15 @@ def check(i, clock, results, snapshots, changed, ends):
     ):
         raise AssertionError((ends, snapshots))
     if i == 1:
-        expected = {"full_copy", "by_key", "by_date", "after_full", "after_key", "after_date"}
-        if set(changed) != expected:
+        expected_changes = {
+            "full_copy",
+            "by_key",
+            "by_date",
+            "after_full",
+            "after_key",
+            "after_date",
+        }
+        if set(changed) != expected_changes:
             raise AssertionError(changed)
     current = [[[1, 100]], [[1, 100]], [[1, 150], [2, 200]], [[2, 200]]][i]
     for name, rows in results.items():
@@ -66,7 +84,7 @@ def check(i, clock, results, snapshots, changed, ends):
             raise AssertionError((name, rows, expected))
 
 
-def view_probe(path, cursor):
+def view_probe(path: Path, cursor: t.Any) -> t.Dict[str, t.Any]:
     # A Trino view cannot supply Iceberg snapshot metadata.
     schema = "viewprobe_" + secrets.token_hex(4)
     cursor.execute(f"CREATE SCHEMA {schema}").fetchall()
@@ -103,10 +121,10 @@ def view_probe(path, cursor):
         ctx.close()
 
 
-def trial(path, cursor):
+def trial(path: Path, cursor: t.Any) -> t.List[t.Dict[str, t.Any]]:
     schema = "mixed_" + secrets.token_hex(4)
 
-    def sql(q):
+    def sql(q: str) -> t.List[t.Any]:
         return cursor.execute(q).fetchall()
 
     raw = f"{schema}.raw_orders"
@@ -114,7 +132,7 @@ def trial(path, cursor):
     sql(f"CREATE TABLE {raw} AS SELECT 1 AS order_id, DATE '2025-01-01' AS ds, 100 AS cents")
     ctx = project(path, schema)
     report = []
-    previous = {}
+    previous: t.Dict[str, str] = {}
     try:
         for i, event in enumerate(["plan", "quiet", "late update and new order", "delete"]):
             clock = START + timedelta(days=i)

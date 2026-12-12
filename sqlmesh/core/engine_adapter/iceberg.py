@@ -48,7 +48,7 @@ def _identity(ddl: str, column: str) -> bool:
         and prop.args.get("value") == exp.Array(expressions=[exp.Literal.string(column)])
         for prop in properties.expressions
     ) and any(
-        field.name == column and field.kind.is_type("INT", "BIGINT")
+        field.name == column and field.kind is not None and field.kind.is_type("INT", "BIGINT")
         for field in create.this.expressions
         if isinstance(field, exp.ColumnDef)
     )

@@ -66,10 +66,12 @@ def test_scheduled_refresh(mode):
     state.get_refresh_checkpoint.return_value = None
     query = parse_one("SELECT a.day_id FROM db.t AS a")
 
-    def evaluate(fail=False):
+    def evaluate(fail=False, concurrent_write=False):
         with ExitStack() as stack:
             strategy.run = RefreshRun(state, "prod", stack)
             strategy.insert("db.out", query, model, False, {})
+            if concurrent_write:
+                heads["db.out"] = "other-writer"
             if fail:
                 raise SQLMeshError("blocking audit")
         if state.update_refresh_checkpoint.called:
@@ -93,6 +95,14 @@ def test_scheduled_refresh(mode):
     evaluate()
     assert strategy._replace_query_for_model.call_count == (1 if mode == "AUTO" else 3)
     assert adapter.replace_iceberg_partitions.call_count == (2 if mode == "AUTO" else 0)
+
+    heads['"db"."t"'] = "102"
+    with pytest.raises(SQLMeshError, match="target changed"):
+        evaluate(concurrent_write=True)
+    state.update_refresh_checkpoint.assert_not_called()
+    strategy._replace_query_for_model.reset_mock()
+    evaluate()
+    strategy._replace_query_for_model.assert_called_once()
 
 
 def test_view_input_requires_explicit_fallback():

@@ -2622,9 +2622,9 @@ class DynamicTableStrategy(FullRefreshStrategy):
         if support.native_refresh:
             support.native_refresh(table_name, query)
             return
-        reader = support.reader
-        if reader is None or support.pin is None:
+        if support.reader is None or support.pin is None:
             raise SQLMeshError("Incomplete dynamic table adapter implementation")
+        reader = support.reader
         column = (
             _dynamic_partition_key(query, model.partitioned_by)
             if model.kind.refresh_mode == "AUTO" and support.replace_partitions
@@ -2632,6 +2632,14 @@ class DynamicTableStrategy(FullRefreshStrategy):
         )
         partitions: t.Set[int] = set()
         fingerprint = hashlib.sha256(query.sql(dialect=adapter.dialect).encode()).hexdigest()
+        published_version: t.Optional[str] = None
+
+        def output_version() -> str:
+            version = reader.current_version(table_name)
+            if published_version is not None and version != published_version:
+                raise SQLMeshError(f"Refresh target changed during evaluation of {table_name}")
+            return version
+
         if self.run:
             changes = self.run.stack.enter_context(
                 checkpoint_refresh(
@@ -2641,7 +2649,7 @@ class DynamicTableStrategy(FullRefreshStrategy):
                     fingerprint,
                     {key: (column, reader) for key in tables},
                     force=is_first_insert,
-                    output_version=lambda: reader.current_version(table_name),
+                    output_version=output_version,
                 )
             )
             if all(change.kind == ChangeKind.UNCHANGED for change in changes.values()):
@@ -2661,8 +2669,11 @@ class DynamicTableStrategy(FullRefreshStrategy):
                 ref.replace(support.pin(ref, versions[key]))
         if partitions and support.replace_partitions:
             support.replace_partitions(table_name, query, column, partitions)
-            return
-        self._replace_query_for_model(model, table_name, query, render_kwargs, **kwargs)
+        else:
+            self._replace_query_for_model(model, table_name, query, render_kwargs, **kwargs)
+        if self.run:
+            # Capture the write before post-statements and blocking audits run.
+            published_version = reader.current_version(table_name)
 
 
 class SeedStrategy(MaterializableStrategy):

@@ -148,9 +148,7 @@ class TrinoEngineAdapter(
         finally:
             self.execute("RESET SESSION AUTHORIZATION")
 
-    def dynamic_table_support(
-        self, target: str, sources: t.Iterable[str]
-    ) -> DynamicTableSupport:
+    def dynamic_table_support(self, target: str, sources: t.Iterable[str]) -> DynamicTableSupport:
         tables = list(sources)
         for name in [target, *tables]:
             table = exp.to_table(name, dialect=self.dialect)

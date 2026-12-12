@@ -1588,7 +1588,9 @@ the write. The scheduler still runs audits and records the interval.
 Migrate SQLMesh state before use. Checkpoints live in `_refresh_checkpoints` and are
 scoped by environment and physical target. A first run after migration from the
 experimental checkpoint-view implementation rebuilds the target. Old checkpoint
-views are ignored. Serialize writers to each physical target. Keep source table
+views are ignored. Serialize writers to each physical target. SQLMesh checks the target
+snapshot again after audits and fails the run if it changed unexpectedly. Avoid
+post-statements that write to the same target. Keep source table
 identity and partition layouts stable and restate after changing them. Avoid volatile
 expressions such as `random()` and `current_timestamp` that can change without a
 source commit.

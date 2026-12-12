@@ -158,3 +158,29 @@ def test_checkpoint_tracks_published_output(state):
         assert changes["db.a"].kind == ChangeKind.FULL
     with refresh(force=True) as changes:
         assert changes["db.a"].kind == ChangeKind.FULL
+
+
+def test_quiet_run_does_not_adopt_an_unrelated_target_version(state):
+    reader = Reader()
+    output = "published"
+
+    def refresh():
+        return checkpoint_refresh(
+            state,
+            "prod",
+            "target",
+            "v1",
+            {"db.a": ("day", reader)},
+            output_version=lambda: output,
+        )
+
+    with refresh():
+        pass
+    before = state.get_refresh_checkpoint("prod", "target")
+    with pytest.raises(SQLMeshError, match="target changed"):
+        with refresh() as changes:
+            assert changes["db.a"].kind == ChangeKind.UNCHANGED
+            output = "unrelated"
+    assert state.get_refresh_checkpoint("prod", "target") == before
+    with refresh() as changes:
+        assert changes["db.a"].kind == ChangeKind.FULL

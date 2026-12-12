@@ -240,6 +240,7 @@ module = [
     "py4j.*",
     "boto3.*",
     "trino.*",
+    "pyiceberg.*",
     "bs4.*",
     "pydantic_core.*",
     "dlt.*",

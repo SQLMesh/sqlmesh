@@ -1,6 +1,7 @@
 """Check ERROR and FULL with real unsupported connectors and mixed sources."""
 
 import json
+import typing as t
 import secrets
 import tempfile
 from datetime import timedelta
@@ -10,10 +11,13 @@ from ruamel.yaml import YAML
 from sqlmesh import Context
 from sqlmesh.utils.errors import PlanError
 
-from demo import ROOT, START
+if t.TYPE_CHECKING or __package__:
+    from examples.dynamic_tables.demo import ROOT, START
+else:
+    from demo import ROOT, START
 
 
-def check(engine, fallback):
+def check(engine: str, fallback: bool) -> str:
     schema = "compat_" + secrets.token_hex(4)
     with tempfile.TemporaryDirectory() as temp:
         path = Path(temp)
