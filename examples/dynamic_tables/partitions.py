@@ -15,9 +15,9 @@ from sqlmesh import Context
 from sqlmesh.core.engine_adapter import TrinoEngineAdapter
 
 if t.TYPE_CHECKING or __package__:
-    from examples.dynamic_tables.demo import ROOT, START, connect
+    from examples.dynamic_tables.demo import ROOT, START, capture_refreshes, connect
 else:
-    from demo import ROOT, START, connect
+    from demo import ROOT, START, capture_refreshes, connect
 
 SIZE = {unit: 1024**i for i, unit in enumerate(("B", "kB", "MB", "GB", "TB"))}
 
@@ -146,16 +146,29 @@ def main() -> None:
                     raise AssertionError(cursor.rowcount)
             pair = []
             for kind, schema, ctx, previous in arms[:: 1 if i % 2 else -1]:
-                r = measure(
-                    sql,
-                    ctx,
-                    schema,
-                    START + timedelta(days=i),
-                    event,
-                    previous,
-                    names=("revenue",),
-                    raw=raw,
-                )
+                with capture_refreshes() as events:
+                    r = measure(
+                        sql,
+                        ctx,
+                        schema,
+                        START + timedelta(days=i),
+                        event,
+                        previous,
+                        names=("revenue",),
+                        raw=raw,
+                    )
+                if kind == "DYNAMIC_TABLE":
+                    planned, done = events
+                    expected = "FULL" if not i else "INCREMENTAL" if width else "SKIPPED"
+                    assert planned["outcome"] == "PLANNED" and done["outcome"] == "SUCCEEDED"
+                    assert planned["run_id"] == done["run_id"]
+                    assert planned["decision"] == done["decision"] == expected
+                    assert done["partition_count"] == (width or None)
+                    assert done["write_completed"] == bool(r["changed"])
+                    assert done["checkpoint"] == ("ADVANCED" if r["changed"] else "UNCHANGED")
+                    r["refresh"] = done
+                elif events:
+                    raise AssertionError(events)
                 if bool(r["changed"]) != (kind == "FULL" or event != "quiet"):
                     raise AssertionError(r)
                 if r["merges"] != int(kind == "DYNAMIC_TABLE" and width > 0):

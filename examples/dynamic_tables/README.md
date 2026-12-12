@@ -9,6 +9,7 @@ docker compose up -d
 python compatibility.py
 python mixed.py
 python retry.py
+python verify_refresh.py
 python partitions.py
 ```
 
@@ -24,13 +25,19 @@ Stop the disposable stack with `docker compose down` when finished.
   a deletion across dynamic, full, time-range, unique-key, embedded and view models.
   It asserts expected differences in downstream results. A separate view probe
   checks the explicit upstream view fallback.
+- `verify_refresh.py` checks the reported decisions against Trino writes and a full
+  reference query after a quiet run, insert, late correction, partition move and
+  deletion. Use `--expire` only in a disposable catalog already configured to allow
+  zero retention. This option expires the new fixture table’s history and checks
+  the full rebuild. The default compose configuration keeps normal retention.
 - `retry.py` changes one of two joined inputs and deliberately fails a blocking
   audit. It checks that the target changed but the checkpoint did not advance,
-  then fixes the input and retries the same interval.
+  then fixes the input and retries the same interval. Its report includes the planned and final events.
 - `partitions.py` builds 10 million rows across 400 identity partitions. Each update
   changes 80 rows distributed over 1, 10 or 80 partitions. Both arms read the same
   source, use partitioned targets and alternate execution order. Each step checks
   all 400 results against a fresh aggregation and confirms which writes executed.
+  The report pairs the final refresh decision with the measured writes.
   A separate filtered query provides a scan control.
 
 ## Local observations
@@ -52,3 +59,23 @@ At 80 partitions the two AUTO runs took 2.70 and 3.22 seconds. FULL took 4.16
 and 2.72 seconds. Reduced physical input was consistent. Latency varied with run
 order, caching and metadata costs. The sample is too small to predict production
 latency or establish a crossover threshold.
+
+## V1 retest with decision reporting
+
+We repeated the same workload on a fresh table with the post-write version check
+and refresh reporting enabled. The test matched the planned and final decision by
+run ID, checked it against the Trino writes and compared the entire output to a
+fresh aggregate after each step. All eight scheduled checks passed.
+
+| Changed partitions | AUTO input MB | FULL input MB | AUTO seconds | FULL seconds |
+| --- | ---: | ---: | ---: | ---: |
+| Quiet (one check) | <0.001 | 39.66 | 0.26 | 2.51 |
+| 1 | 0.73 | 39.70 | 1.06 | 1.90 |
+| 10 | 1.64 | 39.71 | 1.24 | 1.98 |
+| 80 | 8.76 | 39.72 | 1.94 | 1.99 |
+
+The first check built the target. The quiet check read 246 bytes and issued no
+target write. Each of the six updates issued one partition merge. At 80 changed
+partitions, AUTO took 1.74 and 2.14 seconds, while FULL took 2.31 and 1.67 seconds.
+The elapsed times illustrate run-to-run variation. Neither trial isolates the
+overhead of reporting or the post-write check.
