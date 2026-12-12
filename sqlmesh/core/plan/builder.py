@@ -60,6 +60,36 @@ DOWNSTREAM_REBUILD_NOT_REQUIRED_CATEGORIES = {
 }
 
 
+# Maximum number of models listed in the warning about changes to `dev_only` models in prod.
+MAX_WARNED_MODELS = 10
+
+# Change categories that would trigger a backfill if the model was using `full` mode.
+_DEV_ONLY_WARNED_CATEGORIES = {
+    SnapshotChangeCategory.BREAKING: "breaking",
+    SnapshotChangeCategory.INDIRECT_BREAKING: "indirect breaking",
+    SnapshotChangeCategory.NON_BREAKING: "non-breaking",
+}
+
+
+def _format_dev_only_warning(affected: t.List[str]) -> t.Tuple[str, t.Optional[str]]:
+    """Returns the short warning message and, if the displayed list is truncated, the full one."""
+
+    def format_message(models: t.List[str]) -> str:
+        return (
+            "Models changed in production with `virtual_environment_mode: dev_only` are applied "
+            "going forward without a backfill, and existing rows are not updated.\n"
+            "Affected models:\n"
+            + "\n".join(f"- {model}" for model in models)
+            + '\n\nTo rebuild the data, run `sqlmesh plan prod --restate-model "<model>"`.'
+        )
+
+    shown = affected[:MAX_WARNED_MODELS]
+    hidden = len(affected) - len(shown)
+    if not hidden:
+        return format_message(shown), None
+    return format_message([*shown, f"... and {hidden} more"]), format_message(affected)
+
+
 class PlanBuilder:
     """Plan Builder constructs a Plan based on user choices for how they want to backfill, preview, etc. their changes.
 
@@ -106,6 +136,7 @@ class PlanBuilder:
         end_override_per_model: A mapping of model FQNs to target end dates.
         ignore_cron: Whether to ignore the node's cron schedule when computing missing intervals.
         explain: Whether to explain the plan instead of applying it.
+        default_catalog: The default catalog used to format model names in user-facing messages.
     """
 
     def __init__(
@@ -146,8 +177,10 @@ class PlanBuilder:
         console: t.Optional[PlanBuilderConsole] = None,
         user_provided_flags: t.Optional[t.Dict[str, UserProvidedFlags]] = None,
         selected_models: t.Optional[t.Set[str]] = None,
+        default_catalog: t.Optional[str] = None,
     ):
         self._context_diff = context_diff
+        self._default_catalog = default_catalog
         self._no_gaps = no_gaps
         self._skip_backfill = skip_backfill
         self._empty_backfill = empty_backfill
@@ -189,6 +222,8 @@ class PlanBuilder:
         self._apply = apply
         self._console = console or get_console()
         self._choices: t.Dict[SnapshotId, SnapshotChangeCategory] = {}
+        # Changes already reported by the `dev_only` warning, so that rebuilding the plan doesn't repeat it.
+        self._warned_dev_only_changes: t.Set[str] = set()
         self._user_provided_flags = user_provided_flags
         self._selected_models = selected_models
         self._explain = explain
@@ -337,6 +372,8 @@ class PlanBuilder:
             earliest_interval_start(self._context_diff.snapshots.values(), self.execution_time),
         )
         models_to_backfill = self._build_models_to_backfill(dag, restatements)
+
+        self._warn_dev_only_prod_changes(restatements)
 
         end_override_per_model = self._end_override_per_model
         if end_override_per_model and self.override_end:
@@ -591,6 +628,51 @@ class PlanBuilder:
                     new.merge_intervals(old)
                     if new.is_forward_only:
                         new.dev_intervals = new.intervals.copy()
+
+    def _warn_dev_only_prod_changes(self, restatements: t.Collection[SnapshotId]) -> None:
+        """Warns that breaking and non-breaking changes to `dev_only` models in prod are not backfilled.
+
+        The plan is rebuilt after every user choice, so only changes that haven't been reported yet are listed.
+        """
+        # Users who explicitly skip the backfill don't need to be told that there won't be one.
+        if self._is_dev or self._skip_backfill or self._empty_backfill:
+            return
+        affected = self._dev_only_prod_changes(restatements) - self._warned_dev_only_changes
+        if affected:
+            self._warned_dev_only_changes |= affected
+            self._console.log_warning(*_format_dev_only_warning(sorted(affected)))
+
+    def _dev_only_prod_changes(self, restatements: t.Collection[SnapshotId]) -> t.Set[str]:
+        """Returns `name (category)` for models whose changes would be backfilled under `full` mode but not in `dev_only`.
+
+        With `virtual_environment_mode: dev_only` each model has a single in-place table in prod and the
+        snapshot version is fixed, so changes that would be backfilled under `full` mode are applied going
+        forward only. Models that would not be rebuilt under `full` mode either (forward-only kinds, pinned
+        physical versions, views, symbolic models, ...) or that are rebuilt anyway (forced rebuilds,
+        restatements) are not reported.
+        """
+        affected: t.Set[str] = set()
+        for new, old in self._context_diff.modified_snapshots.values():
+            # Note: `new.is_forward_only` can't be used below because in the non-full modes every snapshot is
+            # categorized as forward-only, so an explicit `--forward-only` plan is indistinguishable from the
+            # default one and is warned about as well. Only a model-level forward-only kind is excluded.
+            if (
+                not new.is_model
+                or new.virtual_environment_mode.is_full
+                or new.change_category not in _DEV_ONLY_WARNED_CATEGORIES
+                or new.model.forward_only
+                or new.model.physical_version
+                or not (new.is_materialized or new.is_materialized_view)
+                or new.disable_restatement
+                or new.snapshot_id in restatements
+                or should_force_rebuild(old, new)
+            ):
+                continue
+            display_name = new.display_name(
+                self.environment_naming_info, self._default_catalog, new.model.dialect
+            )
+            affected.add(f"{display_name} ({_DEV_ONLY_WARNED_CATEGORIES[new.change_category]})")
+        return affected
 
     def _check_destructive_additive_changes(self, directly_modified: t.Set[SnapshotId]) -> None:
         for s_id in sorted(directly_modified):
