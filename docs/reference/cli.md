@@ -266,10 +266,26 @@ appear in `nodes`. External models and undeclared upstream tables appear in
 `sources`. The `parent_map` and `child_map` fields describe direct dependencies.
 The package name defaults to the project directory name when `project` is unset.
 
-Use this artifact for metadata and lineage. SQL models include their SQLMesh
-query in `raw_code`. The export omits compiled SQL and Python source code.
-It leaves dbt-specific collections such as macros and exposures empty and
-does not translate audits into dbt tests.
+Model and seed IDs depend on the relation's own namespace. For example, in a
+project named `shop`, `shop.orders` maps to `model.shop.orders` and
+`archive.orders` maps to `model.shop.archive__orders`. Adding the second model
+leaves the first ID unchanged. Non-default catalogs also qualify the name.
+The exporter escapes literal double underscores to keep these IDs distinct.
+The `alias` field retains the table name.
+
+The selected gateway determines `metadata.adapter_type`. When a model, seed,
+or external source has an owner, the export includes it in `meta.owner` and
+`config.meta.owner`.
+
+SQL models include their SQLMesh query in `raw_code`. When SQLMesh can render
+the query locally, `compiled_code` contains SQL in the gateway dialect with
+logical table names and default time values (the Unix epoch). Use this SQL
+for lineage analysis. Runtime values and deployed table names can differ.
+Review expanded macro values before sharing the artifact. Queries that require
+runtime rendering have `compiled: false` and omit `compiled_code`.
+
+The export omits Python source code, leaves dbt-specific collections such as
+macros and exposures empty, and does not translate audits into dbt tests.
 
 ## info
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import typing as t
-from collections import Counter
 from datetime import datetime, timezone
 
 from sqlglot import exp
@@ -15,6 +14,27 @@ if t.TYPE_CHECKING:
     from sqlmesh.core.context import Context
 
 
+# SQLMesh connection types whose dbt adapter has a different name.
+_DBT_ADAPTERS = {
+    "motherduck": "duckdb",
+    "gcp_postgres": "postgres",
+    "mssql": "sqlserver",
+    "azuresql": "sqlserver",
+}
+
+
+def _resource_name(*parts: str) -> str:
+    """Keep ordinary names readable and reserve double underscores for qualification."""
+
+    def encode(part: str) -> str:
+        part = part.replace("%", "%25").replace(".", "%2E")
+        if "__" in part or part.startswith("_") or part.endswith("_"):
+            return part.replace("_", "%5F")
+        return part
+
+    return "__".join(encode(part) for part in parts)
+
+
 def build_manifest(context: Context) -> t.Dict[str, t.Any]:
     project = context.config.project or context.path.resolve().name
     models = context.models
@@ -24,7 +44,7 @@ def build_manifest(context: Context) -> t.Dict[str, t.Any]:
         key: models[key].fully_qualified_table if key in models else exp.to_table(key)
         for key in keys
     }
-    counts = Counter(table.name for table in tables.values())
+    connection = context.connection_config
     nodes: t.Dict[str, t.Dict[str, t.Any]] = {}
     sources: t.Dict[str, t.Dict[str, t.Any]] = {}
     ids: t.Dict[str, str] = {}
@@ -43,9 +63,17 @@ def build_manifest(context: Context) -> t.Dict[str, t.Any]:
             else ""
         )
         schema = table.db or "default"
-        parts = [part.name for part in table.parts]
-        name = table.name if source or counts[table.name] == 1 else "__".join(parts)
-        source_name = "__".join(parts[:-1]) or schema
+        # Adding another relation must never rename an existing dbt resource.
+        namespace = []
+        if not source:
+            if table.catalog and model and table.catalog != model.default_catalog:
+                namespace = [table.catalog, schema]
+            elif schema != package:
+                namespace = [schema]
+        name = _resource_name(*namespace, table.name)
+        source_name = (
+            _resource_name(table.catalog, schema) if table.catalog else _resource_name(schema)
+        )
         fqn = [package, source_name, name] if source else [package, name]
         uid = ".".join([resource, *fqn])
         if uid in nodes or uid in sources:
@@ -53,8 +81,10 @@ def build_manifest(context: Context) -> t.Dict[str, t.Any]:
         ids[key] = uid
         types = (model.columns_to_types or {}) if model else {}
         descriptions = model.column_descriptions if model else {}
+        meta = {"owner": model.owner} if model and model.owner else {}
         entry: t.Dict[str, t.Any] = dict(
             unique_id=uid,
+            meta=meta,
             resource_type=resource,
             package_name=package,
             fqn=fqn,
@@ -86,7 +116,7 @@ def build_manifest(context: Context) -> t.Dict[str, t.Any]:
                 source_description="",
                 loader="",
                 identifier=table.name,
-                config={"enabled": True},
+                config=dict(enabled=True, meta=meta),
             )
             continue
         assert model
@@ -104,11 +134,16 @@ def build_manifest(context: Context) -> t.Dict[str, t.Any]:
             entry,
             alias=table.name,
             checksum=dict(name="sqlmesh", checksum=model.data_hash),
-            config=dict(enabled=True, materialized=materialized),
+            config=dict(enabled=True, materialized=materialized, meta=meta),
             raw_code=model.query.sql(dialect=model.dialect) if isinstance(model, SqlModel) else "",
-            meta={},
             depends_on=dict(macros=[]),
         )
+        if isinstance(model, SqlModel):
+            # Loading-stage rendering uses logical relations and requires no warehouse adapter.
+            query = model.render_query()
+            nodes[uid]["compiled"] = query is not None
+            if query is not None:
+                nodes[uid]["compiled_code"] = query.sql(dialect=connection.DIALECT)
         if not model.is_seed:
             nodes[uid].update(language="python" if model.is_python else "sql", refs=[], sources=[])
 
@@ -136,6 +171,7 @@ def build_manifest(context: Context) -> t.Dict[str, t.Any]:
         metadata=dict(
             dbt_schema_version="https://schemas.getdbt.com/dbt/manifest/v12.json",
             project_name=project,
+            adapter_type=_DBT_ADAPTERS.get(connection.type_, connection.type_),
             generated_at=datetime.now(timezone.utc).isoformat(),
         ),
         nodes=nodes,
