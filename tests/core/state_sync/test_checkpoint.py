@@ -188,35 +188,11 @@ def test_quiet_run_does_not_adopt_an_unrelated_target_version(state):
         assert changes["db.a"].kind == ChangeKind.FULL
 
 
-def test_target_claim_survives_competing_writer_and_releases_on_failure(state, tmp_path):
-    other = CachingStateSync(open_state(tmp_path))
-    try:
-        with pytest.raises(RuntimeError, match="audit failed"):
-            with state.lock_refresh_target("shared"):
-                with pytest.raises(SQLMeshError, match="Concurrent refresh"):
-                    with other.lock_refresh_target("shared"):
-                        pytest.fail("Second writer entered")
-                with other.lock_refresh_target("independent"):
-                    pass
-                with pytest.raises(SQLMeshError, match="Concurrent refresh"):
-                    with other.lock_refresh_target("shared"):
-                        pytest.fail("Losing writer released the original claim")
-                raise RuntimeError("audit failed")
-        with other.lock_refresh_target("shared"):
-            pass
-    finally:
-        other.close()
-
-
-def test_retire_target_keeps_other_versions_and_active_claims(state):
+def test_retire_target_keeps_other_targets(state):
     checkpoint = RefreshCheckpoint("v1", (("db.a", "day", "a1"),))
     for target in ("retired", "active"):
         state.update_refresh_checkpoint("prod", target, None, checkpoint)
-    with state.lock_refresh_target("retired"):
-        state.delete_refresh_checkpoints("retired")
-        with pytest.raises(SQLMeshError, match="Concurrent refresh"):
-            with state.lock_refresh_target("retired"):
-                pytest.fail("Cleanup removed a writer claim")
+    state.delete_refresh_checkpoints("retired")
     assert state.get_refresh_checkpoint("retired") is None
     assert state.get_refresh_checkpoint("active") == checkpoint
 

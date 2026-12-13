@@ -316,9 +316,6 @@ class EngineAdapterStateSync(StateSync):
     def nodes_exist(self, names: t.Iterable[str], exclude_external: bool = False) -> t.Set[str]:
         return self.snapshot_state.nodes_exist(names, exclude_external)
 
-    def lock_refresh_target(self, target: str) -> t.ContextManager[None]:
-        return self.checkpoint_state.lock(target)
-
     @transactional()
     def delete_refresh_checkpoints(self, target: str) -> None:
         self.checkpoint_state.delete_target(target)

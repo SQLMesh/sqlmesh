@@ -548,10 +548,6 @@ class StateSync(StateReader, abc.ABC):
             clear: Whether or not to clear existing state before inserting state from the stream
         """
 
-    def lock_refresh_target(self, target: str) -> t.ContextManager[None]:
-        """Exclude other scheduled writers across environments through checkpoint publication."""
-        raise NotImplementedError("This state backend does not support refresh locks")
-
     def delete_refresh_checkpoints(self, target: str) -> None:
         """Forget the checkpoint for a retired physical target."""
         raise NotImplementedError("This state backend does not support refresh checkpoints")
@@ -581,7 +577,6 @@ def _create_delegate_method(name: str) -> t.Callable:
 
 DelegatingStateSync.__abstractmethods__ = frozenset()
 for name in StateSync.__abstractmethods__ | {
-    "lock_refresh_target",
     "delete_refresh_checkpoints",
     "get_refresh_checkpoint",
     "update_refresh_checkpoint",

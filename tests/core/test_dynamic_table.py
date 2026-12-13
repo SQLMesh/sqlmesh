@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
-from contextlib import ExitStack, contextmanager
+import re
+import typing as t
+from contextlib import ExitStack
 from unittest.mock import Mock
 
+import duckdb  # noqa: TID253
 import pytest
 from sqlglot import exp, parse_one
 
@@ -34,18 +37,6 @@ def test_scheduled_refresh(mode):
     model = Mock(kind=DynamicTableKind(refresh_mode=mode), partitioned_by=[exp.column("day_id")])
 
     state = Mock()
-    held = set()
-
-    @contextmanager
-    def claim(target):
-        assert target not in held
-        held.add(target)
-        try:
-            yield
-        finally:
-            held.remove(target)
-
-    state.lock_refresh_target.side_effect = claim
     state.get_refresh_checkpoint.return_value = None
     query = parse_one("SELECT a.day_id FROM db.t AS a")
 
@@ -53,7 +44,6 @@ def test_scheduled_refresh(mode):
         with ExitStack() as stack:
             strategy.run = RefreshRun(state, "prod", stack)
             strategy.insert("db.out", query, model, False, {})
-            assert held == {"db.out"}
             if concurrent_write:
                 heads["db.out"] = "other-writer"
             if fail:
@@ -65,7 +55,6 @@ def test_scheduled_refresh(mode):
             state.update_refresh_checkpoint.reset_mock()
 
     evaluate()
-    assert not held
     checkpoint = state.get_refresh_checkpoint.return_value
     assert isinstance(checkpoint, RefreshCheckpoint)
     pinned = strategy._replace_query_for_model.call_args.args[2].sql("trino")
@@ -188,3 +177,199 @@ def test_unsupported_duckdb_plan(tmp_path):
             ctx.plan_builder("prod")
     finally:
         ctx.close()
+
+
+class _Warehouse:
+    """One Iceberg source and target. The target records which source version it holds."""
+
+    SOURCE = '"db"."t"'
+    TARGET = "db.out"
+
+    def __init__(self) -> None:
+        self.source = 1
+        self.snapshot = 0
+        self.data: t.Optional[str] = None
+
+    def version(self, name: str) -> str:
+        return str(self.source) if name == self.SOURCE else f"s{self.snapshot}"
+
+    def replace(self, query: exp.Query) -> None:
+        match = re.search(r"FOR VERSION AS OF (\d+)", query.sql("trino"))
+        assert match
+        self.snapshot += 1
+        self.data = match.group(1)
+
+
+class _Writer:
+    """Drive one scheduled refresh through the strategy against real checkpoint state."""
+
+    def __init__(self, state: t.Any, warehouse: _Warehouse, environment: str) -> None:
+        adapter = TrinoEngineAdapter(lambda: None)
+        adapter.get_catalog_type_from_table = Mock(return_value="iceberg")  # type: ignore
+        reader = Mock()
+        reader.current_version.side_effect = warehouse.version
+
+        def discover(window: t.Any) -> TableChanges:
+            if window.previous == window.current:
+                return TableChanges(window, ChangeKind.UNCHANGED)
+            return TableChanges.full(window, "Source snapshot changed")
+
+        reader.discover.side_effect = discover
+        adapter.iceberg_change_reader = Mock(return_value=reader)  # type: ignore
+        self.strategy = DynamicTableStrategy(adapter)
+        self.before_write: t.Callable[[], None] = lambda: None
+        self.writes = 0
+
+        def replace(model: t.Any, table: str, query: exp.Query, *args: t.Any, **kw: t.Any) -> None:
+            self.before_write()
+            self.writes += 1
+            warehouse.replace(query)
+
+        self.strategy._replace_query_for_model = replace  # type: ignore
+        self.state = state
+        self.environment = environment
+        self.stack: t.Optional[ExitStack] = None
+
+    def start(self) -> None:
+        """Read the checkpoint, decide and write. Publication waits for finish."""
+        self.stack = ExitStack()
+        self.strategy.run = RefreshRun(self.state, self.environment, self.stack)
+        model = Mock(kind=DynamicTableKind(), partitioned_by=[exp.column("x")])
+        query = parse_one(f"SELECT a.x FROM {_Warehouse.SOURCE} AS a")
+        self.strategy.insert(_Warehouse.TARGET, query, model, False, {})
+
+    def finish(self) -> bool:
+        """Publish the checkpoint after audits. Return whether publication succeeded."""
+        assert self.stack
+        try:
+            self.stack.close()
+        except SQLMeshError:
+            return False
+        return True
+
+    def run(self) -> bool:
+        self.start()
+        return self.finish()
+
+
+@pytest.fixture
+def shared_state(tmp_path):
+    from sqlmesh.core.engine_adapter import create_engine_adapter
+    from sqlmesh.core.state_sync import EngineAdapterStateSync
+
+    adapter = create_engine_adapter(lambda: duckdb.connect(str(tmp_path / "state.db")), "duckdb")
+    state = EngineAdapterStateSync(adapter, schema="mesh", cache_dir=tmp_path)
+    state.migrate()
+    try:
+        yield state
+    finally:
+        state.close()
+
+
+def _assert_converges(state: t.Any, warehouse: _Warehouse) -> None:
+    """After any overlap, one later run brings the table current and the next one skips."""
+    follow_up = _Writer(state, warehouse, "prod")
+    assert follow_up.run()
+    assert warehouse.data == str(warehouse.source)
+    settled = _Writer(state, warehouse, "dev")
+    assert settled.run()
+    assert settled.writes == 0
+    checkpoint = state.get_refresh_checkpoint(_Warehouse.TARGET)
+    assert checkpoint.output_version == warehouse.version(_Warehouse.TARGET)
+    assert checkpoint.sources[0][2] == warehouse.data
+
+
+def _assert_checkpoint_describes_table(state: t.Any, warehouse: _Warehouse) -> None:
+    """A checkpoint naming the current target snapshot names the data it holds."""
+    checkpoint = state.get_refresh_checkpoint(_Warehouse.TARGET)
+    if checkpoint and checkpoint.output_version == warehouse.version(_Warehouse.TARGET):
+        assert checkpoint.sources[0][2] == warehouse.data
+
+
+@pytest.mark.parametrize("publish_first", ["a", "b"])
+def test_overlapping_full_refreshes_both_write_before_either_publishes(shared_state, publish_first):
+    warehouse = _Warehouse()
+    _Writer(shared_state, warehouse, "prod").run()
+    a, b = _Writer(shared_state, warehouse, "prod"), _Writer(shared_state, warehouse, "dev")
+    warehouse.source = 2
+    a.start()
+    warehouse.source = 3
+    b.start()
+    first, second = (a, b) if publish_first == "a" else (b, a)
+    results = [first.finish(), second.finish()]
+    # Only the last writer can publish, and only one publication succeeds.
+    assert results.count(True) == 1
+    _assert_checkpoint_describes_table(shared_state, warehouse)
+    _assert_converges(shared_state, warehouse)
+
+
+@pytest.mark.parametrize("publish_first", ["inner", "outer"])
+def test_overlapping_full_refresh_writes_between_decision_and_write(shared_state, publish_first):
+    """The inner writer decides and writes after the outer one decided but before it writes."""
+    warehouse = _Warehouse()
+    _Writer(shared_state, warehouse, "prod").run()
+    outer, inner = (
+        _Writer(shared_state, warehouse, "prod"),
+        _Writer(shared_state, warehouse, "dev"),
+    )
+
+    def inner_refresh() -> None:
+        warehouse.source = 3
+        inner.start()
+        if publish_first == "inner":
+            inner.finish()
+
+    outer.before_write = inner_refresh
+    warehouse.source = 2
+    outer.start()
+    outer_published = outer.finish()
+    if publish_first == "outer":
+        # The outer writer wrote last, so it publishes and the inner one fails.
+        assert outer_published
+        assert not inner.finish()
+    else:
+        # The inner writer already published, so the outer one fails at publication.
+        assert not outer_published
+    _assert_checkpoint_describes_table(shared_state, warehouse)
+    _assert_converges(shared_state, warehouse)
+
+
+def test_overlapping_skip_and_full_refresh(shared_state):
+    """A writer that decides to skip must not publish over a concurrent rebuild."""
+    warehouse = _Warehouse()
+    _Writer(shared_state, warehouse, "prod").run()
+    skipper, writer = (
+        _Writer(shared_state, warehouse, "prod"),
+        _Writer(shared_state, warehouse, "dev"),
+    )
+    skipper.start()
+    assert skipper.writes == 0
+    warehouse.source = 2
+    assert writer.run()
+    assert not skipper.finish()
+    _assert_checkpoint_describes_table(shared_state, warehouse)
+    _assert_converges(shared_state, warehouse)
+
+
+def test_overlapping_publication_after_target_check(shared_state):
+    """A writer that passed its target check still loses to one that published first."""
+    warehouse = _Warehouse()
+    _Writer(shared_state, warehouse, "prod").run()
+    late, early = (
+        _Writer(shared_state, warehouse, "prod"),
+        _Writer(shared_state, warehouse, "dev"),
+    )
+    publish = shared_state.update_refresh_checkpoint
+
+    def early_refresh_then_publish(*args: t.Any) -> None:
+        shared_state.update_refresh_checkpoint = publish
+        warehouse.source = 3
+        assert early.run()
+        publish(*args)
+
+    warehouse.source = 2
+    late.start()
+    shared_state.update_refresh_checkpoint = early_refresh_then_publish
+    assert not late.finish()
+    _assert_checkpoint_describes_table(shared_state, warehouse)
+    _assert_converges(shared_state, warehouse)

@@ -1616,18 +1616,20 @@ Expiring an environment leaves the checkpoint intact. The janitor removes it
 when it retires the physical table. Dropping only the development table preserves
 the production table's checkpoint.
 
-Scheduled refreshes sharing a state store claim the physical target before evaluation
-and release it after audits and checkpoint handling. A competing refresh fails and
-can be retried. Use a state store with strongly consistent reads of committed writes.
-Use the same fully qualified name for a shared target across gateways. Separate
-catalog aliases for the same Iceberg table create independent claims. Coordinate
-those writers, direct evaluations, external writers and separate state stores yourself.
+SQLMesh does not stop two runs from refreshing the same physical target at once,
+for example when `prod` and a development environment share a table. Instead, each
+run checks before it advances the checkpoint that the target is still the version it
+wrote and that no other run advanced the checkpoint meanwhile. If either changed, the
+run fails without advancing the checkpoint and can be retried, so at most one of the
+overlapping runs advances it. The next scheduled run then brings the table up to date.
+Each refresh replaces the table in a single Iceberg commit, so readers see the
+complete output of one run.
 
-If a worker terminates abruptly, its claim can remain in `_refresh_checkpoints`.
-After confirming the writer and any warehouse queries have stopped, remove only
-the row with the affected `target`, empty `environment_name` and the abandoned
-`checkpoint_id`. Claims have no automatic timeout because an active writer could
-still be publishing data.
+Use a state store with strongly consistent reads of committed writes that enforces
+primary keys. Use the same fully qualified name for a shared target across gateways,
+because separate catalog aliases for the same Iceberg table get separate checkpoints.
+Coordinate those writers, direct evaluations, external writers and separate state
+stores yourself.
 
 SQLMesh checks the target
 snapshot again after audits and fails the run if it changed unexpectedly. Avoid

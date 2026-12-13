@@ -46,10 +46,11 @@ def checkpoint_refresh(
 ) -> t.Iterator[t.Mapping[str, TableChanges]]:
     """Yield pinned source decisions and advance only on successful context exit.
 
-    Serialize writes to the physical target. Include query and layout in the fingerprint.
-    Read each window.current, rebuild if any decision requires FULL, and raise on any
-    write or audit failure. Target writes must tolerate replay after state write failure.
-    Environments sharing a physical target share its checkpoint and writer claim.
+    Include query and layout in the fingerprint. Read each window.current, rebuild if any
+    decision requires FULL, and raise on any write or audit failure. Target writes must
+    tolerate replay after state write failure. Environments sharing a physical target
+    share its checkpoint. Overlapping writers are not excluded: pass output_version so a
+    writer whose target changed underneath it fails instead of publishing.
     """
     if not environment or not target or not fingerprint or not sources:
         raise ValueError("Expected environment, physical target, fingerprint and sources")

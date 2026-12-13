@@ -5,15 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import typing as t
-from contextlib import contextmanager
 from dataclasses import asdict
-from uuid import uuid4
 
 from sqlglot import exp
 
 from sqlmesh.core.engine_adapter import EngineAdapter
 from sqlmesh.core.state_sync.checkpoint import RefreshCheckpoint
-from sqlmesh.core.state_sync.db.utils import fetchall, fetchone
+from sqlmesh.core.state_sync.db.utils import fetchone
 from sqlmesh.utils.errors import SQLMeshError
 from sqlmesh.utils.migration import blob_text_type, index_text_type
 
@@ -64,28 +62,6 @@ class CheckpointState:
             )
             return
         self._insert(key, environment, target, payload)
-
-    @contextmanager
-    def lock(self, target: str) -> t.Iterator[None]:
-        # Commit a distinct claim before checking for competitors. Even on state
-        # engines without primary keys, only the first visible claimant can proceed.
-        if self.engine_adapter._connection_pool.is_transaction_active:
-            raise SQLMeshError("Refresh claims require an independent state transaction")
-        owner = uuid4().hex
-        claims = exp.column("target").eq(target).and_(exp.column("environment_name").eq(""))
-        with self.engine_adapter.transaction():
-            self._insert(owner, "", target, "{}")
-        try:
-            rows = fetchall(
-                self.engine_adapter, exp.select("checkpoint_id").from_(self.table).where(claims)
-            )
-            if rows != [(owner,)]:
-                raise SQLMeshError(f"Concurrent refresh or abandoned claim for {target}")
-            yield
-        finally:
-            self.engine_adapter.delete_from(
-                self.table, claims.and_(exp.column("checkpoint_id").eq(owner))
-            )
 
     def delete_target(self, target: str) -> None:
         self.engine_adapter.delete_from(

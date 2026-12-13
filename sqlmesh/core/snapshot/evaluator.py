@@ -2562,8 +2562,6 @@ class DynamicTableStrategy(FullRefreshStrategy):
         with ExitStack() as local:
             stack = self.run.stack if self.run else local
             stack.enter_context(report.track())
-            if self.run:
-                stack.enter_context(self.run.state_sync.lock_refresh_target(table_name))
             self._refresh(report, query_or_df, model, is_first_insert, render_kwargs, **kwargs)
 
     def _refresh(

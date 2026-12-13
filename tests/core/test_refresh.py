@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import logging
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
 from unittest.mock import Mock
 
 import pytest
@@ -32,7 +32,6 @@ def test_refresh_events_follow_write_and_checkpoint(caplog):
     model = Mock(kind=DynamicTableKind(), partitioned_by=[exp.column("day_id")])
 
     state = Mock()
-    state.lock_refresh_target.side_effect = lambda target: nullcontext()
     state.get_refresh_checkpoint.return_value = None
     state.update_refresh_checkpoint.side_effect = lambda *args: setattr(
         state.get_refresh_checkpoint, "return_value", args[-1]
