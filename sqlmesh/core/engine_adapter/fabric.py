@@ -198,14 +198,14 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
 
     def _create_catalog(self, catalog_name: exp.Identifier) -> None:
         """Create a catalog (warehouse) in Microsoft Fabric via REST API."""
-        warehouse_name = catalog_name.sql(dialect=self.dialect, identify=False)
+        warehouse_name = catalog_name.name
         logger.info(f"Creating Fabric warehouse: {warehouse_name}")
 
         self.api_client.create_warehouse(warehouse_name)
 
     def _drop_catalog(self, catalog_name: exp.Identifier) -> None:
         """Drop a catalog (warehouse) in Microsoft Fabric via REST API."""
-        warehouse_name = catalog_name.sql(dialect=self.dialect, identify=False)
+        warehouse_name = catalog_name.name
 
         logger.info(f"Deleting Fabric warehouse: {warehouse_name}")
         self.api_client.delete_warehouse(warehouse_name)

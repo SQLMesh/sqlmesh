@@ -4,6 +4,7 @@ from __future__ import annotations
 import pathlib
 import re
 import sys
+import time
 import typing as t
 import shutil
 from datetime import datetime, timedelta, date
@@ -3906,6 +3907,34 @@ def test_janitor(
         "seed_model",
     ]
 
+    is_fabric_catalog = (
+        environment_suffix_target == EnvironmentSuffixTarget.CATALOG and ctx.dialect == "fabric"
+    )
+
+    def assert_dev_warehouse(*, present: bool) -> None:
+        api_client = sqlmesh.engine_adapter.api_client
+        url = api_client._endpoint_url("warehouses")
+        warehouse_name = dev_env_schema.catalog
+        for attempt in range(6):
+            if attempt:
+                time.sleep(5)
+            response = api_client.session.get(url, timeout=10, allow_redirects=False)
+            response.raise_for_status()
+            assert response.status_code == 200, (
+                f"Expected HTTP 200 from Fabric warehouse listing, got {response.status_code}"
+            )
+            page = response.json()
+            assert not (page.get("continuationToken") or page.get("continuationUri")), (
+                "Fabric janitor test requires a workspace with an unpaginated warehouse listing"
+            )
+            if any(item["displayName"] == warehouse_name for item in page["value"]) == present:
+                return
+        expected = "listed before" if present else "absent after"
+        pytest.fail(f"Expected Fabric warehouse {warehouse_name!r} to be {expected} janitor")
+
+    if is_fabric_catalog:
+        assert_dev_warehouse(present=True)
+
     # invalidate dev and run the janitor to clean it up
     sqlmesh.invalidate_environment("dev")
     assert sqlmesh.run_janitor(
@@ -3922,7 +3951,10 @@ def test_janitor(
     assert not md.tables
     assert not md.managed_tables
 
-    if environment_suffix_target != EnvironmentSuffixTarget.TABLE:
+    if is_fabric_catalog:
+        # The SQL endpoint can still serve views after Fabric has deleted the warehouse item.
+        assert_dev_warehouse(present=False)
+    elif environment_suffix_target != EnvironmentSuffixTarget.TABLE:
         if environment_suffix_target == EnvironmentSuffixTarget.SCHEMA:
             md = ctx.get_metadata_results(dev_env_schema)
         else:
