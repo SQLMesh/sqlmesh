@@ -407,3 +407,128 @@ def test_overlapping_publication_after_target_check(shared_state):
     assert not late.finish()
     _assert_checkpoint_describes_table(shared_state, warehouse)
     _assert_converges(shared_state, warehouse)
+
+
+class _PartitionedWarehouse:
+    """Commits touch partitions of one source. The target keeps a value per partition."""
+
+    SOURCE = '"db"."t"'
+    TARGET = "db.out"
+
+    def __init__(self) -> None:
+        # Version 0: p1=a0, p2=b0. Commit 1 touches p1. Commit 2 touches p1 and p2.
+        self.versions = [{1: "a0", 2: "b0"}, {1: "a1", 2: "b0"}, {1: "a2", 2: "b2"}]
+        self.touched = [set(), {1}, {1, 2}]
+        self.source = 0
+        self.snapshot = 0
+        self.rows: t.Dict[int, str] = {}
+
+    def version(self, name: str) -> str:
+        return str(self.source) if name == self.SOURCE else f"s{self.snapshot}"
+
+    def discover(self, window: t.Any) -> TableChanges:
+        if window.previous is None:
+            return TableChanges.full(window, "No previous version")
+        if window.previous == window.current:
+            return TableChanges(window, ChangeKind.UNCHANGED)
+        keys = set().union(*self.touched[int(window.previous) + 1 : int(window.current) + 1])
+        return TableChanges(window, ChangeKind.PARTITIONS, frozenset(keys))
+
+    @staticmethod
+    def pinned(query: exp.Query) -> int:
+        match = re.search(r"FOR VERSION AS OF (\d+)", query.sql("trino"))
+        assert match
+        return int(match.group(1))
+
+    def replace(self, query: exp.Query) -> None:
+        self.snapshot += 1
+        self.rows = dict(self.versions[self.pinned(query)])
+
+    def merge(self, query: exp.Query, partitions: t.Set[int]) -> None:
+        source = self.versions[self.pinned(query)]
+        self.snapshot += 1
+        for key in partitions:
+            self.rows[key] = source[key]
+
+
+class _PartitionWriter:
+    def __init__(self, state: t.Any, warehouse: _PartitionedWarehouse, environment: str) -> None:
+        adapter = TrinoEngineAdapter(lambda: None)
+        adapter.get_catalog_type_from_table = Mock(return_value="iceberg")  # type: ignore
+        reader = Mock()
+        reader.current_version.side_effect = warehouse.version
+        reader.discover.side_effect = warehouse.discover
+        adapter.iceberg_change_reader = Mock(return_value=reader)  # type: ignore
+        self.before_write: t.Callable[[], None] = lambda: None
+        self.merges = 0
+        self.writes = 0
+
+        def merge(table: str, query: exp.Query, column: str, partitions: t.Set[int]) -> None:
+            self.before_write()
+            self.merges += 1
+            self.writes += 1
+            warehouse.merge(query, partitions)
+
+        def replace(model: t.Any, table: str, query: exp.Query, *args: t.Any, **kw: t.Any) -> None:
+            self.before_write()
+            self.writes += 1
+            warehouse.replace(query)
+
+        adapter.replace_iceberg_partitions = merge  # type: ignore
+        self.strategy = DynamicTableStrategy(adapter)
+        self.strategy._replace_query_for_model = replace  # type: ignore
+        self.state = state
+        self.environment = environment
+        self.stack: t.Optional[ExitStack] = None
+
+    def start(self) -> None:
+        self.stack = ExitStack()
+        self.strategy.run = RefreshRun(self.state, self.environment, self.stack)
+        model = Mock(kind=DynamicTableKind(), partitioned_by=[exp.column("day_id")])
+        query = parse_one(f"SELECT a.day_id, a.v FROM {_PartitionedWarehouse.SOURCE} AS a")
+        self.strategy.insert(_PartitionedWarehouse.TARGET, query, model, False, {})
+
+    def finish(self) -> bool:
+        assert self.stack
+        try:
+            self.stack.close()
+        except SQLMeshError:
+            return False
+        return True
+
+    def run(self) -> bool:
+        self.start()
+        return self.finish()
+
+
+@pytest.mark.parametrize("publish_first", ["older", "newer"])
+def test_overlapping_partition_refreshes_converge(shared_state, publish_first):
+    """The newer writer merges first and the older one merges last over it."""
+    warehouse = _PartitionedWarehouse()
+    assert _PartitionWriter(shared_state, warehouse, "prod").run()
+    older = _PartitionWriter(shared_state, warehouse, "prod")
+    newer = _PartitionWriter(shared_state, warehouse, "dev")
+
+    def newer_refresh() -> None:
+        warehouse.source = 2
+        newer.start()
+        if publish_first == "newer":
+            newer.finish()
+
+    older.before_write = newer_refresh
+    warehouse.source = 1
+    older.start()
+    older.finish()
+    if publish_first == "older":
+        newer.finish()
+    assert older.merges == newer.merges == 1
+    # The older merge overwrote p1 with a1 on top of the newer b2: no source version matches.
+    assert warehouse.rows == {1: "a1", 2: "b2"}
+    assert warehouse.rows not in warehouse.versions
+
+    follow_up = _PartitionWriter(shared_state, warehouse, "prod")
+    assert follow_up.run()
+    assert warehouse.rows == warehouse.versions[2]
+    settled = _PartitionWriter(shared_state, warehouse, "dev")
+    assert settled.run()
+    assert settled.writes == 0

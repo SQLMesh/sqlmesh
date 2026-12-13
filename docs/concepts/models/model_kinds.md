@@ -1630,8 +1630,10 @@ run checks before it advances the checkpoint that the target is still the versio
 wrote and that no other run advanced the checkpoint meanwhile. If either changed, the
 run fails without advancing the checkpoint and can be retried, so at most one of the
 overlapping runs advances it. The next scheduled run then brings the table up to date.
-Each refresh replaces the table in a single Iceberg commit, so readers see the
-complete output of one run.
+Each refresh writes in a single Iceberg commit. When two full refreshes overlap,
+readers see the complete output of one run. When two partition refreshes overlap,
+the table can hold partitions computed from different source versions until the
+next scheduled run.
 
 Use a state store with strongly consistent reads of committed writes that enforces
 primary keys. Use the same fully qualified name for a shared target across gateways,
