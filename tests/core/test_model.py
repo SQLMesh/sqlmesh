@@ -2843,6 +2843,27 @@ def test_time_column():
         load_sql_based_model(expressions)
 
 
+def test_spark_hive_time_column_strict_suffix_removed():
+    expressions = d.parse(
+        """
+        MODEL (
+            name db.test,
+            dialect spark,
+            kind INCREMENTAL_BY_TIME_RANGE(
+                time_column (ds, 'yyyyMM'),
+            )
+        );
+        SELECT ds
+        """
+    )
+    model = load_sql_based_model(expressions)
+    assert model.time_column is not None
+    assert "strict" not in model.time_column.format, (
+        f"'strict' suffix not removed from time_column format: {model.time_column.format!r}"
+    )
+    assert model.time_column.format == "%Y%m", f"Expected '%Y%m', got {model.time_column.format!r}"
+
+
 def test_default_time_column():
     expressions = d.parse(
         """
@@ -3821,6 +3842,134 @@ def test_model_cache(tmp_path: Path, mocker: MockerFixture):
     )
 
     assert not cache.put([seed_model], "test_model", "test_entry_b")
+
+
+def test_jinja_like_text_in_string_literal_with_single_quoted_args():
+    expressions = d.parse(
+        """
+        MODEL (name db.m);
+        SELECT '{{ some_check(''literal_arg'') }}' AS payload, 'it''s' AS other
+        """
+    )
+    model = load_sql_based_model(expressions)
+    assert isinstance(model, SqlModel)
+    assert model.query.sql() == (
+        "SELECT '{{ some_check(''literal_arg'') }}' AS payload, 'it''s' AS other"
+    )
+
+    expressions = d.parse(
+        """
+        MODEL (name db.m);
+        SELECT '{{ var(''x'') }}' AS payload
+        """
+    )
+    model = load_sql_based_model(expressions, variables={"x": 1, "y": 2})
+    assert model.python_env[c.SQLMESH_VARS].payload == "{'x': 1}"
+
+
+@pytest.mark.parametrize(
+    "dialect, literal",
+    [
+        ("tsql", "N'{{ f(''a'', \"b\") }}'"),
+        ("postgres", "E'{{ f(''a'', \"b\") }}'"),
+        ("postgres", "$$ {{ f('a', \"b\") }} $$"),
+    ],
+)
+def test_jinja_like_text_in_non_literal_strings(dialect: str, literal: str):
+    expressions = d.parse(
+        f"MODEL (name db.m, dialect {dialect}); SELECT {literal} AS p", default_dialect=dialect
+    )
+    model = load_sql_based_model(expressions, dialect=dialect)
+    assert isinstance(model, SqlModel)
+
+
+@pytest.mark.parametrize(
+    "sql, expected",
+    [
+        ("SELECT 'it''s'", "'it's'"),
+        ("SELECT '{{ f(''a'') }}' AS p", "'{{ f('a') }}' AS p"),
+        ("SELECT 'a\\b' AS p", "'a\\b' AS p"),
+        ("SELECT 1 AS x", "1 AS x"),
+    ],
+)
+def test_gen_for_jinja_extraction(sql: str, expected: str):
+    from sqlmesh.core.model.common import gen_for_jinja_extraction
+
+    expression = d.parse_one(sql)
+    before = expression.sql()
+    assert gen_for_jinja_extraction(expression).endswith(expected)
+    assert expression.sql() == before
+
+
+def test_gen_for_jinja_extraction_parity_non_literal_strings():
+    from sqlmesh.core.model.common import gen_for_jinja_extraction
+
+    expression = d.parse_one("SELECT N'{{ f(''a'', \"b\") }}' AS p", dialect="tsql")
+    assert "\\" not in gen_for_jinja_extraction(expression)
+    assert "{{ f('a', \"b\") }}" in gen_for_jinja_extraction(expression)
+
+
+def test_gen_for_jinja_extraction_matches_gen_without_strings():
+    from sqlglot.optimizer.simplify import gen
+    from sqlmesh.core.model.common import gen_for_jinja_extraction
+
+    expression = d.parse_one(
+        "SELECT a + 1 AS b, CAST(c AS INT), SUM(d) FROM db.t JOIN db.u ON t.x = u.x WHERE f > 2 GROUP BY a"
+    )
+    assert gen_for_jinja_extraction(expression) == gen(expression)
+
+
+def test_optimized_query_cache_key_uses_raw_jinja_text(tmp_path: Path):
+    from sqlmesh.core.model.cache import OptimizedQueryCache, _mapping_schema_hash_data
+    from sqlmesh.core.model.common import gen_for_jinja
+    from sqlglot.optimizer.simplify import gen
+    from sqlmesh.utils.hashing import crc32
+
+    expressions = d.parse(
+        """
+        MODEL (
+            name db.test_jinja_cache,
+        );
+        JINJA_QUERY_BEGIN;
+        SELECT {{ some_macro('quoted_arg') }} AS x
+        JINJA_END;
+        """
+    )
+    model = load_sql_based_model(expressions)
+    assert isinstance(model, SqlModel)
+
+    raw_text = gen_for_jinja(model.query, comments=True)
+    gen_text = gen(model.query, comments=True)
+
+    assert raw_text != gen_text, (
+        "gen_for_jinja and gen should differ for a JinjaQuery; "
+        "if they are equal the shim is a no-op and may be broken"
+    )
+
+    hash_data_expected = _mapping_schema_hash_data(model.mapping_schema)
+    hash_data_expected.append(raw_text)
+    hash_data_expected.append(str([gen(dd) for dd in model.macro_definitions]))
+    hash_data_expected.append(str([(k, v) for k, v in model.sorted_python_env]))
+    hash_data_expected.extend(model.jinja_macros.data_hash_values)
+    expected_name = f"{model.name}_{crc32(hash_data_expected)}"
+
+    hash_data_wrong = _mapping_schema_hash_data(model.mapping_schema)
+    hash_data_wrong.append(gen_text)
+    hash_data_wrong.append(str([gen(dd) for dd in model.macro_definitions]))
+    hash_data_wrong.append(str([(k, v) for k, v in model.sorted_python_env]))
+    hash_data_wrong.extend(model.jinja_macros.data_hash_values)
+    wrong_name = f"{model.name}_{crc32(hash_data_wrong)}"
+
+    assert expected_name != wrong_name, "Expected and wrong cache keys should differ"
+
+    cache = OptimizedQueryCache(tmp_path)
+    actual_name = cache._entry_name(model)  # type: ignore[arg-type]
+
+    assert actual_name == expected_name, (
+        f"Cache key {actual_name!r} should equal the gen_for_jinja-based key "
+        f"{expected_name!r}, not the gen()-based key {wrong_name!r}. "
+        "gen_for_jinja may have been replaced with gen() in cache.py"
+    )
 
 
 @pytest.mark.slow

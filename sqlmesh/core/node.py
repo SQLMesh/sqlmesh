@@ -512,7 +512,7 @@ class _Node(DbtInfoMixin, PydanticModel):
         Returns:
             The timestamp floor.
         """
-        return self.croniter(self.cron_next(value, estimate=estimate)).get_prev(estimate=True)
+        return self.croniter(self.cron_next(value, estimate=estimate)).get_prev(estimate=estimate)
 
     def text_diff(self, other: Node, rendered: bool = False) -> str:
         """Produce a text diff against another node.
