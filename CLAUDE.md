@@ -47,13 +47,13 @@ SQLMesh is a next-generation data transformation framework that enables:
 - Incremental processing to run only necessary transformations
 - Built-in testing and CI/CD integration
 
-**Requirements**: Python >= 3.9 (Note: Python 3.13+ is not yet supported)
+**Requirements**: Python >= 3.10 (Note: Python 3.13+ is not yet supported)
 
 ## Essential Commands
 
 ### Environment setup
 ```bash
-# Create and activate a Python virtual environment (Python >= 3.9, < 3.13)
+# Create and activate a Python virtual environment (Python >= 3.10, < 3.13)
 python -m venv .venv
 source ./.venv/bin/activate  # On Windows: .venv\Scripts\activate
 
