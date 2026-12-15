@@ -376,8 +376,9 @@ class DorisEngineAdapter(MySQLEngineAdapter):
         return f"ALTER TABLE {table_sql} MODIFY COLUMN {column_sql} COMMENT {comment_sql}"
 
     # Override: Doris runs ALTER TABLE schema changes asynchronously and rejects subsequent
-    # ALTER or DROP statements while the table is in SCHEMA_CHANGE state. No capability flag
-    # polls async schema-change completion.
+    # ALTER or DROP statements while the table is in SCHEMA_CHANGE state. Additionally, Doris's
+    # MODIFY COLUMN replaces the full column definition and drops existing column comments, so
+    # comments on modified columns are fetched beforehand and re-applied after the schema change.
     def alter_table(
         self,
         alter_expressions: t.Union[t.List[exp.Alter], t.List[TableAlterOperation]],
@@ -386,11 +387,48 @@ class DorisEngineAdapter(MySQLEngineAdapter):
         for alter_expression in [
             x.expression if isinstance(x, TableAlterOperation) else x for x in alter_expressions
         ]:
+            table = (
+                alter_expression.this
+                if isinstance(alter_expression, exp.Alter)
+                and isinstance(alter_expression.this, exp.Table)
+                else None
+            )
+            preserved_comments: t.Dict[str, str] = {}
+            if table is not None:
+                modified_columns = [
+                    action.this.name
+                    for action in (alter_expression.args.get("actions") or [])
+                    if isinstance(action, exp.AlterColumn)
+                    and action.args.get("dtype") is not None
+                    and isinstance(action.this, (exp.Column, exp.Identifier))
+                ]
+                if modified_columns:
+                    preserved_comments = self._get_column_comments(table, modified_columns)
+
             self.execute(alter_expression)
-            if isinstance(alter_expression, exp.Alter) and isinstance(
-                alter_expression.this, exp.Table
-            ):
-                self._wait_for_schema_change(alter_expression.this)
+            if table is not None:
+                self._wait_for_schema_change(table)
+                if preserved_comments:
+                    self._create_column_comments(table, preserved_comments)
+
+    def _get_column_comments(
+        self, table: exp.Table, column_names: t.Sequence[str]
+    ) -> t.Dict[str, str]:
+        if not column_names:
+            return {}
+        query = (
+            exp.select(exp.column("column_name"), exp.column("column_comment"))
+            .from_(exp.table_("columns", db="information_schema"))
+            .where(exp.column("table_name").eq(exp.Literal.string(table.name)))
+            .where(
+                exp.column("table_schema").eq(
+                    exp.Literal.string(table.db) if table.db else exp.func("DATABASE")
+                )
+            )
+            .where(exp.column("column_name").isin(*(exp.Literal.string(c) for c in column_names)))
+        )
+        rows = self.fetchall(query)
+        return {str(col): str(comment) for col, comment in rows if comment}
 
     def _wait_for_schema_change(
         self,

@@ -388,3 +388,46 @@ def test_alter_table_raises_on_timeout(
     )
     with pytest.raises(SQLMeshError, match="Timed out waiting for Doris schema change"):
         adapter.alter_table(add_ops)
+
+
+def test_alter_table_preserves_column_comments(make_mocked_engine_adapter: t.Callable):
+    adapter = make_mocked_engine_adapter(DorisEngineAdapter)
+    adapter.cursor.description = [("JobId",), ("State",), ("Msg",)]
+    adapter.cursor.fetchall.return_value = [("x", "important")]
+    adapter.cursor.fetchone.return_value = ("1", "FINISHED", "")
+
+    alter_ops = adapter.schema_differ.compare_columns(
+        "rv.cur",
+        {"id": exp.DataType.build("INT"), "x": exp.DataType.build("VARCHAR(10)")},
+        {"id": exp.DataType.build("INT"), "x": exp.DataType.build("VARCHAR(20)")},
+    )
+    adapter.alter_table(alter_ops)
+
+    assert to_sql_calls(adapter) == [
+        "SELECT column_name, column_comment FROM information_schema.`columns` WHERE (table_name = 'cur' AND table_schema = 'rv') AND column_name IN ('x')",
+        "ALTER TABLE `rv`.`cur` MODIFY COLUMN `x` VARCHAR(20)",
+        "SHOW ALTER TABLE COLUMN FROM `rv` WHERE TableName = 'cur' ORDER BY CreateTime DESC LIMIT 1",
+        "ALTER TABLE `rv`.`cur` MODIFY COLUMN `x` COMMENT 'important'",
+    ]
+
+
+def test_alter_table_skips_empty_column_comments_and_uses_database_when_unqualified(
+    make_mocked_engine_adapter: t.Callable,
+):
+    adapter = make_mocked_engine_adapter(DorisEngineAdapter)
+    adapter.cursor.description = [("JobId",), ("State",), ("Msg",)]
+    adapter.cursor.fetchall.return_value = [("x", "")]
+    adapter.cursor.fetchone.return_value = ("1", "FINISHED", "")
+
+    alter_ops = adapter.schema_differ.compare_columns(
+        "cur",
+        {"id": exp.DataType.build("INT"), "x": exp.DataType.build("VARCHAR(10)")},
+        {"id": exp.DataType.build("INT"), "x": exp.DataType.build("VARCHAR(20)")},
+    )
+    adapter.alter_table(alter_ops)
+
+    assert to_sql_calls(adapter) == [
+        "SELECT column_name, column_comment FROM information_schema.`columns` WHERE (table_name = 'cur' AND table_schema = DATABASE()) AND column_name IN ('x')",
+        "ALTER TABLE `cur` MODIFY COLUMN `x` VARCHAR(20)",
+        "SHOW ALTER TABLE COLUMN WHERE TableName = 'cur' ORDER BY CreateTime DESC LIMIT 1",
+    ]
