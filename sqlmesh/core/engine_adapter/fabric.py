@@ -104,11 +104,8 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
 
             connection_factory_or_pool = connection_factory
 
+        # MSSQLEngineAdapter sets SUPPORTS_TRANSACTIONS from the autocommit setting.
         super().__init__(connection_factory_or_pool, *args, **kwargs)
-        # With autocommit each statement commits on its own, so begin / rollback do nothing.
-        # A missing setting means autocommit is off, which is the MSSQL driver default.
-        # Connection configs always pass the setting explicitly.
-        self.SUPPORTS_TRANSACTIONS = not self._extra_config.get("autocommit")
 
     @property
     def _target_catalog(self) -> t.Optional[str]:

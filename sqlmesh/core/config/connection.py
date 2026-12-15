@@ -1895,7 +1895,10 @@ class MSSQLConnectionConfig(ConnectionConfig):
 
     @property
     def _extra_engine_config(self) -> t.Dict[str, t.Any]:
-        return {"catalog_support": CatalogSupport.REQUIRES_SET_CATALOG}
+        return {
+            "catalog_support": CatalogSupport.REQUIRES_SET_CATALOG,
+            "autocommit": self.autocommit,
+        }
 
 
 class AzureSQLConnectionConfig(MSSQLConnectionConfig):
@@ -1905,7 +1908,10 @@ class AzureSQLConnectionConfig(MSSQLConnectionConfig):
 
     @property
     def _extra_engine_config(self) -> t.Dict[str, t.Any]:
-        return {"catalog_support": CatalogSupport.SINGLE_CATALOG_ONLY}
+        return {
+            "catalog_support": CatalogSupport.SINGLE_CATALOG_ONLY,
+            "autocommit": self.autocommit,
+        }
 
 
 class FabricConnectionConfig(MSSQLConnectionConfig):
