@@ -16,7 +16,7 @@ from tenacity import (
     wait_exponential,
 )
 from sqlmesh.core.engine_adapter.mssql import MSSQLEngineAdapter
-from sqlmesh.core.dialect import to_schema
+from sqlmesh.core.dialect import make_drop_exp, to_schema
 from sqlmesh.core.engine_adapter.shared import (
     CommentCreationTable,
     CommentCreationView,
@@ -195,14 +195,14 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
 
     def _create_catalog(self, catalog_name: exp.Identifier) -> None:
         """Create a catalog (warehouse) in Microsoft Fabric via REST API."""
-        warehouse_name = catalog_name.sql(dialect=self.dialect, identify=False)
+        warehouse_name = catalog_name.name
         logger.info(f"Creating Fabric warehouse: {warehouse_name}")
 
         self.api_client.create_warehouse(warehouse_name)
 
     def _drop_catalog(self, catalog_name: exp.Identifier) -> None:
         """Drop a catalog (warehouse) in Microsoft Fabric via REST API."""
-        warehouse_name = catalog_name.sql(dialect=self.dialect, identify=False)
+        warehouse_name = catalog_name.name
 
         logger.info(f"Deleting Fabric warehouse: {warehouse_name}")
         self.api_client.delete_warehouse(warehouse_name)
@@ -582,7 +582,7 @@ class FabricEngineAdapter(MSSQLEngineAdapter):
                             exp.Alter(
                                 this=table_name_without_catalog.copy(),
                                 kind="TABLE",
-                                actions=[exp.Drop(this=column_to_alter.copy(), kind="COLUMN")],
+                                actions=[make_drop_exp(column_to_alter.copy(), kind="COLUMN")],
                             )
                         )
                         self.execute(drop_sql)
