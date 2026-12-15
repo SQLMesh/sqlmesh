@@ -107,6 +107,14 @@ def _build_doris_schema_differ_kwargs(dialect: str = "doris") -> t.Dict[str, t.A
             int_t.this: [(11,)],
             bigint_t.this: [(20,)],
         },
+        # Exclude USERDEFINED so distinct UDTs (e.g. LARGEINT vs IPV4/IPV6) are not
+        # matched by the generic same-DType precision-increase rule.
+        "precision_increase_allowed_types": {
+            char_t.this,
+            varchar_t.this,
+            datetime_t.this,
+            decimal_t.this,
+        },
         "types_with_unlimited_length": {
             string_t.this: {varchar_t.this, char_t.this, string_t.this},
             varchar_t.this: {varchar_t.this, char_t.this},

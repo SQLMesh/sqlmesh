@@ -509,7 +509,9 @@ def test_schema_differ_type_widening(make_mocked_engine_adapter: t.Callable):
         ("c_flt", "FLOAT", "DOUBLE"),
         ("c_dbl", "DOUBLE", "STRING"),
         ("c_vch", "VARCHAR(20)", "STRING"),
+        ("c_vch_len", "VARCHAR(20)", "VARCHAR(100)"),
         ("c_chr", "CHAR(5)", "VARCHAR"),
+        ("c_chr_len", "CHAR(5)", "CHAR(10)"),
         ("c_date", "DATE", "DATETIME"),
         ("c_dt0", "DATETIME(0)", "DATETIME(3)"),
     ]
@@ -527,7 +529,9 @@ def test_schema_differ_type_widening(make_mocked_engine_adapter: t.Callable):
         "ALTER TABLE `db`.`t` MODIFY COLUMN `c_flt` DOUBLE",
         "ALTER TABLE `db`.`t` MODIFY COLUMN `c_dbl` STRING",
         "ALTER TABLE `db`.`t` MODIFY COLUMN `c_vch` STRING",
+        "ALTER TABLE `db`.`t` MODIFY COLUMN `c_vch_len` VARCHAR(100)",
         "ALTER TABLE `db`.`t` MODIFY COLUMN `c_chr` VARCHAR",
+        "ALTER TABLE `db`.`t` MODIFY COLUMN `c_chr_len` CHAR(10)",
         "ALTER TABLE `db`.`t` MODIFY COLUMN `c_date` DATETIME",
         "ALTER TABLE `db`.`t` MODIFY COLUMN `c_dt0` DATETIME(3)",
     ]
@@ -545,6 +549,20 @@ def test_schema_differ_type_widening(make_mocked_engine_adapter: t.Callable):
     )
     assert all(op.is_destructive for op in narrowing_ops)
     assert len(narrowing_ops) == 4
+
+    udt_ops = adapter.schema_differ.compare_columns(
+        "db.t",
+        {
+            "u1": exp.DataType.build("LARGEINT", dialect="doris", udt=True),
+            "u2": exp.DataType.build("IPV4", dialect="doris", udt=True),
+        },
+        {
+            "u1": exp.DataType.build("IPV4", dialect="doris", udt=True),
+            "u2": exp.DataType.build("IPV6", dialect="doris", udt=True),
+        },
+    )
+    assert all(op.is_destructive for op in udt_ops)
+    assert len(udt_ops) == 4
 
 
 def test_columns_normalizes_nested_largeint_and_ip_types(make_mocked_engine_adapter: t.Callable):
