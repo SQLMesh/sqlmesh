@@ -5,7 +5,7 @@ gateways:
       type: duckdb
       catalogs:
         memory: ':memory:'
-        testing: "{{ var('tmp_path') }}/testing.duckdb"
+        testing: '{{ var("tmp_path") | replace("'", "''") }}/testing.duckdb'
 
   # Databases with docker images available
   inttest_trino_hive:
@@ -121,6 +121,16 @@ gateways:
   inttest_starrocks:
     connection:
       type: starrocks
+      host: {{ env_var('DOCKER_HOSTNAME', 'localhost') }}
+      port: 9030
+      user: root
+      password: ""
+      check_import: false
+    state_connection:
+      type: duckdb
+  inttest_doris:
+    connection:
+      type: doris
       host: {{ env_var('DOCKER_HOSTNAME', 'localhost') }}
       port: 9030
       user: root
