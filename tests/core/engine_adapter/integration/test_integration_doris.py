@@ -298,7 +298,9 @@ def test_complex_types_and_type_widening(ctx: TestContext):
     complex_cols = {
         "id": exp.DataType.build("INT", dialect="doris"),
         "arr_col": exp.DataType.build("ARRAY<INT>", dialect="doris"),
+        "arr_large_col": DorisEngineAdapter._parse_describe_type("array<largeint>"),
         "map_col": exp.DataType.build("MAP<STRING, INT>", dialect="doris"),
+        "map_large_col": DorisEngineAdapter._parse_describe_type("map<string, largeint>"),
         "json_col": exp.DataType.build("JSON", dialect="doris"),
         "var_col": exp.DataType.build("VARIANT", dialect="doris"),
         "large_col": exp.DataType.build("LARGEINT", dialect="doris", udt=True),
@@ -311,13 +313,44 @@ def test_complex_types_and_type_widening(ctx: TestContext):
     complex_sql = complex_tbl.sql(dialect="doris", identify=True)
     adapter.execute(
         f"INSERT INTO {complex_sql} VALUES "
-        "(1, [1, 2], {'a': 10}, '{\"k\": \"v\"}', '{\"x\": 42}', 170141183460469231731687303715884105727)"
+        "(1, [1, 2], [170141183460469231731687303715884105727], {'a': 10}, "
+        "{'k': 170141183460469231731687303715884105727}, "
+        '\'{"k": "v"}\', \'{"x": 42}\', 170141183460469231731687303715884105727)'
     )
 
     described_complex = adapter.columns(complex_tbl)
     assert adapter.schema_differ.compare_columns(complex_tbl, described_complex, complex_cols) == []
+    assert described_complex["arr_large_col"].sql(dialect="doris") == "ARRAY<LARGEINT>"
+    assert described_complex["map_large_col"].sql(dialect="doris") == "MAP<STRING, LARGEINT>"
     row = adapter.fetchone(f"SELECT id, arr_col, large_col FROM {complex_sql}")
     assert row is not None and row[0] == 1
+
+    arr_cur_tbl = ctx.table("arr_int_to_large_cur")
+    arr_tgt_tbl = ctx.table("arr_int_to_large_tgt")
+    adapter.create_table(
+        arr_cur_tbl,
+        {
+            "id": exp.DataType.build("INT", dialect="doris"),
+            "arr_val": exp.DataType.build("ARRAY<INT>", dialect="doris"),
+        },
+        table_properties={"duplicate_key": parse_one("id")},
+    )
+    adapter.create_table(
+        arr_tgt_tbl,
+        {
+            "id": exp.DataType.build("INT", dialect="doris"),
+            "arr_val": DorisEngineAdapter._parse_describe_type("array<largeint>"),
+        },
+        table_properties={"duplicate_key": parse_one("id")},
+    )
+    arr_ops = adapter.get_alter_operations(arr_cur_tbl, arr_tgt_tbl)
+    assert [op.expression.sql(dialect="doris", identify=True) for op in arr_ops] == [
+        f"ALTER TABLE {arr_cur_tbl.sql(dialect='doris', identify=True)} DROP COLUMN `arr_val`",
+        f"ALTER TABLE {arr_cur_tbl.sql(dialect='doris', identify=True)} ADD COLUMN `arr_val` ARRAY<LARGEINT>",
+    ]
+    assert all(op.is_destructive for op in arr_ops)
+    adapter.alter_table(arr_ops)
+    assert adapter.columns(arr_cur_tbl)["arr_val"].sql(dialect="doris") == "ARRAY<LARGEINT>"
 
     struct_tbl = ctx.table("struct_tbl")
     struct_sql = struct_tbl.sql(dialect="doris", identify=True)
@@ -363,3 +396,60 @@ def test_complex_types_and_type_widening(ctx: TestContext):
         adapter.schema_differ.compare_columns(widen_tbl, adapter.columns(widen_tbl), target_cols)
         == []
     )
+
+    # UNIQUE KEY tables distribute by the key columns: widening key `id` must be destructive,
+    # while widening non-key `val` remains additive and succeeds with ignore_destructive=True.
+    uk_cur_tbl = ctx.table("uk_widen_cur")
+    uk_tgt_tbl = ctx.table("uk_widen_tgt")
+    adapter.create_table(
+        uk_cur_tbl,
+        {"id": exp.DataType.build("INT"), "val": exp.DataType.build("INT")},
+        table_properties={"unique_key": parse_one("id")},
+    )
+    adapter.create_table(
+        uk_tgt_tbl,
+        {"id": exp.DataType.build("BIGINT"), "val": exp.DataType.build("BIGINT")},
+        table_properties={"unique_key": parse_one("id")},
+    )
+    uk_ops = adapter.get_alter_operations(uk_cur_tbl, uk_tgt_tbl)
+    uk_by_col = {op.column_parts[0].name: op for op in uk_ops}  # type: ignore[attr-defined]
+    assert uk_by_col["id"].is_destructive and not uk_by_col["id"].is_additive
+    assert uk_by_col["val"].is_additive and not uk_by_col["val"].is_destructive
+    uk_additive = adapter.get_alter_operations(uk_cur_tbl, uk_tgt_tbl, ignore_destructive=True)
+    assert [op.column_parts[0].name for op in uk_additive] == ["val"]  # type: ignore[attr-defined]
+    adapter.alter_table(uk_additive)
+    assert adapter.columns(uk_cur_tbl)["val"] == exp.DataType.build("BIGINT")
+
+    # Partition columns are immutable in Doris: widening `ds` must be marked destructive.
+    part_cur_tbl = ctx.table("part_widen_cur")
+    part_tgt_tbl = ctx.table("part_widen_tgt")
+    adapter.create_table(
+        part_cur_tbl,
+        {
+            "id": exp.DataType.build("INT"),
+            "ds": exp.DataType.build("DATE"),
+            "val": exp.DataType.build("INT"),
+        },
+        table_properties={
+            "duplicate_key": parse_one("(id, ds)"),
+            "partition_by": parse_one("RANGE(ds)"),
+            "distributed_by": "HASH(id) BUCKETS 1",
+        },
+    )
+    adapter.create_table(
+        part_tgt_tbl,
+        {
+            "id": exp.DataType.build("INT"),
+            "ds": exp.DataType.build("DATETIME"),
+            "val": exp.DataType.build("BIGINT"),
+        },
+        table_properties={
+            "duplicate_key": parse_one("(id, ds)"),
+            "partition_by": parse_one("RANGE(ds)"),
+            "distributed_by": "HASH(id) BUCKETS 1",
+        },
+    )
+    part_ops = adapter.get_alter_operations(part_cur_tbl, part_tgt_tbl)
+    part_by_col = {op.column_parts[0].name: op for op in part_ops}  # type: ignore[attr-defined]
+    assert part_by_col["ds"].is_destructive and not part_by_col["ds"].is_additive
+    assert part_by_col["val"].is_additive and not part_by_col["val"].is_destructive

@@ -545,3 +545,170 @@ def test_schema_differ_type_widening(make_mocked_engine_adapter: t.Callable):
     )
     assert all(op.is_destructive for op in narrowing_ops)
     assert len(narrowing_ops) == 4
+
+
+def test_columns_normalizes_nested_largeint_and_ip_types(make_mocked_engine_adapter: t.Callable):
+    adapter = make_mocked_engine_adapter(DorisEngineAdapter)
+    adapter.cursor.fetchall.return_value = [
+        ("arr_l", "array<largeint>"),
+        ("arr_l40", "array<largeint(40)>"),
+        ("map_l", "map<varchar(65533),largeint>"),
+        ("struct_l", "struct<`a`:largeint NULL,`b`:int NULL>"),
+        ("arr_struct_l", "array<struct<`largeint`:largeint NULL>>"),
+        ("arr_v4", "array<ipv4>"),
+        ("arr_v6", "array<ipv6>"),
+    ]
+
+    cols = adapter.columns("db.t")
+    rendered = {k: v.sql(dialect="doris") for k, v in cols.items()}
+    assert rendered == {
+        "arr_l": "ARRAY<LARGEINT>",
+        "arr_l40": "ARRAY<LARGEINT>",
+        "map_l": "MAP<VARCHAR(65533), LARGEINT>",
+        "struct_l": "STRUCT<a LARGEINT, b INT>",
+        "arr_struct_l": "ARRAY<STRUCT<`largeint` LARGEINT>>",
+        "arr_v4": "ARRAY<IPV4>",
+        "arr_v6": "ARRAY<IPV6>",
+    }
+
+    diff_ops = adapter.schema_differ.compare_columns(
+        "db.t",
+        {"x": exp.DataType.build("ARRAY<INT>", dialect="doris")},
+        {"x": cols["arr_l"]},
+    )
+    assert [op.expression.sql(dialect="doris", identify=True) for op in diff_ops] == [
+        "ALTER TABLE `db`.`t` DROP COLUMN `x`",
+        "ALTER TABLE `db`.`t` ADD COLUMN `x` ARRAY<LARGEINT>",
+    ]
+    assert all(op.is_destructive for op in diff_ops)
+
+    with pytest.raises(SQLMeshError, match="Failed to parse nested Doris column type"):
+        DorisEngineAdapter._parse_describe_type("array<unknown_future_type>")
+
+
+def test_get_alter_operations_marks_constrained_columns_destructive(
+    make_mocked_engine_adapter: t.Callable, mocker: MockerFixture
+):
+    adapter = make_mocked_engine_adapter(DorisEngineAdapter)
+    mocker.patch.object(
+        adapter,
+        "columns",
+        side_effect=[
+            {"id": exp.DataType.build("INT"), "val": exp.DataType.build("INT")},
+            {"id": exp.DataType.build("BIGINT"), "val": exp.DataType.build("BIGINT")},
+        ],
+    )
+    adapter.cursor.fetchone.return_value = (
+        "t",
+        "CREATE TABLE `t` (\n"
+        "  `id` int NULL,\n"
+        "  `val` int NULL\n"
+        ") ENGINE=OLAP\n"
+        "UNIQUE KEY(`id`)\n"
+        "COMMENT 'DISTRIBUTED BY HASH(`val`)'\n"
+        "DISTRIBUTED BY HASH(`id`) BUCKETS AUTO",
+    )
+
+    ops = adapter.get_alter_operations("db.t", "db.t_tmp")
+    by_col = {op.column_parts[0].name: op for op in ops}
+    assert by_col["id"].is_destructive and not by_col["id"].is_additive
+    assert by_col["val"].is_additive and not by_col["val"].is_destructive
+    assert to_sql_calls(adapter) == ["SHOW CREATE TABLE `db`.`t`"]
+
+    # ignore_destructive=True drops only the destructive MODIFY (`id`) and keeps additive (`val`)
+    mocker.patch.object(
+        adapter,
+        "columns",
+        side_effect=[
+            {"id": exp.DataType.build("INT"), "val": exp.DataType.build("INT")},
+            {"id": exp.DataType.build("BIGINT"), "val": exp.DataType.build("BIGINT")},
+        ],
+    )
+    adapter.cursor.fetchone.return_value = (
+        "t",
+        "CREATE TABLE `t` (`id` int, `val` int) UNIQUE KEY(`id`) DISTRIBUTED BY HASH(`id`)",
+    )
+    non_destructive = adapter.get_alter_operations("db.t", "db.t_tmp", ignore_destructive=True)
+    assert [op.column_parts[0].name for op in non_destructive] == ["val"]
+    assert all(op.is_additive for op in non_destructive)
+
+    # ignore_additive=True keeps only the destructive MODIFY (`id`) and drops additive (`val`)
+    mocker.patch.object(
+        adapter,
+        "columns",
+        side_effect=[
+            {"id": exp.DataType.build("INT"), "val": exp.DataType.build("INT")},
+            {"id": exp.DataType.build("BIGINT"), "val": exp.DataType.build("BIGINT")},
+        ],
+    )
+    adapter.cursor.fetchone.return_value = (
+        "t",
+        "CREATE TABLE `t` (`id` int, `val` int) UNIQUE KEY(`id`) DISTRIBUTED BY HASH(`id`)",
+    )
+    destructive_only = adapter.get_alter_operations("db.t", "db.t_tmp", ignore_additive=True)
+    assert [op.column_parts[0].name for op in destructive_only] == ["id"]
+    assert all(op.is_destructive for op in destructive_only)
+
+
+def test_get_alter_operations_partitions_keys_and_no_show_on_add_only(
+    make_mocked_engine_adapter: t.Callable, mocker: MockerFixture
+):
+    adapter = make_mocked_engine_adapter(DorisEngineAdapter)
+
+    # Range partition, auto range partition, list partition, and non-hash DUPLICATE KEY rules
+    mocker.patch.object(
+        adapter,
+        "columns",
+        side_effect=[
+            {
+                "k1": exp.DataType.build("INT"),
+                "k2": exp.DataType.build("INT"),
+                "k3": exp.DataType.build("VARCHAR(20)"),
+                "ds": exp.DataType.build("DATE"),
+            },
+            {
+                "k1": exp.DataType.build("BIGINT"),
+                "k2": exp.DataType.build("BIGINT"),
+                "k3": exp.DataType.build("STRING"),
+                "ds": exp.DataType.build("DATETIME"),
+            },
+        ],
+    )
+    adapter.cursor.fetchone.return_value = (
+        "t",
+        "CREATE TABLE `t` (`k1` int, `k2` int, `k3` varchar(20), `ds` date) "
+        "DUPLICATE KEY(`k1`, `k2`, `k3`, `ds`) "
+        "AUTO PARTITION BY RANGE (date_trunc(`ds`, 'day')) () "
+        "DISTRIBUTED BY HASH(`k1`) BUCKETS AUTO",
+    )
+    ops = adapter.get_alter_operations("db.t", "db.t_tmp")
+    by_col = {op.column_parts[0].name: op for op in ops}
+    assert by_col["k1"].is_destructive  # distribution column
+    assert by_col["k2"].is_additive  # non-distribution key column INT -> BIGINT allowed
+    assert by_col["k3"].is_destructive  # KEY column VARCHAR -> STRING forbidden
+    assert by_col["ds"].is_destructive  # auto-partition column
+
+    # LIST partition extraction
+    immutable_cols, key_cols = DorisEngineAdapter._extract_ddl_constrained_columns(
+        "CREATE TABLE `t` (`region` varchar(20), `v` int) "
+        "AGGREGATE KEY(`region`) "
+        "PARTITION BY LIST(`region`) () "
+        "DISTRIBUTED BY RANDOM BUCKETS AUTO"
+    )
+    assert immutable_cols == {"region"}
+    assert key_cols == {"region"}
+
+    # Add-only alter must not issue SHOW CREATE TABLE
+    adapter.cursor.reset_mock()
+    mocker.patch.object(
+        adapter,
+        "columns",
+        side_effect=[
+            {"id": exp.DataType.build("INT")},
+            {"id": exp.DataType.build("INT"), "extra": exp.DataType.build("INT")},
+        ],
+    )
+    add_ops = adapter.get_alter_operations("db.t", "db.t_tmp")
+    assert len(add_ops) == 1
+    assert add_ops[0].is_additive
+    assert to_sql_calls(adapter) == []

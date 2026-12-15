@@ -7,8 +7,9 @@ import logging
 import re
 import time
 import typing as t
+from dataclasses import replace
 
-from sqlglot import exp, parse_one
+from sqlglot import Dialect, TokenType, exp, parse_one
 
 from sqlmesh.core.engine_adapter.base import EngineAdapter, _decoded_str
 from sqlmesh.core.engine_adapter.mysql import MySQLEngineAdapter
@@ -16,7 +17,10 @@ from sqlmesh.core.engine_adapter.shared import (
     CommentCreationView,
     set_catalog,
 )
-from sqlmesh.core.schema_diff import TableAlterOperation
+from sqlmesh.core.schema_diff import (
+    TableAlterChangeColumnTypeOperation,
+    TableAlterOperation,
+)
 from sqlmesh.utils import columns_to_types_all_known
 from sqlmesh.utils.errors import SQLMeshError
 
@@ -31,6 +35,47 @@ logger = logging.getLogger(__name__)
 _BUCKETS_RE = re.compile(r"^(.+?)(?:\s+BUCKETS\s+(\d+|AUTO))?$", re.IGNORECASE)
 _HASH_RE = re.compile(r"^HASH\s*\((.+)\)$", re.IGNORECASE)
 _PARTITION_FUNC_RE = re.compile(r"^(RANGE|LIST)\s*\((.+)\)$", re.IGNORECASE)
+
+# sqlglot's Doris tokenizer does not recognize these UDTs inside nested types
+# (ARRAY<...>, MAP<...>, STRUCT<...>) and drops them unless mapped via placeholders.
+_NESTED_UDT_PLACEHOLDERS = (
+    (
+        re.compile(r"\bLARGEINT(?:\(\d+\)|\b)(?!\s*`?\s*:)", flags=re.IGNORECASE),
+        "INT128",
+        exp.DataType.Type.INT128,
+        "LARGEINT",
+    ),
+    (
+        re.compile(r"\bIPV4\b(?!\s*`?\s*:)", flags=re.IGNORECASE),
+        "UINT128",
+        exp.DataType.Type.UINT128,
+        "IPV4",
+    ),
+    (
+        re.compile(r"\bIPV6\b(?!\s*`?\s*:)", flags=re.IGNORECASE),
+        "UINT256",
+        exp.DataType.Type.UINT256,
+        "IPV6",
+    ),
+)
+
+_DDL_SKIP_TOKEN_TYPES = {
+    TokenType.L_PAREN,
+    TokenType.R_PAREN,
+    TokenType.COMMA,
+    TokenType.STRING,
+    TokenType.NUMBER,
+    TokenType.NULL,
+    TokenType.TRUE,
+    TokenType.FALSE,
+}
+
+# Doris forbids ALTER TABLE ... MODIFY COLUMN to these target types on KEY columns.
+_NON_KEY_WIDENING_TYPES = {
+    exp.DataType.Type.TEXT,
+    exp.DataType.Type.FLOAT,
+    exp.DataType.Type.DOUBLE,
+}
 
 
 def _build_doris_schema_differ_kwargs(dialect: str = "doris") -> t.Dict[str, t.Any]:
@@ -122,12 +167,6 @@ class DorisEngineAdapter(MySQLEngineAdapter):
         )
         normalized = re.sub(r"\bDATEV2\b(?!\s*`?\s*:)", "DATE", normalized, flags=re.IGNORECASE)
         normalized = re.sub(r"\bJSONB\b(?!\s*`?\s*:)", "JSON", normalized, flags=re.IGNORECASE)
-        normalized = re.sub(
-            r"\bLARGEINT(?:\(\d+\)|\b)(?!\s*`?\s*:)",
-            "LARGEINT",
-            normalized,
-            flags=re.IGNORECASE,
-        )
         normalized = re.sub(r"\bTINYINT\(1\)", "BOOLEAN", normalized, flags=re.IGNORECASE)
         normalized = re.sub(
             r"\b(TINYINT|SMALLINT|INT|BIGINT)\(\d+\)",
@@ -135,7 +174,24 @@ class DorisEngineAdapter(MySQLEngineAdapter):
             normalized,
             flags=re.IGNORECASE,
         )
+
+        substituted_udts: t.List[t.Tuple[exp.DType, str]] = []
+        for pattern, placeholder, placeholder_type, target_udt in _NESTED_UDT_PLACEHOLDERS:
+            normalized, count = pattern.subn(placeholder, normalized)
+            if count:
+                substituted_udts.append((placeholder_type, target_udt))
+
         dtype = exp.DataType.build(normalized, dialect=cls.DIALECT, udt=True)
+
+        for placeholder_type, target_udt in substituted_udts:
+            udt_node = exp.DataType.build(target_udt, dialect=cls.DIALECT, udt=True)
+            if dtype.is_type(placeholder_type):
+                dtype = udt_node
+            else:
+                for node in list(dtype.find_all(exp.DataType)):
+                    if node.is_type(placeholder_type):
+                        node.replace(udt_node.copy())
+
         for col_def in dtype.find_all(exp.ColumnDef):
             if isinstance(col_def.this, exp.Identifier) and col_def.this.quoted:
                 col_def.this.set("quoted", False)
@@ -151,7 +207,164 @@ class DorisEngineAdapter(MySQLEngineAdapter):
                 )
             ]
             col_def.set("constraints", constraints or None)
+
+        if "<" in raw_type:
+            for node in dtype.find_all(exp.DataType):
+                if (
+                    node.this in (exp.DataType.Type.ARRAY, exp.DataType.Type.STRUCT)
+                    and not node.expressions
+                ) or (node.this == exp.DataType.Type.MAP and len(node.expressions) < 2):
+                    raise SQLMeshError(f"Failed to parse nested Doris column type: {raw_type!r}")
+
         return dtype
+
+    # Override: Doris forbids ALTER TABLE ... MODIFY COLUMN on distribution, partition,
+    # and MOW cluster-key columns, and restricts widening KEY columns to TEXT/FLOAT/DOUBLE.
+    # Reclassify those column modifications as destructive so plans halt before apply.
+    def get_alter_operations(
+        self,
+        current_table_name: TableName,
+        target_table_name: TableName,
+        *,
+        ignore_destructive: bool = False,
+        ignore_additive: bool = False,
+    ) -> t.List[TableAlterOperation]:
+        operations = t.cast(
+            t.List[TableAlterOperation],
+            self.schema_differ.compare_columns(
+                current_table_name,
+                self.columns(current_table_name),
+                self.columns(target_table_name),
+                ignore_destructive=ignore_destructive,
+                ignore_additive=False,
+            ),
+        )
+        if any(
+            isinstance(op, TableAlterChangeColumnTypeOperation) and not op.is_destructive
+            for op in operations
+        ):
+            immutable_cols, key_cols = self._get_table_constrained_columns(current_table_name)
+            if immutable_cols or key_cols:
+                operations = [
+                    replace(op, is_part_of_destructive_change=True)
+                    if (
+                        isinstance(op, TableAlterChangeColumnTypeOperation)
+                        and not op.is_destructive
+                        and (
+                            op.column_parts[0].name.lower() in immutable_cols
+                            or (
+                                op.column_parts[0].name.lower() in key_cols
+                                and op.column_type.this in _NON_KEY_WIDENING_TYPES
+                            )
+                        )
+                    )
+                    else op
+                    for op in operations
+                ]
+
+        return [
+            op
+            for op in operations
+            if not (ignore_destructive and op.is_destructive)
+            and not (ignore_additive and op.is_additive)
+        ]
+
+    def _get_table_constrained_columns(
+        self, table_name: TableName
+    ) -> t.Tuple[t.Set[str], t.Set[str]]:
+        table_sql = exp.to_table(table_name).sql(dialect=self.dialect, identify=True)
+        self.execute(f"SHOW CREATE TABLE {table_sql}")
+        row = self.cursor.fetchone()
+        if isinstance(row, (tuple, list)) and len(row) >= 2 and row[1]:
+            return self._extract_ddl_constrained_columns(_decoded_str(row[1]))
+        return set(), set()
+
+    @classmethod
+    def _extract_ddl_constrained_columns(
+        cls, create_table_sql: str
+    ) -> t.Tuple[t.Set[str], t.Set[str]]:
+        """Extract immutable (distribution/partition/cluster-key) and KEY column names from CREATE TABLE DDL."""
+        tokens = Dialect.get_or_raise(cls.DIALECT).tokenize(create_table_sql)
+        n = len(tokens)
+        i = 0
+        while i < n and tokens[i].token_type != TokenType.L_PAREN:
+            if tokens[i].token_type == TokenType.VIEW:
+                return set(), set()
+            i += 1
+        if i >= n:
+            return set(), set()
+
+        depth = 0
+        while i < n:
+            tt = tokens[i].token_type
+            if tt == TokenType.L_PAREN:
+                depth += 1
+            elif tt == TokenType.R_PAREN:
+                depth -= 1
+                if depth == 0:
+                    i += 1
+                    break
+            i += 1
+
+        def read_paren_columns(start: int) -> t.Tuple[t.Set[str], int]:
+            if start >= n or tokens[start].token_type != TokenType.L_PAREN:
+                return set(), start
+            cols: t.Set[str] = set()
+            d = 0
+            j = start
+            while j < n:
+                tok = tokens[j]
+                if tok.token_type == TokenType.L_PAREN:
+                    d += 1
+                elif tok.token_type == TokenType.R_PAREN:
+                    d -= 1
+                    if d == 0:
+                        return cols, j + 1
+                elif tok.token_type not in _DDL_SKIP_TOKEN_TYPES:
+                    if not (j + 1 < n and tokens[j + 1].token_type == TokenType.L_PAREN):
+                        cols.add(tok.text.lower())
+                j += 1
+            return cols, j
+
+        immutable_cols: t.Set[str] = set()
+        key_cols: t.Set[str] = set()
+        while i < n:
+            tok = tokens[i]
+            word = tok.text.upper()
+            if word == "PROPERTIES" and i + 1 < n and tokens[i + 1].token_type == TokenType.L_PAREN:
+                break
+            if (
+                word == "DISTRIBUTED"
+                and i + 3 < n
+                and tokens[i + 1].text.upper() == "BY"
+                and tokens[i + 2].text.upper() == "HASH"
+            ):
+                cols, i = read_paren_columns(i + 3)
+                immutable_cols.update(cols)
+                continue
+            if (
+                tok.token_type == TokenType.PARTITION_BY
+                and i + 2 < n
+                and tokens[i + 1].text.upper() in ("RANGE", "LIST")
+            ):
+                cols, i = read_paren_columns(i + 2)
+                immutable_cols.update(cols)
+                continue
+            if tok.token_type == TokenType.ORDER_BY and i + 1 < n:
+                cols, i = read_paren_columns(i + 1)
+                immutable_cols.update(cols)
+                continue
+            if (
+                word in ("UNIQUE", "DUPLICATE", "AGGREGATE")
+                and i + 2 < n
+                and tokens[i + 1].text.upper() == "KEY"
+            ):
+                cols, i = read_paren_columns(i + 2)
+                key_cols.update(cols)
+                continue
+            i += 1
+
+        return immutable_cols, key_cols
 
     # Override: No capability flag converts unconditional DELETE ... WHERE TRUE
     # (emitted by replace_query / SCD_TYPE_2 when SUPPORTS_REPLACE_TABLE = False) to
