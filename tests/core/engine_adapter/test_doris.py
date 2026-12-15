@@ -2,13 +2,14 @@
 
 # type: ignore
 import typing as t
-from unittest.mock import call
+from unittest.mock import MagicMock, call
 
 import pandas as pd  # noqa: TID253
 import pytest
 from pytest_mock.plugin import MockerFixture
 from sqlglot import exp, parse_one
 
+from sqlmesh.core.config.connection import DorisConnectionConfig
 from sqlmesh.core.engine_adapter import DorisEngineAdapter
 from sqlmesh.core.engine_adapter.shared import (
     CatalogSupport,
@@ -573,4 +574,36 @@ def test_alter_table_switches_to_internal_and_restores_external_catalog(
         "SWITCH `internal`",
         "SHOW ALTER TABLE COLUMN FROM `analytics` WHERE TableName = 'events' ORDER BY CreateTime DESC LIMIT 1",
         "SWITCH `iceberg`",
+    ]
+
+
+def test_fetchdf_initializes_cursor_with_catalog_and_database(mocker: MockerFixture):
+    cfg = DorisConnectionConfig(
+        host="doris-fe",
+        user="admin",
+        catalog="iceberg",
+        database="analytics",
+        check_import=False,
+    )
+    events: t.List[str] = []
+    cursor = MagicMock()
+    cursor.execute.side_effect = lambda sql: events.append(f"cursor:{sql}")
+    conn = MagicMock()
+    conn.cursor.return_value = cursor
+
+    def fake_read_sql_query(sql: str, con: t.Any, **kwargs: t.Any) -> pd.DataFrame:
+        assert con is conn
+        events.append(f"read_sql_query:{sql}")
+        return pd.DataFrame({"x": [1]})
+
+    mocker.patch("pandas.io.sql.read_sql_query", side_effect=fake_read_sql_query)
+
+    adapter = DorisEngineAdapter(lambda: conn, cursor_init=cfg._cursor_init)
+    df = adapter.fetchdf("SELECT 1")
+
+    assert list(df["x"]) == [1]
+    assert events == [
+        "cursor:SWITCH `iceberg`",
+        "cursor:USE `analytics`",
+        "read_sql_query:SELECT 1",
     ]

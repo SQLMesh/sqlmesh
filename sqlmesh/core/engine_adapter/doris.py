@@ -25,7 +25,7 @@ from sqlmesh.utils.errors import SQLMeshError
 
 if t.TYPE_CHECKING:
     from sqlmesh.core._typing import SchemaName, TableName
-    from sqlmesh.core.engine_adapter._typing import QueryOrDF
+    from sqlmesh.core.engine_adapter._typing import DF, QueryOrDF
     from sqlmesh.core.engine_adapter.shared import SourceQuery
     from sqlmesh.core.node import IntervalUnit
 
@@ -72,6 +72,16 @@ class DorisEngineAdapter(MySQLEngineAdapter):
     def set_current_catalog(self, catalog: str) -> None:
         catalog_sql = exp.to_identifier(catalog, quoted=True).sql(dialect=self.dialect)
         self.execute(f"SWITCH {catalog_sql}")
+
+    # Override: PandasNativeFetchDFSupportMixin._fetch_native_df passes the raw pooled
+    # connection to pandas without opening self.cursor, skipping _cursor_init
+    # (SWITCH <catalog> / USE <database>) on a fresh thread. Touch self.cursor first so
+    # the configured catalog and database are active before pandas executes the query.
+    def _fetch_native_df(
+        self, query: t.Union[exp.Expr, str], quote_identifiers: bool = False
+    ) -> DF:
+        _ = self.cursor
+        return super()._fetch_native_df(query, quote_identifiers=quote_identifiers)
 
     # Override: MySQLEngineAdapter._get_data_objects queries unqualified
     # information_schema.tables and returns catalog=None; Doris exposes per-catalog
