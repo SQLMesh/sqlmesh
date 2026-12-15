@@ -140,9 +140,14 @@ class _ThreadLocalBase(_TransactionManagementMixin):
         thread_id = get_ident()
         with self._thread_cursors_lock:
             if thread_id not in self._thread_cursors:
-                self._thread_cursors[thread_id] = self.get().cursor()
+                cursor = self.get().cursor()
                 if self._cursor_init:
-                    self._cursor_init(self._thread_cursors[thread_id])
+                    try:
+                        self._cursor_init(cursor)
+                    except Exception:
+                        _try_close(cursor, "cursor")
+                        raise
+                self._thread_cursors[thread_id] = cursor
             return self._thread_cursors[thread_id]
 
     def get_attribute(self, key: str) -> t.Optional[t.Any]:
@@ -167,12 +172,16 @@ class _ThreadLocalBase(_TransactionManagementMixin):
             self._thread_transactions.add(get_ident())
 
     def commit(self) -> None:
-        self._do_commit()
-        self._discard_transaction(get_ident())
+        try:
+            self._do_commit()
+        finally:
+            self._discard_transaction(get_ident())
 
     def rollback(self) -> None:
-        self._do_rollback()
-        self._discard_transaction(get_ident())
+        try:
+            self._do_rollback()
+        finally:
+            self._discard_transaction(get_ident())
 
     @property
     def is_transaction_active(self) -> bool:
@@ -286,9 +295,14 @@ class SingletonConnectionPool(_TransactionManagementMixin):
 
     def get_cursor(self) -> t.Any:
         if not self._cursor:
-            self._cursor = self.get().cursor()
+            cursor = self.get().cursor()
             if self._cursor_init:
-                self._cursor_init(self._cursor)
+                try:
+                    self._cursor_init(cursor)
+                except Exception:
+                    _try_close(cursor, "cursor")
+                    raise
+            self._cursor = cursor
         return self._cursor
 
     def get(self) -> t.Any:
@@ -312,12 +326,16 @@ class SingletonConnectionPool(_TransactionManagementMixin):
         self._is_transaction_active = True
 
     def commit(self) -> None:
-        self._do_commit()
-        self._is_transaction_active = False
+        try:
+            self._do_commit()
+        finally:
+            self._is_transaction_active = False
 
     def rollback(self) -> None:
-        self._do_rollback()
-        self._is_transaction_active = False
+        try:
+            self._do_rollback()
+        finally:
+            self._is_transaction_active = False
 
     @property
     def is_transaction_active(self) -> bool:

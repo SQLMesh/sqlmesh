@@ -18,11 +18,12 @@ from functools import cached_property, partial
 
 from sqlglot import Dialect, exp
 from sqlglot.errors import ErrorLevel
-from sqlglot.helper import ensure_list, seq_get
+from sqlglot.helper import ensure_list, find_new_name, seq_get
 from sqlglot.optimizer.qualify_columns import quote_identifiers
 
 from sqlmesh.core.dialect import (
     add_table,
+    make_drop_exp,
     schema_,
     select_from_values_for_batch_range,
     to_schema,
@@ -457,6 +458,14 @@ class EngineAdapter:
         """Returns the catalog name of the current connection."""
         raise NotImplementedError()
 
+    def _get_current_catalog_for_set_catalog(self) -> t.Optional[str]:
+        """Catalog token @set_catalog saves and restores.
+
+        Override when get_current_catalog() reports a default catalog name but
+        the restore must keep an internal sentinel so the connection is not reopened.
+        """
+        return self.get_current_catalog()
+
     def set_current_catalog(self, catalog: str) -> None:
         """Sets the catalog name of the current connection."""
         raise NotImplementedError()
@@ -833,7 +842,9 @@ class EngineAdapter:
             and self.COMMENT_CREATION_TABLE.is_comment_command_only
             and self.comments_enabled
         ):
-            self._create_column_comments(table_name, column_descriptions)
+            self._create_column_comments(
+                table_name, column_descriptions, table_format=kwargs.get("table_format")
+            )
 
     def _build_schema_exp(
         self,
@@ -990,7 +1001,11 @@ class EngineAdapter:
         ):
             self._create_table_comment(table_name, table_description)
         if column_descriptions and schema is None and self.comments_enabled:
-            self._create_column_comments(table_name, column_descriptions)
+            self._create_column_comments(
+                table_name,
+                column_descriptions,
+                table_format=None if table_kind else kwargs.get("table_format"),
+            )
 
     def _create_table(
         self,
@@ -1198,7 +1213,7 @@ class EngineAdapter:
         if cascade and kind.upper() in self.SUPPORTED_DROP_CASCADE_OBJECT_KINDS:
             drop_args["cascade"] = cascade
 
-        self.execute(exp.Drop(this=exp.to_table(name), kind=kind, exists=exists, **drop_args))
+        self.execute(make_drop_exp(exp.to_table(name), kind=kind, exists=exists, **drop_args))
         self._clear_data_object_cache(name)
 
     def get_alter_operations(
@@ -2081,6 +2096,11 @@ class EngineAdapter:
                 prefixed_col = exp.column(column).copy()
                 prefixed_col.this.set("this", f"t_{prefixed_col.name}")
                 prefixed_unmanaged_columns.append(prefixed_col)
+            target_exists_column = find_new_name(
+                {col.name.lower() for col in prefixed_columns_to_types}
+                | {col.lower() for col in unmanaged_columns_to_types},
+                "t__exists",
+            )
             query = (
                 exp.Select()  # type: ignore
                 .select(*table_columns)
@@ -2149,6 +2169,7 @@ class EngineAdapter:
                     "joined",
                     exp.select(
                         exp.column("_exists", table="source").as_("_exists"),
+                        exp.column("_exists", table="latest").as_(target_exists_column),
                         *(
                             exp.column(col, table="latest").as_(prefixed_columns_to_types[i].this)
                             for i, col in enumerate(target_columns_to_types)
@@ -2172,6 +2193,7 @@ class EngineAdapter:
                     .union(
                         exp.select(
                             exp.column("_exists", table="source").as_("_exists"),
+                            exp.column("_exists", table="latest").as_(target_exists_column),
                             *(
                                 exp.column(col, table="latest").as_(
                                     prefixed_columns_to_types[i].this
@@ -2203,11 +2225,15 @@ class EngineAdapter:
                     "updated_rows",
                     exp.select(
                         *(
-                            exp.func(
-                                "COALESCE",
+                            exp.Case()
+                            .when(
+                                exp.column(target_exists_column, table="joined")
+                                .is_(exp.Null())
+                                .not_(),
                                 exp.column(prefixed_unmanaged_columns[i].this, table="joined"),
-                                exp.column(col, table="joined"),
-                            ).as_(col)
+                            )
+                            .else_(exp.column(col, table="joined"))
+                            .as_(col)
                             for i, col in enumerate(unmanaged_columns_to_types)
                         ),
                         valid_from_case_stmt,
@@ -2572,8 +2598,16 @@ class EngineAdapter:
     def transaction(
         self,
         condition: t.Optional[bool] = None,
+        *,
+        catalog: t.Optional[str] = None,
     ) -> t.Iterator[None]:
-        """A transaction context manager."""
+        """A transaction context manager.
+
+        Args:
+            condition: Whether to start a transaction. Defaults to starting one if supported.
+            catalog: Destination catalog for adapters that must select it before starting a transaction.
+                Ignored by the base implementation.
+        """
         if (
             self._connection_pool.is_transaction_active
             or not self.SUPPORTS_TRANSACTIONS
@@ -2588,7 +2622,7 @@ class EngineAdapter:
                 self.ping()
             except Exception:
                 logger.info("Connection to the database was lost. Reconnecting...")
-                self._connection_pool.close()
+                self._reset_connection_for_transaction(catalog)
 
         self._connection_pool.begin()
         try:
@@ -2598,6 +2632,9 @@ class EngineAdapter:
             raise e
         else:
             self._connection_pool.commit()
+
+    def _reset_connection_for_transaction(self, catalog: t.Optional[str]) -> None:
+        self._connection_pool.close()
 
     @contextlib.contextmanager
     def session(self, properties: SessionProperties) -> t.Iterator[None]:
@@ -3083,7 +3120,18 @@ class EngineAdapter:
         column_comments: t.Dict[str, str],
         table_kind: str = "TABLE",
         materialized_view: bool = False,
+        table_format: t.Optional[str] = None,
     ) -> None:
+        """Registers column comments with a post-creation command.
+
+        Args:
+            table_name: The name of the table or view.
+            column_comments: Mapping between the column name and its comment.
+            table_kind: The kind of object being commented on, `TABLE` or `VIEW`.
+            materialized_view: Whether the view is materialized.
+            table_format: The table format of the table, if any. Engines that require
+                format-specific DDL to alter a table use it to derive `table_kind`.
+        """
         table = exp.to_table(table_name)
 
         for col, comment in column_comments.items():

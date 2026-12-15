@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import itertools
 import logging
 import typing as t
 
@@ -10,13 +11,17 @@ from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.optimizer.qualify_columns import quote_identifiers
 
 import sqlmesh.core.constants as c
-from sqlmesh.core.dialect import to_schema
+from sqlmesh.core.dialect import make_drop_exp, to_schema
 from sqlmesh.core.engine_adapter.mixins import (
     GetCurrentCatalogFromFunctionMixin,
     ClusteredByMixin,
     RowDiffMixin,
     GrantsFromInfoSchemaMixin,
+    TableAlterChangeClusterKeyOperation,
+    TableAlterClusterByOperation,
+    TableAlterDropClusterKeyOperation,
 )
+from sqlmesh.core.schema_diff import TableAlterDropColumnOperation, TableAlterOperation
 from sqlmesh.core.engine_adapter.shared import (
     CatalogSupport,
     DataObject,
@@ -24,7 +29,6 @@ from sqlmesh.core.engine_adapter.shared import (
     SourceQuery,
     set_catalog,
 )
-from sqlmesh.core.schema_diff import TableAlterOperation
 from sqlmesh.utils import optional_import, get_source_columns_to_types
 from sqlmesh.utils.errors import SQLMeshError
 from sqlmesh.utils.pandas import columns_to_types_from_dtypes
@@ -79,6 +83,22 @@ class SnowflakeEngineAdapter(
             exp.DataType.build("TIMESTAMP_NTZ", dialect=DIALECT).this: [(9,)],
             exp.DataType.build("TIMESTAMP_TZ", dialect=DIALECT).this: [(9,)],
         },
+        # INT, INTEGER, BIGINT, SMALLINT, TINYINT and BYTEINT are all NUMBER(38, 0) in Snowflake (INTEGER and BYTEINT
+        # parse to INT): https://docs.snowflake.com/en/sql-reference/data-types-numeric#int-integer-bigint-smallint-tinyint-byteint
+        "type_synonyms": {
+            exp.DataType.build("INT", dialect=DIALECT).this: exp.DataType.build(
+                "NUMBER(38, 0)", dialect=DIALECT
+            ),
+            exp.DataType.build("BIGINT", dialect=DIALECT).this: exp.DataType.build(
+                "NUMBER(38, 0)", dialect=DIALECT
+            ),
+            exp.DataType.build("SMALLINT", dialect=DIALECT).this: exp.DataType.build(
+                "NUMBER(38, 0)", dialect=DIALECT
+            ),
+            exp.DataType.build("TINYINT", dialect=DIALECT).this: exp.DataType.build(
+                "NUMBER(38, 0)", dialect=DIALECT
+            ),
+        },
     }
     MANAGED_TABLE_KIND = "DYNAMIC TABLE"
     SNOWPARK = "snowpark"
@@ -86,6 +106,14 @@ class SnowflakeEngineAdapter(
     SUPPORTS_GRANTS = True
     CURRENT_USER_OR_ROLE_EXPRESSION: exp.Expr = exp.func("CURRENT_ROLE")
     USE_CATALOG_IN_GRANTS = True
+
+    def _build_clustered_by_exp(
+        self,
+        clustered_by: t.List[exp.Expr],
+        **kwargs: t.Any,
+    ) -> t.Optional[exp.Cluster]:
+        # SQLGlot 30.17 no longer parenthesizes bare Cluster expressions.
+        return exp.Cluster(expressions=[exp.Tuple(expressions=[c.copy() for c in clustered_by])])
 
     @contextlib.contextmanager
     def session(self, properties: SessionProperties) -> t.Iterator[None]:
@@ -174,14 +202,14 @@ class SnowflakeEngineAdapter(
             .from_(exp.to_table("information_schema.databases"))
             .where(
                 exp.and_(
-                    exp.column("database_name").eq(exp.Literal.string(catalog_name)),
+                    exp.column("database_name").eq(exp.Literal.string(catalog_name.name)),
                     exp.column("comment").eq(exp.Literal.string(c.SQLMESH_MANAGED)),
                 )
             )
         )
         normalize_identifiers(exists_check, dialect=self.dialect)
         if self.fetchone(exists_check, quote_identifiers=True) is not None:
-            self.execute(exp.Drop(this=exp.Table(this=catalog_name), kind="DATABASE", exists=True))
+            self.execute(make_drop_exp(exp.Table(this=catalog_name), kind="DATABASE", exists=True))
         else:
             logger.warning(
                 f"Not dropping database {catalog_name.sql(dialect=self.dialect)} because there is no indication it is '{c.SQLMESH_MANAGED}'"
@@ -344,7 +372,13 @@ class SnowflakeEngineAdapter(
             # if we are creating a non-dynamic table; remove any properties that are only valid for dynamic tables
             # this is necessary because we create "normal" tables from the same managed model definition for dev previews and the "normal" tables dont support these parameters
             if "DYNAMIC" not in (table_kind or "").upper():
-                for prop in {"WAREHOUSE", "TARGET_LAG", "REFRESH_MODE", "INITIALIZE"}:
+                for prop in {
+                    "WAREHOUSE",
+                    "TARGET_LAG",
+                    "REFRESH_MODE",
+                    "INITIALIZE",
+                    "INITIALIZATION_WAREHOUSE",
+                }:
                     table_properties.pop(prop, None)
 
             table_type = self._pop_creatable_type_from_properties(table_properties)
@@ -633,12 +667,19 @@ class SnowflakeEngineAdapter(
         column_comments: t.Dict[str, str],
         table_kind: str = "TABLE",
         materialized_view: bool = False,
+        table_format: t.Optional[str] = None,
     ) -> None:
         """
         Reference: https://docs.snowflake.com/en/sql-reference/sql/alter-table-column#syntax
+        Reference: https://docs.snowflake.com/en/sql-reference/sql/alter-iceberg-table#syntax
         """
         if not column_comments:
             return
+
+        # Snowflake rejects `ALTER TABLE` for Iceberg tables, it requires
+        # `ALTER ICEBERG TABLE` instead
+        if table_format and table_kind == "TABLE":
+            table_kind = f"{table_format.upper()} TABLE"
 
         table = exp.to_table(table_name)
         table_sql = self._to_sql(table)
@@ -691,6 +732,62 @@ class SnowflakeEngineAdapter(
             table_kind=table_kind,
             **kwargs,
         )
+
+    def _apply_clustering_operation(
+        self,
+        operations: t.List[TableAlterOperation],
+        clustering_operation: TableAlterClusterByOperation,
+        current_table_info: t.Optional[DataObject],
+    ) -> None:
+        """Apply clustering DDL in the order Snowflake requires.
+
+        DROP COLUMN fails while the column is still in the clustering key, including
+        inside an expression. CLUSTER BY fails on a column that does not exist yet. A
+        type change that becomes DROP plus ADD still needs the key dropped first even
+        when the key text is unchanged. An unchanged key with no matching column drop
+        emits nothing. DESCRIBE names are compared as stored.
+        """
+        clustering_key = current_table_info.clustering_key if current_table_info else None
+        operations_include_drop_column = any(
+            isinstance(op, TableAlterDropColumnOperation) for op in operations
+        )
+
+        if clustering_key and operations_include_drop_column:
+            referenced = self._clustering_key_column_names(clustering_key)
+            drop_index = next(
+                (
+                    i
+                    for i, op in enumerate(operations)
+                    if isinstance(op, TableAlterDropColumnOperation)
+                    and op.column_parts
+                    and op.column_parts[0].name in referenced
+                ),
+                None,
+            )
+            if drop_index is not None:
+                drop_key_op = TableAlterDropClusterKeyOperation(
+                    target_table=clustering_operation.target_table
+                )
+                operations.insert(drop_index, drop_key_op)
+                if isinstance(clustering_operation, TableAlterChangeClusterKeyOperation):
+                    operations.append(clustering_operation)
+                return
+        if self._clustering_key_is_unchanged(clustering_operation, current_table_info):
+            return
+        operations.append(clustering_operation)
+
+    def _clustering_key_column_names(self, clustering_key: str) -> t.Set[str]:
+        expressions = TableAlterChangeClusterKeyOperation(
+            target_table=exp.to_table("_"),
+            clustering_key=clustering_key,
+            dialect=self.dialect,
+        ).cluster_key_expressions
+        cluster_columns = itertools.chain.from_iterable(
+            expression.find_all(exp.Column) for expression in expressions
+        )
+        return {
+            normalize_identifiers(column, dialect=self.dialect).name for column in cluster_columns
+        }
 
     def alter_table(
         self,
