@@ -504,6 +504,7 @@ def test_schema_differ_type_widening(make_mocked_engine_adapter: t.Callable):
     widenings = [
         ("c_tiny", "TINYINT", "INT"),
         ("c_int", "INT", "BIGINT"),
+        ("c_int_large", "INT", "LARGEINT"),
         ("c_big", "BIGINT", "LARGEINT"),
         ("c_large", "LARGEINT", "STRING"),
         ("c_flt", "FLOAT", "DOUBLE"),
@@ -524,6 +525,7 @@ def test_schema_differ_type_widening(make_mocked_engine_adapter: t.Callable):
     assert [op.expression.sql(dialect="doris", identify=True) for op in ops] == [
         "ALTER TABLE `db`.`t` MODIFY COLUMN `c_tiny` INT",
         "ALTER TABLE `db`.`t` MODIFY COLUMN `c_int` BIGINT",
+        "ALTER TABLE `db`.`t` MODIFY COLUMN `c_int_large` LARGEINT",
         "ALTER TABLE `db`.`t` MODIFY COLUMN `c_big` LARGEINT",
         "ALTER TABLE `db`.`t` MODIFY COLUMN `c_large` STRING",
         "ALTER TABLE `db`.`t` MODIFY COLUMN `c_flt` DOUBLE",
@@ -555,14 +557,16 @@ def test_schema_differ_type_widening(make_mocked_engine_adapter: t.Callable):
         {
             "u1": exp.DataType.build("LARGEINT", dialect="doris", udt=True),
             "u2": exp.DataType.build("IPV4", dialect="doris", udt=True),
+            "u3": exp.DataType.build("LARGEINT", dialect="doris", udt=True),
         },
         {
             "u1": exp.DataType.build("IPV4", dialect="doris", udt=True),
             "u2": exp.DataType.build("IPV6", dialect="doris", udt=True),
+            "u3": exp.DataType.build("IPV6", dialect="doris", udt=True),
         },
     )
     assert all(op.is_destructive for op in udt_ops)
-    assert len(udt_ops) == 4
+    assert len(udt_ops) == 6
 
 
 def test_columns_normalizes_nested_largeint_and_ip_types(make_mocked_engine_adapter: t.Callable):
