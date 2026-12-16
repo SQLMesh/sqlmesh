@@ -848,7 +848,7 @@ bat --theme='ansi' $(ls -t logs/ | head -n 1 | sed 's/^/logs\//')
 
 SQLMesh schedules your transformation on a per-model basis in proper DAG order. This makes it easy to configure how often each step in your pipeline runs to backfill data.
 
-SQLMesh won't schedule models whose upstream models are late or failed, and they will rerun from point of failure by default!
+SQLMesh won't schedule models whose upstream models failed, and they will rerun from point of failure by default!
 
 Example scenario and model DAG:
 

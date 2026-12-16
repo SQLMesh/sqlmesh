@@ -226,5 +226,3 @@ The [within-database table diff](#diffing-models-across-environments) tool canno
 
 1. It must join the two tables being diffed, but with two systems no single database engine can access both tables.
 2. It assumes that data values can be compared across tables without modification. If the systems use different SQL engines, however, the diff must account for differences in the engines' data types (e.g., whether timestamps should include time zone information).
-
-If you need a diff across data systems, materialize both sides into one gateway first, then run `table_diff` against the two tables there.

@@ -174,10 +174,10 @@
     The built-in scheduler works by executing the command `sqlmesh run`. A sensible approach to running on your project on a schedule is to use Linux’s `cron` tool to execute `sqlmesh run` on a cadence at least as frequent as your briefest SQLMesh model `cron` parameter. For example, if your most frequent model’s `cron` is hour, the `cron` tool should execute `sqlmesh run` at least every hour.
 
 ??? question "How do I use SQLMesh with Airflow?"
-    SQLMesh's built-in scheduler runs `sqlmesh run` on a cadence, so any orchestrator that can run a command on a schedule can drive it. Point an Airflow task at `sqlmesh run` and schedule it at least as often as your briefest model `cron`, as described in the [scheduling guide](../guides/scheduling.md#built-in-scheduler).
+    Schedule an Airflow task that runs `sqlmesh run`, as described in the [scheduling guide](../guides/scheduling.md#built-in-scheduler).
 
 ??? question "How do I use SQLMesh with Dagster?"
-    SQLMesh's built-in scheduler runs `sqlmesh run` on a cadence, so any orchestrator that can run a command on a schedule can drive it. Point a Dagster op at `sqlmesh run` and schedule it at least as often as your briefest model `cron`, as described in the [scheduling guide](../guides/scheduling.md#built-in-scheduler).
+    Schedule a Dagster op that runs `sqlmesh run`, as described in the [scheduling guide](../guides/scheduling.md#built-in-scheduler).
 
 ## Warnings and Errors
 
