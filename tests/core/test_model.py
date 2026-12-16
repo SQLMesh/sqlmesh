@@ -5725,6 +5725,37 @@ def test_model_session_properties(sushi_context):
         )
 
 
+def test_session_properties_reservation_validation():
+    reservation = "projects/p/locations/us/reservations/r"
+
+    def load_session_properties(value: str) -> t.Dict[str, t.Any]:
+        return load_sql_based_model(
+            d.parse(
+                f"""
+                MODEL (
+                    name test_schema.test_model,
+                    session_properties (reservation = {value})
+                );
+                SELECT a FROM tbl;
+                """,
+                default_dialect="bigquery",
+            ),
+            variables={"reservation": reservation},
+        ).render_session_properties()
+
+    assert load_session_properties(f"'{reservation}'") == {"reservation": reservation}
+    assert load_session_properties("@reservation") == {
+        "reservation": exp.Literal.string(reservation)
+    }
+
+    for value in ("123", "some_column"):
+        with pytest.raises(
+            ConfigError,
+            match=r"Invalid value for `session_properties.reservation`. Must be a string literal.",
+        ):
+            load_session_properties(value)
+
+
 def test_session_properties_authorization_validation():
     model = load_sql_based_model(
         d.parse(
