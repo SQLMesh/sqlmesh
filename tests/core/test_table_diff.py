@@ -6,12 +6,17 @@ from sqlmesh.core import dialect as d
 import typing as t
 from io import StringIO
 from rich.console import Console
-from sqlmesh.core.console import TerminalConsole
+from sqlmesh.core.console import (
+    DatabricksMagicConsole,
+    MarkdownConsole,
+    NotebookMagicConsole,
+    TerminalConsole,
+)
 from sqlmesh.core.context import Context
 from sqlmesh.core.config import AutoCategorizationMode, CategorizerConfig, DuckDBConnectionConfig
 from sqlmesh.core.model import SqlModel, load_sql_based_model
 from sqlmesh.core.model.common import ParsableSql
-from sqlmesh.core.table_diff import TableDiff, SchemaDiff
+from sqlmesh.core.table_diff import RowDiff, TableDiff, SchemaDiff
 import numpy as np  # noqa: TID253
 from sqlmesh.utils.errors import SQLMeshError
 from sqlmesh.utils.rich import strip_ansi_codes
@@ -939,6 +944,197 @@ def test_data_diff_empty_tables():
     assert (
         strip_ansi_codes(output) == "Neither the source nor the target table contained any records"
     )
+
+
+def _row_diff_from_queries(
+    source_query: str,
+    target_query: str,
+    on: t.Optional[t.Union[t.List[str], exp.Expr]] = None,
+    skip_columns: t.Optional[t.List[str]] = None,
+) -> RowDiff:
+    engine_adapter = DuckDBConnectionConfig().create_engine_adapter()
+    engine_adapter.execute(f"CREATE TABLE src AS {source_query}")
+    engine_adapter.execute(f"CREATE TABLE target AS {target_query}")
+    return TableDiff(
+        adapter=engine_adapter,
+        source="src",
+        target="target",
+        on=["id"] if on is None else on,
+        skip_columns=skip_columns,
+    ).row_diff()
+
+
+# Four invoices that add up to 1000.00 in the source and 370.00 in the target. Only 1 and 2 agree.
+SOURCE_INVOICES = """
+    SELECT id, amount::{type} AS amount
+    FROM (VALUES (1, 100), (2, 200), (3, 300), (4, 400)) AS v(id, amount)
+"""
+TARGET_INVOICES = """
+    SELECT id, amount::{type} AS amount
+    FROM (VALUES (1, 100), (2, 200), (3, 30), (4, 40)) AS v(id, amount)
+"""
+
+
+@pytest.mark.parametrize(
+    "source_type, target_type",
+    [
+        ("DOUBLE", "DECIMAL(18, 2)"),
+        ("DECIMAL(18, 4)", "DECIMAL(18, 2)"),
+        ("INT", "BIGINT"),
+        ("VARCHAR", "INT"),
+    ],
+)
+def test_data_diff_type_mismatch_is_reported(source_type: str, target_type: str):
+    row_diff = _row_diff_from_queries(
+        SOURCE_INVOICES.format(type=source_type), TARGET_INVOICES.format(type=target_type)
+    )
+
+    assert row_diff.type_mismatch_columns == ["amount"]
+    # the column is still left out of the comparison, so the match figures don't change
+    assert row_diff.full_match_count == 4
+    assert row_diff.full_match_pct == 100.0
+    assert row_diff.column_stats.empty
+
+    output = strip_ansi_codes(capture_console_output("show_row_diff", row_diff=row_diff))
+    assert (
+        output
+        == """Row Counts:
+└──  FULL MATCH: 4 rows (100.0%)
+Not compared because the data types differ: amount
+
+COMMON ROWS column comparison stats:
+  No columns with same name and data type in both tables
+
+COMMON ROWS sample data differences:
+  All joined rows match on the compared columns (not compared: amount)"""
+    )
+
+
+@pytest.mark.parametrize("data_type", ["DOUBLE", "DECIMAL(18, 2)", "VARCHAR"])
+def test_data_diff_equal_types_output_is_unchanged(data_type: str):
+    source_query = SOURCE_INVOICES.format(type=data_type)
+
+    # 2 of the 4 invoices differ
+    row_diff = _row_diff_from_queries(source_query, TARGET_INVOICES.format(type=data_type))
+    assert row_diff.type_mismatch_columns == []
+    assert row_diff.full_match_count == 2
+    assert row_diff.full_match_pct == 50.0
+    output = strip_ansi_codes(capture_console_output("show_row_diff", row_diff=row_diff))
+    assert output.startswith(
+        """Row Counts:
+├──  FULL MATCH: 2 rows (50.0%)
+└──  PARTIAL MATCH: 2 rows (50.0%)
+
+COMMON ROWS column comparison stats:
+        pct_match
+amount       50.0
+
+
+COMMON ROWS sample data differences:
+Column: amount
+"""
+    )
+    assert "ot compared" not in output
+
+    # no differences at all
+    row_diff = _row_diff_from_queries(source_query, source_query)
+    output = strip_ansi_codes(capture_console_output("show_row_diff", row_diff=row_diff))
+    assert (
+        output
+        == """Row Counts:
+└──  FULL MATCH: 4 rows (100.0%)
+
+COMMON ROWS column comparison stats:
+        pct_match
+amount      100.0
+
+
+COMMON ROWS sample data differences:
+  All joined rows match"""
+    )
+
+
+def test_data_diff_several_type_mismatch_columns():
+    row_diff = _row_diff_from_queries(
+        # removed_col and added_col are in one table only, ignored is skipped by the user
+        """
+        SELECT 1 AS id, 'open' AS status, 10::DOUBLE AS amount, '7' AS "qty[usd]",
+            'a' AS ignored, 1 AS removed_col
+        UNION ALL
+        SELECT 2, 'paid', 20::DOUBLE, '8', 'b', 1
+        """,
+        """
+        SELECT 1 AS id, 'open' AS status, 99::DECIMAL(18, 2) AS amount, 7 AS "qty[usd]",
+            5 AS ignored, 1 AS added_col
+        UNION ALL
+        SELECT 2, 'void', 20::DECIMAL(18, 2), 8, 5, 1
+        """,
+        skip_columns=["ignored"],
+    )
+
+    assert row_diff.type_mismatch_columns == ["amount", "qty[usd]"]
+    # status is the only column that is compared, and it's the same for 1 of the 2 rows
+    assert row_diff.column_stats["pct_match"].to_dict() == {"status": 50.0}
+    assert row_diff.full_match_count == 1
+    assert row_diff.partial_match_count == 1
+
+    for show_sample in (True, False):
+        output = strip_ansi_codes(
+            capture_console_output("show_row_diff", row_diff=row_diff, show_sample=show_sample)
+        )
+        assert (
+            """
+├──  FULL MATCH: 1 rows (50.0%)
+└──  PARTIAL MATCH: 1 rows (50.0%)
+Not compared because the data types differ: amount, qty[usd]
+"""
+            in output
+        )
+        assert "All joined rows match" not in output
+
+
+def test_data_diff_columns_in_one_table_only_are_not_type_mismatches():
+    row_diff = _row_diff_from_queries(
+        "SELECT 1 AS id, 'a' AS status, 1 AS removed_col",
+        "SELECT 1 AS id, 'a' AS status, 'x' AS added_col",
+    )
+
+    assert row_diff.type_mismatch_columns == []
+    output = strip_ansi_codes(capture_console_output("show_row_diff", row_diff=row_diff))
+    assert "ot compared" not in output
+    assert output.endswith("All joined rows match")
+
+
+def test_data_diff_type_mismatch_in_join_key():
+    source_query = "SELECT 1::INT AS id, 5::INT AS other_id, 'a' AS status"
+    target_query = "SELECT 1::BIGINT AS id, 1::BIGINT AS other_id, 'a' AS status"
+
+    # the rows were joined on id, so its values are known to be equal
+    row_diff = _row_diff_from_queries(source_query, target_query)
+    assert row_diff.join_count == 1
+    assert row_diff.type_mismatch_columns == ["other_id"]
+
+    # id was only used from the source and other_id only from the target
+    row_diff = _row_diff_from_queries(
+        source_query, target_query, on=exp.condition("s.id = t.other_id")
+    )
+    assert row_diff.join_count == 1
+    assert row_diff.type_mismatch_columns == ["id", "other_id"]
+
+
+def test_data_diff_type_mismatch_is_reported_by_other_consoles():
+    row_diff = _row_diff_from_queries(
+        SOURCE_INVOICES.format(type="DOUBLE"), TARGET_INVOICES.format(type="DECIMAL(18, 2)")
+    )
+
+    for console_class in (MarkdownConsole, DatabricksMagicConsole, NotebookMagicConsole):
+        buffer = StringIO()
+        console = console_class()
+        console.console = Console(file=buffer)
+        console.show_row_diff(row_diff)
+        output = buffer.getvalue()
+        assert "Not compared because the data types differ: amount\n" in output
+        assert "All joined rows match on the compared columns (not compared: amount)\n" in output
 
 
 @pytest.mark.slow

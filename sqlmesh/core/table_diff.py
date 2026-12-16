@@ -125,6 +125,8 @@ class RowDiff(PydanticModel, frozen=True):
     target_alias: t.Optional[str] = None
     model_name: t.Optional[str] = None
     decimals: int = 3
+    # Columns that are in both tables but were not compared because their data types differ
+    type_mismatch_columns: t.List[str] = []
 
     _types_resolved: t.ClassVar[bool] = False
 
@@ -659,6 +661,14 @@ class TableDiff:
                     inplace=True,
                 )
 
+                # A column the rows were joined on is known to be equal, even if its data types differ
+                joined_columns = {s.name for s, t in zip(s_index, t_index) if s.name == t.name}
+                type_mismatch_columns = [
+                    c
+                    for c in source_schema
+                    if c in target_schema and c not in matched_columns and c not in joined_columns
+                ]
+
                 self._row_diff = RowDiff(
                     source=self.source,
                     target=self.target,
@@ -672,6 +682,7 @@ class TableDiff:
                     target_alias=self.target_alias,
                     model_name=self.model_name,
                     decimals=self.decimals,
+                    type_mismatch_columns=type_mismatch_columns,
                 )
 
         return self._row_diff

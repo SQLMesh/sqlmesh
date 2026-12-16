@@ -14,6 +14,8 @@ The schema diff identifies whether fields have been added, removed, or changed d
 
 The row diff identifies changes in data values across columns with the same name and data type in both tables. It does this by performing an `OUTER JOIN` of the two tables then, for each column with the same name and data type, comparing data values from one table to those from the other.
 
+A column whose data type differs between the two tables is not compared, even if its values differ. The row diff output names those columns, because the match figures don't cover them.
+
 The table diff tool can be called in two ways: comparison of a SQLMesh model across two project environments or direct comparison of tables/views. It executes the comparison using the database or engine specified in the SQLMesh [project configuration](../reference/configuration.md).
 
 ## Diffing models across environments
@@ -108,6 +110,24 @@ PROD ONLY sample rows:
 The `COMMON ROWS sample data differences` section displays the row whose `item_id` value changed. The `PROD__item_id` column shows that `item_id` is 3 in the `PROD` table, and the `DEV__item_id` column shows that `item_id` is 4.0 in the `DEV` table.
 
 The `PROD ONLY sample rows` section shows the one row that is present in `PROD` but not in `DEV`.
+
+If a column's data type differs between the two tables, the output says that it was not compared. In this example, `amount` is a `DOUBLE` in one table and a `DECIMAL(18, 2)` in the other, so the 100% match only covers `status`:
+
+```bash linenums="1"
+Row Counts:
+└──  FULL MATCH: 2 rows (100.0%)
+Not compared because the data types differ: amount
+
+COMMON ROWS column comparison stats:
+        pct_match
+status      100.0
+
+
+COMMON ROWS sample data differences:
+  All joined rows match on the compared columns (not compared: amount)
+```
+
+To compare the values, cast the column to the same data type in both tables, for example in a view, and diff the results.
 
 If we add the `--skip-grain-check` option, the grain is not validated. By default without this flag, a warning is displayed to the user if rows contain null or duplicate grains.
 
