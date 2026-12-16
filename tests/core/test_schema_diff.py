@@ -1996,6 +1996,24 @@ def test_snowflake_integer_synonyms_real_type_change():
     ]
 
 
+@pytest.mark.parametrize(
+    "current_type, new_type",
+    [
+        ("TEXT", "VARCHAR"),
+        ("VARCHAR(16777216)", "STRING"),
+        ("NVARCHAR", "TEXT"),
+    ],
+)
+def test_snowflake_string_synonyms_are_not_a_type_change(current_type: str, new_type: str):
+    differ = get_schema_differ("snowflake")
+    operations = differ.compare_columns(
+        "apply_to_table",
+        {"name": exp.DataType.build(current_type, dialect="snowflake")},
+        {"name": exp.DataType.build(new_type, dialect="snowflake")},
+    )
+    assert operations == []
+
+
 def test_ignore_destructive_edge_cases():
     """Test edge cases for ignore_destructive behavior."""
     schema_differ = SchemaDiffer(support_positional_add=True)
