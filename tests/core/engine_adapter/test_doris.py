@@ -450,6 +450,8 @@ def test_columns_normalizes_doris_describe_types(make_mocked_engine_adapter: t.C
         ("tags", "array<varchar(20)>"),
         ("attrs", "map<text,int>"),
         ("profile", "struct<`a`:int NULL,`b`:varchar(20) NULL>"),
+        (" spaced_col", "int(11)"),
+        ("   ", "int(11)"),
         ("# index info", ""),
         ("ignored_after_hash", "int"),
     ]
@@ -471,6 +473,7 @@ def test_columns_normalizes_doris_describe_types(make_mocked_engine_adapter: t.C
         "tags": "ARRAY<VARCHAR(20)>",
         "attrs": "MAP<STRING, INT>",
         "profile": "STRUCT<a INT, b VARCHAR(20)>",
+        " spaced_col": "INT",
     }
     assert cols["huge"] == exp.DataType.build("LARGEINT", dialect="doris", udt=True)
 

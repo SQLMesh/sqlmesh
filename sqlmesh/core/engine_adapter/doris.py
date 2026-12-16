@@ -158,9 +158,9 @@ class DorisEngineAdapter(MySQLEngineAdapter):
             lambda r: not _decoded_str(r[0]).startswith("#"),
             describe_output,
         ):
-            column_name = _decoded_str(row[0]).strip() if len(row) > 0 and row[0] else ""
+            column_name = _decoded_str(row[0]) if len(row) > 0 and row[0] else ""
             raw_type = _decoded_str(row[1]).strip() if len(row) > 1 and row[1] else ""
-            if column_name and raw_type:
+            if column_name.strip() and raw_type:
                 cols[column_name] = self._parse_describe_type(raw_type)
         return cols
 
