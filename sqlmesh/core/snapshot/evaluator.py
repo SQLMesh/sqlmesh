@@ -667,12 +667,18 @@ class SnapshotEvaluator:
             results.append(audit_result)
 
         if wap_id is not None:
-            logger.info(
-                "Publishing evaluation results for snapshot %s, WAP ID '%s'",
-                snapshot.snapshot_id,
-                wap_id,
-            )
-            self.wap_publish_snapshot(snapshot, wap_id, deployability_index)
+            if any(result.blocking and result.count for result in results):
+                logger.info(
+                    "Skipping WAP publication for snapshot %s because a blocking audit failed",
+                    snapshot.snapshot_id,
+                )
+            else:
+                logger.info(
+                    "Publishing evaluation results for snapshot %s, WAP ID '%s'",
+                    snapshot.snapshot_id,
+                    wap_id,
+                )
+                self.wap_publish_snapshot(snapshot, wap_id, deployability_index)
 
         return results
 
