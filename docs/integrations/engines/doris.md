@@ -72,6 +72,7 @@ On single-BE clusters (such as local Docker environments), Doris defaults to a r
 | --------------------------- | ------------------ | ----------------------------------------------------------------------------------------- |
 | `FULL`                      | `DUPLICATE KEY`    | Supports optional `duplicate_key` or `unique_key` in `physical_properties`.               |
 | `VIEW`                      | —                  | Supports table and column comments in `CREATE OR REPLACE VIEW`.                           |
+| `VIEW (materialized true)`  | Async MV           | Creates a Doris asynchronous materialized view (`CREATE MATERIALIZED VIEW ...`).          |
 | `SEED`                      | `DUPLICATE KEY`    | Loaded via batched `INSERT` statements.                                                   |
 | `INCREMENTAL_BY_UNIQUE_KEY` | `UNIQUE KEY`       | Auto-promotes `unique_key` to a Doris `UNIQUE KEY` Merge-on-Write table (`DELETE`+`INSERT`). |
 | `INCREMENTAL_BY_TIME_RANGE` | `UNIQUE KEY`       | Requires `physical_properties (unique_key = (...))`. Uses `DELETE` + `INSERT`.            |
@@ -126,6 +127,59 @@ FROM raw.events
 WHERE event_date BETWEEN @start_ds AND @end_ds;
 ```
 
+## Async Materialized Views
+
+SQLMesh supports Doris asynchronous materialized views via `MODEL (kind VIEW (materialized true), ...)`.
+
+### Supported MV Properties
+
+Configure asynchronous materialized view options in `physical_properties` (and optionally `partitioned_by` at the model level):
+
+| Property / Clause | Example | Default / Notes |
+| --- | --- | --- |
+| `build` | `build = 'IMMEDIATE'` / `'DEFERRED'` | Defaults to `'IMMEDIATE'`. When `'IMMEDIATE'`, SQLMesh polls `tasks("type"="mv")` until the initial build reaches `SUCCESS` so downstream models and audits see populated data immediately. |
+| `refresh` | `refresh = 'COMPLETE ON SCHEDULE EVERY 1 HOUR'` | Defaults to `'AUTO ON MANUAL'`. Supports `AUTO \| COMPLETE \| INCREMENTAL \| PARTITIONS` with `ON MANUAL`, `ON COMMIT`, or `ON SCHEDULE EVERY <n> <unit> [STARTS '<timestamp>']`. |
+| `'key'` | `'key' = (user_id, dt)` | Optional `KEY (...)` columns for the materialized view. Quote `'key'` (or `` `key` ``) in SQL model files because `key` is a reserved keyword in Doris SQL. |
+| `partition_by` / `partitioned_by` | `partition_by = DATE_TRUNC(dt, 'DAY')` | Optional single partition column or `DATE_TRUNC(...)` expression for automatic MV partitioning. Specify at most one of `physical_properties (partition_by = ...)` or model-level `partitioned_by`. |
+| `distributed_by` | `distributed_by = 'HASH(user_id) BUCKETS AUTO'` | Defaults to `RANDOM BUCKETS AUTO`. Supports `HASH(...) [BUCKETS ...]` and `RANDOM [BUCKETS ...]`. |
+| Generic keys | `replication_num = '1'` | Passed directly into Doris `PROPERTIES (...)` as string pairs. |
+
+- **Deferred builds and manual refreshes:** Use `build = 'DEFERRED'` if you want DDL creation without waiting for initial population, then run `REFRESH MATERIALIZED VIEW <mv> AUTO|COMPLETE` or `adapter.refresh_materialized_view(...)`. Note that models with `audits` generally expect `build = 'IMMEDIATE'` so audit queries evaluate against populated rows.
+- **Internal catalog requirement:** Apache Doris only allows creating asynchronous materialized views in the `internal` catalog (their `SELECT` queries may still reference external catalogs).
+- **Non-destructive runs:** Routine `sqlmesh run` evaluations do not drop or recreate existing Doris materialized views (`RECREATE_MATERIALIZED_VIEW_ON_EVALUATION = False`); recreation only happens when a model version changes or a rebuild is explicitly forced.
+
+### Example: Materialized View Model
+
+```sql
+MODEL (
+  name analytics.daily_user_totals,
+  kind VIEW (materialized true),
+  dialect doris,
+  description 'Daily aggregated user totals',
+  column_descriptions (
+    user_id = 'User identifier'
+  ),
+  audits (
+    number_of_rows(threshold := 1)
+  ),
+  physical_properties (
+    build = 'IMMEDIATE',
+    refresh = 'AUTO ON SCHEDULE EVERY 1 HOUR',
+    'key' = (user_id, event_date),
+    partition_by = DATE_TRUNC(event_date, 'DAY'),
+    distributed_by = 'HASH(user_id) BUCKETS AUTO',
+    replication_num = '1'
+  )
+);
+
+SELECT
+  user_id,
+  event_date,
+  SUM(amount) AS total_amount
+FROM analytics.daily_events
+GROUP BY user_id, event_date;
+```
+
 ## Multi-Catalog Support
 
 SQLMesh supports three-part `catalog.database.table` identifiers on Apache Doris across both the built-in `internal` catalog and configured Doris external catalogs (such as Iceberg or Hive).
@@ -137,7 +191,6 @@ SQLMesh supports three-part `catalog.database.table` identifiers on Apache Doris
 ## Scope & Limitations
 
 - **Supported data types & widening:** Supports scalar types (`BOOLEAN`, `TINYINT`, `SMALLINT`, `INT`, `BIGINT`, `LARGEINT`, `FLOAT`, `DOUBLE`, `DECIMAL`, `CHAR`, `VARCHAR`, `STRING`/`TEXT`, `DATE`, `DATETIME`) as well as complex types (`ARRAY`, `MAP`, `JSON`, `VARIANT`), plus in-place type widening (`TINYINT` → `INT` → `BIGINT` → `LARGEINT` → `STRING`, `FLOAT` → `DOUBLE` → `STRING`, `VARCHAR` → `STRING`, `DATE` → `DATETIME`, and higher `DATETIME` precisions) via `ALTER TABLE ... MODIFY COLUMN`. Note that Doris does not allow modifying partition or bucketing columns (even for otherwise-supported widenings such as `INT` → `BIGINT`), and widening to `STRING` applies to value columns only since Doris does not allow `STRING` key columns (even with `RANDOM` distribution). `STRUCT` and `TIMESTAMPTZ` DDL generation await an upstream `sqlglot` upgrade (while `columns()` reads existing Doris `STRUCT` columns), and `AGGREGATE KEY` tables are not yet supported.
-- **No materialized views yet:** Targets Doris internal/external tables and regular views (`kind VIEW`).
 - **Non-atomic `FULL` replacement:** Doris does not support `CREATE OR REPLACE TABLE` or multi-statement DDL/DML transactions; `FULL` refreshes empty and repopulate the target table using separate statements.
 - **No tuple `IN` or standalone `CREATE INDEX`:** Handled automatically via adapter capability flags (`SUPPORTS_TUPLE_IN = False`, `SUPPORTS_INDEXES = False`).
 - **Async schema changes:** `alter_table` polls `SHOW ALTER TABLE COLUMN` for internal tables until each `ALTER TABLE` job completes so sequential alters do not conflict.

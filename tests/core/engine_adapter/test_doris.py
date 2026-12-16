@@ -32,7 +32,9 @@ def test_capability_flags(make_mocked_engine_adapter: t.Callable):
     assert adapter.SUPPORTS_INDEXES is False
     assert adapter.SUPPORTS_TUPLE_IN is False
     assert adapter.SUPPORTS_REPLACE_TABLE is False
-    assert adapter.SUPPORTS_MATERIALIZED_VIEWS is False
+    assert adapter.SUPPORTS_MATERIALIZED_VIEWS is True
+    assert adapter.SUPPORTS_MATERIALIZED_VIEW_SCHEMA is True
+    assert adapter.RECREATE_MATERIALIZED_VIEW_ON_EVALUATION is False
     assert adapter.COMMENT_CREATION_TABLE == CommentCreationTable.IN_SCHEMA_DEF_NO_CTAS
     assert adapter.COMMENT_CREATION_VIEW == CommentCreationView.IN_SCHEMA_DEF_NO_COMMANDS
     assert exp.DType.VARCHAR in adapter.SCHEMA_DIFFER_KWARGS["parameterized_type_defaults"]
@@ -802,11 +804,57 @@ def test_get_data_objects_catalog_qualified(
     assert "`table_schema` = 'analytics'" in explicit_sql
     assert "`table_name` IN (" in explicit_sql
 
+    adapter.cursor.fetchall.return_value = []
     mocker.patch.object(adapter, "get_current_catalog", return_value="internal")
     implicit_objects = adapter.get_data_objects("analytics")
     assert all(obj.catalog == "internal" for obj in implicit_objects)
     implicit_sql = fetchdf_mock.call_args.args[0].sql(dialect="doris", identify=True)
     assert "FROM `internal`.`information_schema`.`tables`" in implicit_sql
+    assert to_sql_calls(adapter) == [
+        "SELECT Name FROM mv_infos(\"database\"='analytics') WHERE Name IN ('ext_tbl', 'tbl')"
+    ]
+
+
+def test_get_data_objects_reclassifies_internal_materialized_views(
+    make_mocked_engine_adapter: t.Callable, mocker: MockerFixture
+):
+    adapter = make_mocked_engine_adapter(DorisEngineAdapter, patch_get_data_objects=False)
+    rows = pd.DataFrame(
+        [
+            {"name": "base_tbl", "schema_name": "analytics", "type": "table"},
+            {"name": "daily_mv", "schema_name": "analytics", "type": "table"},
+            {"name": "vw", "schema_name": "analytics", "type": "view"},
+        ]
+    )
+    mocker.patch.object(adapter, "fetchdf", return_value=rows)
+    adapter.cursor.fetchall.return_value = [("daily_mv",)]
+
+    objects = adapter.get_data_objects("internal.analytics")
+    assert objects == [
+        DataObject(
+            catalog="internal", schema="analytics", name="base_tbl", type=DataObjectType.TABLE
+        ),
+        DataObject(
+            catalog="internal",
+            schema="analytics",
+            name="daily_mv",
+            type=DataObjectType.MATERIALIZED_VIEW,
+        ),
+        DataObject(catalog="internal", schema="analytics", name="vw", type=DataObjectType.VIEW),
+    ]
+    assert to_sql_calls(adapter) == [
+        "SELECT Name FROM mv_infos(\"database\"='analytics') WHERE Name IN ('base_tbl', 'daily_mv')"
+    ]
+
+    ext_adapter = make_mocked_engine_adapter(DorisEngineAdapter, patch_get_data_objects=False)
+    mocker.patch.object(ext_adapter, "fetchdf", return_value=rows)
+    ext_objects = ext_adapter.get_data_objects("iceberg.analytics")
+    assert [obj.type for obj in ext_objects] == [
+        DataObjectType.TABLE,
+        DataObjectType.TABLE,
+        DataObjectType.VIEW,
+    ]
+    assert to_sql_calls(ext_adapter) == []
 
 
 def test_catalog_qualified_ddl_and_schema_change_wait(
@@ -973,6 +1021,7 @@ def test_set_current_catalog_clears_data_object_cache(
 
     adapter.set_current_catalog("internal")
     current_catalog_mock.return_value = "internal"
+    adapter.cursor.fetchall.return_value = []
     fetchdf_mock.return_value = pd.DataFrame(
         [{"name": "events", "schema_name": "analytics", "type": "table"}]
     )
@@ -983,5 +1032,190 @@ def test_set_current_catalog_clears_data_object_cache(
     assert adapter.table_exists("analytics.events") is True
     assert to_sql_calls(adapter) == [
         "SWITCH `internal`",
+        "SELECT Name FROM mv_infos(\"database\"='analytics') WHERE Name IN ('events')",
         "DESCRIBE `analytics`.`events`",
     ]
+
+
+def test_create_materialized_view_default_and_replace(
+    make_mocked_engine_adapter: t.Callable, mocker: MockerFixture
+):
+    adapter = make_mocked_engine_adapter(DorisEngineAdapter)
+    mocker.patch.object(adapter, "get_data_object", return_value=None)
+    adapter.cursor.fetchone.side_effect = [
+        None,
+        ("task-101", "SUCCESS", ""),
+    ]
+
+    adapter.create_view(
+        "db.daily_summary",
+        parse_one("SELECT id, COUNT(*) AS cnt FROM db.events GROUP BY id"),
+        target_columns_to_types={
+            "id": exp.DataType.build("INT"),
+            "cnt": exp.DataType.build("BIGINT"),
+        },
+        column_descriptions={"id": "Primary key"},
+        materialized=True,
+        replace=True,
+    )
+
+    assert to_sql_calls(adapter) == [
+        "SELECT TaskId FROM tasks(\"type\"=\"mv\") WHERE MvDatabaseName = 'db' AND MvName = 'daily_summary' ORDER BY CreateTime DESC LIMIT 1",
+        "DROP MATERIALIZED VIEW IF EXISTS `db`.`daily_summary`",
+        "CREATE MATERIALIZED VIEW `db`.`daily_summary` (`id` COMMENT 'Primary key', `cnt`) BUILD IMMEDIATE REFRESH AUTO ON MANUAL DISTRIBUTED BY RANDOM BUCKETS AUTO AS SELECT `id`, COUNT(*) AS `cnt` FROM `db`.`events` GROUP BY `id`",
+        "SELECT TaskId, Status, ErrorMsg FROM tasks(\"type\"=\"mv\") WHERE MvDatabaseName = 'db' AND MvName = 'daily_summary' ORDER BY CreateTime DESC LIMIT 1",
+    ]
+
+
+def test_create_materialized_view_custom_properties_and_deferred(
+    make_mocked_engine_adapter: t.Callable,
+):
+    adapter = make_mocked_engine_adapter(DorisEngineAdapter)
+
+    adapter.create_view(
+        "db.sched_mv",
+        parse_one("SELECT id, ds, val FROM db.events"),
+        target_columns_to_types={
+            "id": exp.DataType.build("INT"),
+            "ds": exp.DataType.build("DATE"),
+            "val": exp.DataType.build("DOUBLE"),
+        },
+        replace=False,
+        materialized=True,
+        materialized_properties={"partitioned_by": [exp.column("ds")]},
+        table_description="Hourly summary MV",
+        column_descriptions={"id": "Event ID"},
+        view_properties={
+            "build": exp.Literal.string("DEFERRED"),
+            "refresh": exp.Literal.string(
+                "COMPLETE ON SCHEDULE EVERY 1 HOUR STARTS '2026-01-01 00:00:00'"
+            ),
+            "key": parse_one("(id, ds)"),
+            "distributed_by": exp.Literal.string("HASH(id) BUCKETS 4"),
+            "replication_num": exp.Literal.number(1),
+        },
+    )
+
+    adapter.create_view(
+        "db.commit_mv",
+        parse_one("SELECT id, ds FROM db.events"),
+        replace=False,
+        materialized=True,
+        column_descriptions={"id": "Event ID"},
+        view_properties={
+            "build": exp.Literal.string("DEFERRED"),
+            "refresh": exp.Literal.string("AUTO ON COMMIT"),
+            "partition_by": parse_one("DATE_TRUNC(ds, 'DAY')", read="doris"),
+        },
+    )
+
+    assert to_sql_calls(adapter) == [
+        "CREATE MATERIALIZED VIEW `db`.`sched_mv` (`id` COMMENT 'Event ID', `ds`, `val`) BUILD DEFERRED REFRESH COMPLETE ON SCHEDULE EVERY 1 HOUR STARTS '2026-01-01 00:00:00' KEY (`id`, `ds`) COMMENT 'Hourly summary MV' PARTITION BY (`ds`) DISTRIBUTED BY HASH (`id`) BUCKETS 4 PROPERTIES ('replication_num'='1') AS SELECT `id`, `ds`, `val` FROM `db`.`events`",
+        "CREATE MATERIALIZED VIEW `db`.`commit_mv` BUILD DEFERRED REFRESH AUTO ON COMMIT PARTITION BY (DATE_TRUNC(`ds`, 'DAY')) DISTRIBUTED BY RANDOM BUCKETS AUTO AS SELECT `id`, `ds` FROM `db`.`events`",
+    ]
+
+
+def test_create_materialized_view_validation_before_drop(
+    make_mocked_engine_adapter: t.Callable, mocker: MockerFixture
+):
+    adapter = make_mocked_engine_adapter(DorisEngineAdapter)
+    get_obj_mock = mocker.patch.object(adapter, "get_data_object", return_value=None)
+    query = parse_one("SELECT id, ds FROM db.events")
+
+    with pytest.raises(SQLMeshError, match="`unique_key` is not supported"):
+        adapter.create_view(
+            "db.bad_mv",
+            query,
+            materialized=True,
+            replace=True,
+            view_properties={"unique_key": parse_one("id")},
+        )
+
+    for invalid_key in ("duplicate_key", "primary_key", "aggregate_key"):
+        with pytest.raises(SQLMeshError, match=f"`{invalid_key}` is not supported"):
+            adapter.create_view(
+                "db.bad_mv",
+                query,
+                materialized=True,
+                replace=True,
+                view_properties={invalid_key: parse_one("id")},
+            )
+
+    with pytest.raises(SQLMeshError, match="`build` mode"):
+        adapter.create_view(
+            "db.bad_mv",
+            query,
+            materialized=True,
+            replace=True,
+            view_properties={"build": exp.Literal.string("INVALID")},
+        )
+
+    with pytest.raises(SQLMeshError, match="`refresh` clause"):
+        adapter.create_view(
+            "db.bad_mv",
+            query,
+            materialized=True,
+            replace=True,
+            view_properties={"refresh": exp.Literal.string("EVERY HOUR")},
+        )
+
+    with pytest.raises(SQLMeshError, match="Cannot specify both model-level `partitioned_by`"):
+        adapter.create_view(
+            "db.bad_mv",
+            query,
+            materialized=True,
+            replace=True,
+            materialized_properties={"partitioned_by": [exp.column("ds")]},
+            view_properties={"partition_by": exp.column("ds")},
+        )
+
+    get_obj_mock.assert_not_called()
+    assert to_sql_calls(adapter) == []
+
+
+def test_drop_and_refresh_materialized_view_and_task_polling(
+    make_mocked_engine_adapter: t.Callable, mocker: MockerFixture
+):
+    adapter = make_mocked_engine_adapter(DorisEngineAdapter)
+    mocker.patch("sqlmesh.core.engine_adapter.doris.time.sleep")
+
+    adapter.drop_view("db.my_mv", materialized=True)
+
+    adapter.refresh_materialized_view("db.my_mv", mode="complete", wait=False)
+
+    adapter.cursor.fetchone.side_effect = [
+        ("task-old",),
+        ("task-old", "SUCCESS", ""),
+        ("task-new", "PENDING", ""),
+        ("task-new", "RUNNING", ""),
+        ("task-new", "SUCCESS", ""),
+    ]
+    adapter.refresh_materialized_view("db.my_mv", mode="AUTO", wait=True)
+
+    assert to_sql_calls(adapter) == [
+        "DROP MATERIALIZED VIEW IF EXISTS `db`.`my_mv`",
+        "REFRESH MATERIALIZED VIEW `db`.`my_mv` COMPLETE",
+        "SELECT TaskId FROM tasks(\"type\"=\"mv\") WHERE MvDatabaseName = 'db' AND MvName = 'my_mv' ORDER BY CreateTime DESC LIMIT 1",
+        "REFRESH MATERIALIZED VIEW `db`.`my_mv` AUTO",
+        "SELECT TaskId, Status, ErrorMsg FROM tasks(\"type\"=\"mv\") WHERE MvDatabaseName = 'db' AND MvName = 'my_mv' ORDER BY CreateTime DESC LIMIT 1",
+        "SELECT TaskId, Status, ErrorMsg FROM tasks(\"type\"=\"mv\") WHERE MvDatabaseName = 'db' AND MvName = 'my_mv' ORDER BY CreateTime DESC LIMIT 1",
+        "SELECT TaskId, Status, ErrorMsg FROM tasks(\"type\"=\"mv\") WHERE MvDatabaseName = 'db' AND MvName = 'my_mv' ORDER BY CreateTime DESC LIMIT 1",
+        "SELECT TaskId, Status, ErrorMsg FROM tasks(\"type\"=\"mv\") WHERE MvDatabaseName = 'db' AND MvName = 'my_mv' ORDER BY CreateTime DESC LIMIT 1",
+    ]
+
+    with pytest.raises(SQLMeshError, match="refresh mode"):
+        adapter.refresh_materialized_view("db.my_mv", mode="INVALID")
+
+    adapter.cursor.fetchone.side_effect = [("task-err", "FAILED", "syntax error")]
+    with pytest.raises(SQLMeshError, match="FAILED: syntax error"):
+        adapter._wait_for_mv_refresh(exp.to_table("db.my_mv"))
+
+    adapter.cursor.fetchone.side_effect = [("task-cancel", "CANCELED", "user cancelled")]
+    with pytest.raises(SQLMeshError, match="CANCELED: user cancelled"):
+        adapter._wait_for_mv_refresh(exp.to_table("db.my_mv"))
+
+    adapter.cursor.fetchone.return_value = ("task-stuck", "RUNNING", "")
+    adapter.cursor.fetchone.side_effect = None
+    mocker.patch("sqlmesh.core.engine_adapter.doris.time.monotonic", side_effect=[0.0, 100.0])
+    with pytest.raises(SQLMeshError, match="Timed out waiting for Doris materialized view refresh"):
+        adapter._wait_for_mv_refresh(exp.to_table("db.my_mv"), timeout_seconds=1.0)

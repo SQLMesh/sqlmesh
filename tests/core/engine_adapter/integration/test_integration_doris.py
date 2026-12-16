@@ -494,3 +494,149 @@ def test_catalog_operations_and_connection_handshake(
         assert row == ("internal", tbl.db)
     finally:
         cfg_adapter.close()
+
+
+def test_materialized_view(ctx: TestContext, tmp_path):
+    adapter = t.cast(DorisEngineAdapter, ctx.engine_adapter)
+    src = ctx.table("mv_src")
+    mv = ctx.table("mv_summary")
+    schema = src.db
+    src_sql = src.sql(dialect="doris", identify=True)
+    mv_sql = mv.sql(dialect="doris", identify=True)
+
+    adapter.create_table(
+        src,
+        {
+            "id": exp.DataType.build("INT"),
+            "grp": exp.DataType.build("VARCHAR(20)"),
+            "amount": exp.DataType.build("INT"),
+        },
+        table_properties={"duplicate_key": parse_one("(id, grp)"), "replication_num": "1"},
+    )
+    adapter.execute(
+        f"INSERT INTO {src_sql} (id, grp, amount) VALUES (1, 'a', 10), (2, 'a', 20), (3, 'b', 5)"
+    )
+
+    adapter.create_view(
+        mv,
+        parse_one(
+            f"SELECT grp, SUM(amount) AS total_amount FROM {src_sql} GROUP BY grp",
+            read="doris",
+        ),
+        target_columns_to_types={
+            "grp": exp.DataType.build("VARCHAR(20)"),
+            "total_amount": exp.DataType.build("BIGINT"),
+        },
+        table_description="Group totals MV",
+        column_descriptions={"grp": "Group name"},
+        materialized=True,
+        replace=True,
+        view_properties={
+            "key": parse_one("grp"),
+            "distributed_by": exp.Literal.string("HASH(grp) BUCKETS 2"),
+            "replication_num": exp.Literal.number(1),
+        },
+    )
+
+    compare_dataframes(
+        adapter.fetchdf(f"SELECT grp, total_amount FROM {mv_sql} ORDER BY grp"),
+        pd.DataFrame([{"grp": "a", "total_amount": 30}, {"grp": "b", "total_amount": 5}]),
+    )
+    objects = adapter.get_data_objects(f"internal.{schema}", {"mv_summary"})
+    assert objects == [
+        DataObject(
+            catalog="internal",
+            schema=schema,
+            name="mv_summary",
+            type=DataObjectType.MATERIALIZED_VIEW,
+        )
+    ]
+
+    # Replace existing MV and verify previous_task_id wait returns new query results immediately
+    adapter.create_view(
+        mv,
+        parse_one(
+            f"SELECT grp, COUNT(*) AS total_amount FROM {src_sql} GROUP BY grp",
+            read="doris",
+        ),
+        target_columns_to_types={
+            "grp": exp.DataType.build("VARCHAR(20)"),
+            "total_amount": exp.DataType.build("BIGINT"),
+        },
+        materialized=True,
+        replace=True,
+        view_properties={
+            "key": parse_one("grp"),
+            "distributed_by": exp.Literal.string("HASH(grp) BUCKETS 2"),
+            "replication_num": exp.Literal.number(1),
+        },
+    )
+    compare_dataframes(
+        adapter.fetchdf(f"SELECT grp, total_amount FROM {mv_sql} ORDER BY grp"),
+        pd.DataFrame([{"grp": "a", "total_amount": 2}, {"grp": "b", "total_amount": 1}]),
+    )
+
+    # Deferred MV creation + manual COMPLETE refresh
+    deferred_mv = ctx.table("mv_deferred")
+    deferred_mv_sql = deferred_mv.sql(dialect="doris", identify=True)
+    adapter.create_view(
+        deferred_mv,
+        parse_one(
+            f"SELECT grp, SUM(amount) AS total_amount FROM {src_sql} GROUP BY grp",
+            read="doris",
+        ),
+        materialized=True,
+        replace=False,
+        view_properties={
+            "build": exp.Literal.string("DEFERRED"),
+            "refresh": exp.Literal.string("COMPLETE ON MANUAL"),
+            "replication_num": exp.Literal.number(1),
+        },
+    )
+    adapter.execute(f"INSERT INTO {src_sql} (id, grp, amount) VALUES (4, 'b', 15)")
+    adapter.refresh_materialized_view(deferred_mv, mode="COMPLETE", wait=True)
+    compare_dataframes(
+        adapter.fetchdf(f"SELECT grp, total_amount FROM {deferred_mv_sql} ORDER BY grp"),
+        pd.DataFrame([{"grp": "a", "total_amount": 30}, {"grp": "b", "total_amount": 20}]),
+    )
+
+    adapter.drop_view(deferred_mv, materialized=True)
+    assert adapter.get_data_objects(f"internal.{schema}", {"mv_deferred"}) == []
+
+    # End-to-end SQLMesh Context plan & run with an audited materialized view model
+    sqlmesh = _create_sqlmesh_context(ctx, tmp_path)
+    base_def = (
+        f"MODEL (name {schema}.mv_base_m, kind FULL, dialect doris, start '2024-01-01'); "
+        f"SELECT id, grp, amount FROM {src_sql};"
+    )
+    mv_def = (
+        f"MODEL (name {schema}.mv_model_m, kind VIEW (materialized true), dialect doris, "
+        f"description 'Context MV', column_descriptions (grp = 'Group key'), "
+        f"audits (number_of_rows(threshold := 1)), "
+        f"physical_properties ('key' = (grp), distributed_by = 'HASH(grp) BUCKETS 2', replication_num = '1')); "
+        f"SELECT grp, SUM(amount) AS total_amount FROM {schema}.mv_base_m GROUP BY grp;"
+    )
+    sqlmesh.upsert_model(load_sql_based_model(d.parse(base_def, default_dialect="doris")))
+    sqlmesh.upsert_model(load_sql_based_model(d.parse(mv_def, default_dialect="doris")))
+    sqlmesh.plan(execution_time="2024-01-03 00:00:00", auto_apply=True, no_prompts=True)
+
+    compare_dataframes(
+        adapter.fetchdf(f"SELECT grp, total_amount FROM `{schema}`.`mv_model_m` ORDER BY grp"),
+        pd.DataFrame([{"grp": "a", "total_amount": 30}, {"grp": "b", "total_amount": 20}]),
+    )
+
+    # Routine sqlmesh.run must NOT drop or recreate existing Doris MVs
+    physical_schema = f"sqlmesh__{schema}"
+    physical_mv_name = next(
+        o.name
+        for o in adapter.get_data_objects(f"internal.{physical_schema}")
+        if "mv_model_m" in o.name
+    )
+    before_row = adapter.fetchone(
+        f'SELECT Id, JobName FROM mv_infos("database"="{physical_schema}") WHERE Name = \'{physical_mv_name}\''
+    )
+    sqlmesh.run(execution_time="2024-01-04 00:00:00")
+    after_row = adapter.fetchone(
+        f'SELECT Id, JobName FROM mv_infos("database"="{physical_schema}") WHERE Name = \'{physical_mv_name}\''
+    )
+    assert before_row is not None and after_row == before_row
