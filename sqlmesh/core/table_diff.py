@@ -661,7 +661,8 @@ class TableDiff:
                     inplace=True,
                 )
 
-                # A column the rows were joined on is known to be equal, even if its data types differ
+                # A column the rows were joined on was compared by the join, even if its data types differ.
+                # With several join columns that comparison rounds decimals to self.decimals
                 joined_columns = {s.name for s, t in zip(s_index, t_index) if s.name == t.name}
                 type_mismatch_columns = [
                     c

@@ -14,7 +14,7 @@ The schema diff identifies whether fields have been added, removed, or changed d
 
 The row diff identifies changes in data values across columns with the same name and data type in both tables. It does this by performing an `OUTER JOIN` of the two tables then, for each column with the same name and data type, comparing data values from one table to those from the other.
 
-A column whose data type differs between the two tables is not compared, even if its values differ. The row diff output names those columns, because the match figures don't cover them.
+A column whose data type differs between the two tables is not compared, even if its values differ. The row diff output names those columns, because the match figures don't cover them. Columns that the tables are joined on are not named, because the join itself compares them. If there are several join columns, it compares them as text, with decimals rounded to the `--decimals` precision.
 
 The table diff tool can be called in two ways: comparison of a SQLMesh model across two project environments or direct comparison of tables/views. It executes the comparison using the database or engine specified in the SQLMesh [project configuration](../reference/configuration.md).
 
