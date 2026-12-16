@@ -428,11 +428,15 @@ class ModelMeta(_Node):
                     )
             elif prop_name == "reservation":
                 reservation = eq.right
+                if isinstance(reservation, (d.MacroFunc, d.MacroVar)):
+                    continue
                 if not (
-                    isinstance(reservation, exp.Literal) and reservation.is_string
-                ) and not isinstance(reservation, (d.MacroFunc, d.MacroVar)):
+                    isinstance(reservation, exp.Literal)
+                    and reservation.is_string
+                    and reservation.this.strip()
+                ):
                     raise ConfigError(
-                        "Invalid value for `session_properties.reservation`. Must be a string literal."
+                        "Invalid value for `session_properties.reservation`. Must be a non-empty string literal."
                     )
             elif prop_name == "query_tags":
                 query_tags = eq.right

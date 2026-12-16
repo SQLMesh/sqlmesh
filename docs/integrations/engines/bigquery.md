@@ -182,7 +182,7 @@ MODEL (
 );
 ```
 
-Changing `reservation` is a metadata-only change, so it does not trigger a backfill.
+Changing a literal `reservation` value is a metadata-only change, so it does not trigger a backfill. If the value comes from a variable or macro, changing that variable or macro is treated as a data change, as with other session properties.
 
 The reservation must be in the same location as the job, and the credentials SQLMesh uses need the `bigquery.reservations.use` permission on the reservation or its administration project.
 

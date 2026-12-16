@@ -5748,10 +5748,10 @@ def test_session_properties_reservation_validation():
         "reservation": exp.Literal.string(reservation)
     }
 
-    for value in ("123", "some_column"):
+    for value in ("123", "some_column", "''", "'  '"):
         with pytest.raises(
             ConfigError,
-            match=r"Invalid value for `session_properties.reservation`. Must be a string literal.",
+            match=r"Invalid value for `session_properties.reservation`. Must be a non-empty string literal.",
         ):
             load_session_properties(value)
 
