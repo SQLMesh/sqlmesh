@@ -32,9 +32,17 @@ gateways:
       password: your_password
       database: your_database
       # catalog: internal  # Optional catalog (for example, 'internal' or an external catalog)
-      # Optional PyMySQL settings:
+      # Optional PyMySQL / TLS / session settings:
       # charset: utf8mb4
       # connect_timeout: 10
+      # read_timeout: 60.0
+      # write_timeout: 60.0
+      # schema_change_timeout: 120.0
+      # ssl_ca: /path/to/ca.pem
+      # ssl_verify_cert: true
+      # session_variables:
+      #   query_timeout: 600
+      #   enable_profile: true
     state_connection:
       type: duckdb
       database: ./sqlmesh_state.db
@@ -47,20 +55,30 @@ model_defaults:
 
 ### Connection Options
 
-| Option             | Description                                                 |  Type  | Default | Required |
-| ------------------ | ----------------------------------------------------------- | :----: | ------- | :------: |
-| `type`             | Engine type name — must be `doris`                          | string | —       |    Y     |
-| `host`             | Hostname of the Doris FE node                               | string | —       |    Y     |
-| `user`             | Username for authentication                                 | string | —       |    Y     |
-| `password`         | Password for authentication                                 | string | `""`    |    N     |
-| `port`             | Query port of the Doris FE node                             |  int   | `9030`  |    N     |
-| `database`         | Default database name                                       | string | `None`  |    N     |
-| `catalog`          | Default catalog name (e.g. `internal` or an external catalog)| string | `None`  |    N     |
-| `charset`          | Character set for the connection                            | string | `None`  |    N     |
-| `collation`        | Collation for the connection                                | string | `None`  |    N     |
-| `ssl_disabled`     | Whether to disable SSL                                      |  bool  | `None`  |    N     |
-| `connect_timeout`  | Connection timeout in seconds                               |  int   | `10`    |    N     |
-| `concurrent_tasks` | Maximum concurrent tasks using this connection              |  int   | `4`     |    N     |
+| Option                  | Description                                                                   |  Type  | Default | Required |
+| ----------------------- | ----------------------------------------------------------------------------- | :----: | ------- | :------: |
+| `type`                  | Engine type name — must be `doris`                                            | string | —       |    Y     |
+| `host`                  | Hostname of the Doris FE node                                                 | string | —       |    Y     |
+| `user`                  | Username for authentication                                                   | string | —       |    Y     |
+| `password`              | Password for authentication                                                   | string | `""`    |    N     |
+| `port`                  | Query port of the Doris FE node                                               |  int   | `9030`  |    N     |
+| `database`              | Default database name                                                         | string | `None`  |    N     |
+| `catalog`               | Default catalog name (e.g. `internal` or an external catalog)                 | string | `None`  |    N     |
+| `charset`               | Character set for the connection                                              | string | `None`  |    N     |
+| `collation`             | Collation for the connection                                                  | string | `None`  |    N     |
+| `ssl_disabled`          | Whether to disable SSL                                                        |  bool  | `None`  |    N     |
+| `ssl_ca`                | Path to CA certificate file for verifying the Doris FE server certificate     | string | `None`  |    N     |
+| `ssl_cert`              | Path to client certificate file (for mutual TLS)                              | string | `None`  |    N     |
+| `ssl_key`               | Path to client private key file (for mutual TLS)                              | string | `None`  |    N     |
+| `ssl_key_password`      | Passphrase for an encrypted `ssl_key`                                         | string | `None`  |    N     |
+| `ssl_verify_cert`       | Whether to verify the server certificate                                      |  bool  | `None`  |    N     |
+| `ssl_verify_identity`   | Whether to verify the server hostname matches the certificate                 |  bool  | `None`  |    N     |
+| `connect_timeout`       | Connection timeout in seconds                                                 |  int   | `10`    |    N     |
+| `read_timeout`          | Socket read timeout in seconds                                                | float  | `None`  |    N     |
+| `write_timeout`         | Socket write timeout in seconds                                               | float  | `None`  |    N     |
+| `schema_change_timeout` | Maximum seconds to wait for async Doris `ALTER TABLE` schema-change jobs      | float  | `60.0`  |    N     |
+| `session_variables`     | Map of session variable names to values applied via `SET SESSION <var> = ...` |  dict  | `None`  |    N     |
+| `concurrent_tasks`      | Maximum concurrent tasks using this connection                                |  int   | `4`     |    N     |
 
 ### Single-Node Setup Note
 

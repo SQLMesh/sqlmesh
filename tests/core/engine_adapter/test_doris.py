@@ -952,3 +952,66 @@ def test_alter_table_preserves_column_comments_with_catalog(make_mocked_engine_a
         "ALTER TABLE `iceberg`.`rv`.`cur` MODIFY COLUMN `x` VARCHAR(20)",
         "ALTER TABLE `iceberg`.`rv`.`cur` MODIFY COLUMN `x` COMMENT 'ext comment'",
     ]
+
+
+def test_schema_change_timeout_from_connection_config(mocker: MockerFixture):
+    cursor = MagicMock()
+    cursor.description = [("JobId",), ("State",), ("Msg",)]
+    cursor.fetchone.return_value = ("1", "RUNNING", "")
+    conn = MagicMock()
+    conn.cursor.return_value = cursor
+    mocker.patch.object(
+        DorisConnectionConfig, "_connection_factory", property(lambda self: lambda **kwargs: conn)
+    )
+    mocker.patch("sqlmesh.core.engine_adapter.doris.time.sleep")
+    mocker.patch(
+        "sqlmesh.core.engine_adapter.doris.time.monotonic",
+        side_effect=[0.0, 100.0, 181.0],
+    )
+
+    cfg = DorisConnectionConfig(
+        host="doris-fe",
+        user="admin",
+        schema_change_timeout=180.0,
+        check_import=False,
+    )
+    adapter = cfg.create_engine_adapter()
+    int_t = exp.DataType.build("INT")
+    add_ops = adapter.schema_differ.compare_columns(
+        "db.t", {"id": int_t}, {"id": int_t, "c": int_t}
+    )
+
+    with pytest.raises(SQLMeshError, match="Timed out waiting for Doris schema change"):
+        adapter.alter_table(add_ops)
+    assert cursor.fetchone.call_count == 2
+
+
+def test_fetchdf_applies_session_variables_without_catalog(mocker: MockerFixture):
+    cfg = DorisConnectionConfig(
+        host="doris-fe",
+        user="admin",
+        session_variables={"query_timeout": 300, "enable_profile": True},
+        check_import=False,
+    )
+    events: t.List[str] = []
+    cursor = MagicMock()
+    cursor.execute.side_effect = lambda sql: events.append(f"cursor:{sql}")
+    conn = MagicMock()
+    conn.cursor.return_value = cursor
+
+    def fake_read_sql_query(sql: str, con: t.Any, **kwargs: t.Any) -> pd.DataFrame:
+        assert con is conn
+        events.append(f"read_sql_query:{sql}")
+        return pd.DataFrame({"x": [1]})
+
+    mocker.patch("pandas.io.sql.read_sql_query", side_effect=fake_read_sql_query)
+
+    adapter = DorisEngineAdapter(lambda: conn, cursor_init=cfg._cursor_init)
+    df = adapter.fetchdf("SELECT 1")
+
+    assert list(df["x"]) == [1]
+    assert events == [
+        "cursor:SET SESSION query_timeout = 300",
+        "cursor:SET SESSION enable_profile = true",
+        "read_sql_query:SELECT 1",
+    ]

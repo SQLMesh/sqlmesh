@@ -4,6 +4,7 @@ import abc
 import base64
 import importlib
 import logging
+import math
 import os
 import pathlib
 import re
@@ -2660,6 +2661,9 @@ class StarRocksConnectionConfig(ConnectionConfig):
         return connect
 
 
+_DORIS_SESSION_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
 class DorisConnectionConfig(ConnectionConfig):
     """
     Configuration for Apache Doris using MySQL protocol (PyMySQL).
@@ -2674,7 +2678,19 @@ class DorisConnectionConfig(ConnectionConfig):
         charset: The optional character set.
         collation: The optional collation.
         ssl_disabled: Whether to disable SSL connection.
+        ssl_ca: Path to CA certificate file for verifying the Doris FE server certificate.
+        ssl_cert: Path to client certificate file for mutual TLS.
+        ssl_key: Path to client private key file for mutual TLS.
+        ssl_key_password: Passphrase for an encrypted `ssl_key`.
+        ssl_verify_cert: Whether to verify the server certificate.
+        ssl_verify_identity: Whether to verify the server hostname matches the certificate.
         connect_timeout: Connection timeout in seconds. Default is 10.
+        read_timeout: Socket read timeout in seconds.
+        write_timeout: Socket write timeout in seconds.
+        session_variables: Doris session variables applied on every newly opened cursor via
+            `SET SESSION <var> = <value>`.
+        schema_change_timeout: Maximum seconds to wait for async Doris `ALTER TABLE` jobs.
+            Default is 60.0.
         concurrent_tasks: The maximum number of tasks that can use this connection concurrently.
         register_comments: Whether or not to register model comments with the SQL engine.
         local_infile: Whether or not to allow local file access.
@@ -2690,7 +2706,17 @@ class DorisConnectionConfig(ConnectionConfig):
     charset: t.Optional[str] = None
     collation: t.Optional[str] = None
     ssl_disabled: t.Optional[bool] = None
+    ssl_ca: t.Optional[str] = None
+    ssl_cert: t.Optional[str] = None
+    ssl_key: t.Optional[str] = None
+    ssl_key_password: t.Optional[str] = None
+    ssl_verify_cert: t.Optional[bool] = None
+    ssl_verify_identity: t.Optional[bool] = None
     connect_timeout: t.Optional[int] = 10
+    read_timeout: t.Optional[float] = None
+    write_timeout: t.Optional[float] = None
+    session_variables: t.Optional[t.Dict[str, t.Union[bool, int, float, str]]] = None
+    schema_change_timeout: float = 60.0
 
     concurrent_tasks: int = 4
     register_comments: bool = True
@@ -2704,9 +2730,52 @@ class DorisConnectionConfig(ConnectionConfig):
 
     _engine_import_validator = _get_engine_import_validator("pymysql", "doris")
 
+    @model_validator(mode="after")
+    def _validate_doris_options(self) -> Self:
+        if self.connect_timeout is not None and self.connect_timeout <= 0:
+            raise ConfigError("`connect_timeout` must be greater than 0.")
+
+        for name in ("read_timeout", "write_timeout", "schema_change_timeout"):
+            val = getattr(self, name)
+            if val is not None and (not math.isfinite(val) or val <= 0):
+                raise ConfigError(f"`{name}` must be a finite number greater than 0.")
+
+        if self.ssl_disabled is True:
+            tls_fields = (
+                "ssl_ca",
+                "ssl_cert",
+                "ssl_key",
+                "ssl_key_password",
+                "ssl_verify_cert",
+                "ssl_verify_identity",
+            )
+            set_fields = [f for f in tls_fields if getattr(self, f) is not None]
+            if set_fields:
+                raise ConfigError(
+                    f"Cannot combine `ssl_disabled=True` with TLS/SSL options: {', '.join(set_fields)}."
+                )
+
+        if self.ssl_key_password is not None and not self.ssl_key:
+            raise ConfigError("`ssl_key_password` requires `ssl_key` to be set.")
+
+        if self.session_variables:
+            for var_name, value in self.session_variables.items():
+                if not _DORIS_SESSION_VAR_RE.match(var_name):
+                    raise ConfigError(f"Invalid Doris session variable name: {var_name!r}.")
+                if isinstance(value, float) and not math.isfinite(value):
+                    raise ConfigError(
+                        f"Doris session variable {var_name!r} must be a finite number."
+                    )
+
+        return self
+
     @property
     def _static_connection_kwargs(self) -> t.Dict[str, t.Any]:
         return {"autocommit": True}
+
+    @property
+    def _extra_engine_config(self) -> t.Dict[str, t.Any]:
+        return {"schema_change_timeout": self.schema_change_timeout}
 
     @property
     def _connection_kwargs_keys(self) -> t.Set[str]:
@@ -2716,7 +2785,15 @@ class DorisConnectionConfig(ConnectionConfig):
             "charset",
             "collation",
             "ssl_disabled",
+            "ssl_ca",
+            "ssl_cert",
+            "ssl_key",
+            "ssl_key_password",
+            "ssl_verify_cert",
+            "ssl_verify_identity",
             "connect_timeout",
+            "read_timeout",
+            "write_timeout",
             "local_infile",
         ):
             if getattr(self, field) is not None:
@@ -2740,20 +2817,30 @@ class DorisConnectionConfig(ConnectionConfig):
 
     @property
     def _cursor_init(self) -> t.Optional[t.Callable[[t.Any], None]]:
-        if not self.catalog:
+        if not self.catalog and not self.session_variables:
             return None
 
-        catalog_sql = exp.to_identifier(self.catalog, quoted=True).sql(dialect=self.DIALECT)
-        db_sql = (
-            exp.to_identifier(self.database, quoted=True).sql(dialect=self.DIALECT)
-            if self.database
-            else None
-        )
+        statements: t.List[str] = []
+        if self.catalog:
+            catalog_sql = exp.to_identifier(self.catalog, quoted=True).sql(dialect=self.DIALECT)
+            statements.append(f"SWITCH {catalog_sql}")
+            if self.database:
+                db_sql = exp.to_identifier(self.database, quoted=True).sql(dialect=self.DIALECT)
+                statements.append(f"USE {db_sql}")
+
+        if self.session_variables:
+            for var_name, value in self.session_variables.items():
+                if isinstance(value, bool):
+                    val_sql = "true" if value else "false"
+                elif isinstance(value, (int, float)):
+                    val_sql = exp.Literal.number(value).sql(dialect=self.DIALECT)
+                else:
+                    val_sql = exp.Literal.string(value).sql(dialect=self.DIALECT)
+                statements.append(f"SET SESSION {var_name} = {val_sql}")
 
         def init(cursor: t.Any) -> None:
-            cursor.execute(f"SWITCH {catalog_sql}")
-            if db_sql:
-                cursor.execute(f"USE {db_sql}")
+            for statement in statements:
+                cursor.execute(statement)
 
         return init
 
