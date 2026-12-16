@@ -505,7 +505,7 @@ class DorisEngineAdapter(MySQLEngineAdapter):
             return {}
         query = (
             exp.select(exp.column("column_name"), exp.column("column_comment"))
-            .from_(exp.table_("columns", db="information_schema"))
+            .from_(exp.table_("columns", db="information_schema", catalog=table.catalog or None))
             .where(exp.column("table_name").eq(exp.Literal.string(table.name)))
             .where(
                 exp.column("table_schema").eq(

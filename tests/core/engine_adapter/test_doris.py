@@ -607,3 +607,42 @@ def test_fetchdf_initializes_cursor_with_catalog_and_database(mocker: MockerFixt
         "cursor:USE `analytics`",
         "read_sql_query:SELECT 1",
     ]
+
+
+def test_alter_table_preserves_column_comments_with_catalog(make_mocked_engine_adapter: t.Callable):
+    adapter = make_mocked_engine_adapter(DorisEngineAdapter)
+    adapter.cursor.description = [("JobId",), ("State",), ("Msg",)]
+    adapter.cursor.fetchall.return_value = [("x", "important")]
+    adapter.cursor.fetchone.side_effect = [("iceberg",), ("1", "FINISHED", "")]
+
+    alter_ops = adapter.schema_differ.compare_columns(
+        "internal.rv.cur",
+        {"id": exp.DataType.build("INT"), "x": exp.DataType.build("VARCHAR(10)")},
+        {"id": exp.DataType.build("INT"), "x": exp.DataType.build("VARCHAR(20)")},
+    )
+    adapter.alter_table(alter_ops)
+
+    assert to_sql_calls(adapter) == [
+        "SELECT column_name, column_comment FROM internal.information_schema.`columns` WHERE (table_name = 'cur' AND table_schema = 'rv') AND column_name IN ('x')",
+        "ALTER TABLE `internal`.`rv`.`cur` MODIFY COLUMN `x` VARCHAR(20)",
+        "SELECT CURRENT_CATALOG()",
+        "SWITCH `internal`",
+        "SHOW ALTER TABLE COLUMN FROM `rv` WHERE TableName = 'cur' ORDER BY CreateTime DESC LIMIT 1",
+        "SWITCH `iceberg`",
+        "ALTER TABLE `internal`.`rv`.`cur` MODIFY COLUMN `x` COMMENT 'important'",
+    ]
+
+    ext_adapter = make_mocked_engine_adapter(DorisEngineAdapter)
+    ext_adapter.cursor.fetchall.return_value = [("x", "ext comment")]
+    ext_ops = ext_adapter.schema_differ.compare_columns(
+        "iceberg.rv.cur",
+        {"id": exp.DataType.build("INT"), "x": exp.DataType.build("VARCHAR(10)")},
+        {"id": exp.DataType.build("INT"), "x": exp.DataType.build("VARCHAR(20)")},
+    )
+    ext_adapter.alter_table(ext_ops)
+
+    assert to_sql_calls(ext_adapter) == [
+        "SELECT column_name, column_comment FROM iceberg.information_schema.`columns` WHERE (table_name = 'cur' AND table_schema = 'rv') AND column_name IN ('x')",
+        "ALTER TABLE `iceberg`.`rv`.`cur` MODIFY COLUMN `x` VARCHAR(20)",
+        "ALTER TABLE `iceberg`.`rv`.`cur` MODIFY COLUMN `x` COMMENT 'ext comment'",
+    ]
