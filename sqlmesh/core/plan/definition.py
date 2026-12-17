@@ -9,6 +9,7 @@ from pydantic import Field
 
 from sqlmesh.core.context_diff import ContextDiff
 from sqlmesh.core.environment import Environment, EnvironmentNamingInfo, EnvironmentStatements
+from sqlmesh.core.model import SeedModel
 from sqlmesh.utils.metaprogramming import Executable  # noqa
 from sqlmesh.core.node import IntervalUnit
 from sqlmesh.core.snapshot import (
@@ -299,6 +300,18 @@ class Plan(PydanticModel, frozen=True):
             environment_statements=self.context_diff.environment_statements,
             user_provided_flags=self.user_provided_flags,
             selected_models=self.selected_models,
+            seed_models={
+                snapshot.name: snapshot.model
+                for snapshot in self.snapshots.values()
+                if not self.is_dev
+                and snapshot.is_seed
+                and snapshot.virtual_environment_mode.is_dev_only
+                and snapshot.snapshot_id not in self.context_diff.new_snapshots
+                and (prod := self.context_diff.prod_snapshots.get(snapshot.name)) is not None
+                and prod.snapshot_id != snapshot.snapshot_id
+                and isinstance(snapshot.model, SeedModel)
+                and snapshot.model.is_hydrated
+            },
         )
 
     @cached_property
@@ -309,6 +322,8 @@ class Plan(PydanticModel, frozen=True):
 class EvaluatablePlan(PydanticModel):
     """A serializable version of a plan that can be evaluated."""
 
+    seed_models: t.Dict[str, SeedModel] = Field(default_factory=dict)
+    """Local content for changed DEV_ONLY seeds whose snapshots are already in state."""
     start: TimeLike
     end: TimeLike
     new_snapshots: t.List[Snapshot]
