@@ -4,6 +4,7 @@ import typing as t
 from sqlglot import exp
 from pathlib import Path
 
+from sqlmesh.core.dialect import make_drop_exp
 from sqlmesh.core.engine_adapter.mixins import (
     GetCurrentCatalogFromFunctionMixin,
     LogicalMergeMixin,
@@ -67,8 +68,8 @@ class DuckDBEngineAdapter(LogicalMergeMixin, GetCurrentCatalogFromFunctionMixin,
                 db_file_path.unlink()
         else:
             self.execute(
-                exp.Drop(
-                    this=exp.Table(this=catalog_name), kind="DATABASE", cascade=True, exists=True
+                make_drop_exp(
+                    exp.Table(this=catalog_name), kind="DATABASE", cascade=True, exists=True
                 )
             )
 

@@ -1,0 +1,5 @@
+* text=auto eol=lf
+
+# Ignore line endings for files already committed with CRLF
+tests/fixtures/dbt/jaffle_shop_duckdb/seeds/raw_orders.csv -text
+web/**/OFL.txt -text
