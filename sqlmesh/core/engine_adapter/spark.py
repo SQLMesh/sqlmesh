@@ -530,7 +530,7 @@ class SparkEngineAdapter(
         self.execute(
             f"CALL {fqn.catalog}.system.cherrypick_snapshot('{fqn.db}.{fqn.name}', {iceberg_snapshot_id})"
         )
-        self.wap_discard(table_name, wap_id)
+        self.wap_discard(fqn, wap_id)
 
     def wap_discard(self, table_name: TableName, wap_id: str) -> None:
         branch_name = self._wap_branch_name(wap_id)
