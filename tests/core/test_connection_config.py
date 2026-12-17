@@ -2819,6 +2819,24 @@ def test_doris_extended_connection_and_session_options(make_config):
             check_import=False,
         )
 
+    with pytest.raises(ConfigError, match="ssl_cert.*ssl_key"):
+        make_config(
+            type="doris",
+            host="doris-fe",
+            user="admin",
+            ssl_cert="/etc/ssl/client.pem",
+            check_import=False,
+        )
+
+    with pytest.raises(ConfigError, match="ssl_cert.*ssl_key"):
+        make_config(
+            type="doris",
+            host="doris-fe",
+            user="admin",
+            ssl_key="/etc/ssl/client-key.pem",
+            check_import=False,
+        )
+
     with pytest.raises(ConfigError, match="ssl_key_password"):
         make_config(
             type="doris",
