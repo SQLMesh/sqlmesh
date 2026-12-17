@@ -1227,7 +1227,7 @@ class SnapshotEvaluator:
                 return
 
             with (
-                adapter.transaction(),
+                adapter.transaction(catalog=exp.to_table(target_table_name).catalog or None),
                 adapter.session(model.render_session_properties(**render_kwargs)),
             ):
                 if update_grants:

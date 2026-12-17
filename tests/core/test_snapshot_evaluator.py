@@ -6373,6 +6373,59 @@ def test_migrate_metadata_only_mv_syncs_grants_in_place(
     execute_spy.assert_not_called()
 
 
+def test_migrate_metadata_only_transaction_uses_target_catalog(
+    mocker: MockerFixture,
+    make_snapshot,
+    make_mocked_engine_adapter,
+) -> None:
+    # Adapters such as Fabric must select the destination catalog before a transaction starts.
+    adapter = make_mocked_engine_adapter(SnowflakeEngineAdapter)
+
+    def make_model(grantee: str) -> Model:
+        return load_sql_based_model(
+            d.parse(
+                f"""
+                MODEL (
+                    name test_catalog.test_schema.test_mv,
+                    kind VIEW (materialized true),
+                    dialect snowflake,
+                    grants ('select' = ['{grantee}']),
+                    grants_target_layer 'all'
+                );
+                SELECT 1 AS a;
+                """
+            )
+        )
+
+    old_snapshot = make_snapshot(make_model("role_old"))
+    old_snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    new_snapshot = make_snapshot(make_model("role_new"))
+    new_snapshot.previous_versions = old_snapshot.all_versions
+    new_snapshot.categorize_as(SnapshotChangeCategory.METADATA)
+
+    evaluator = SnapshotEvaluator(adapter)
+    target_table = exp.to_table(new_snapshot.table_name(), dialect="snowflake")
+    mocker.patch.object(
+        evaluator.adapter,
+        "get_data_objects",
+        return_value=[
+            DataObject(
+                catalog=target_table.catalog,
+                schema=target_table.db,
+                name=target_table.name,
+                type=DataObjectType.MATERIALIZED_VIEW,
+            )
+        ],
+    )
+    sync_grants_mock = mocker.patch.object(evaluator.adapter, "sync_grants_config")
+    transaction_spy = mocker.spy(evaluator.adapter, "transaction")
+
+    evaluator.migrate([new_snapshot], {}, metadata_only_snapshot_ids={new_snapshot.snapshot_id})
+
+    sync_grants_mock.assert_called_once()
+    transaction_spy.assert_called_once_with(catalog="TEST_CATALOG")
+
+
 def test_migrate_metadata_only_table_syncs_grants_without_schema_tmp(
     mocker: MockerFixture,
     make_snapshot,
