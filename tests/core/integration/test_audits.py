@@ -13,6 +13,7 @@ from sqlmesh.core.config import (
     ModelDefaultsConfig,
 )
 from sqlmesh.core.context import Context
+from sqlmesh.utils.date import to_ds
 from sqlmesh.utils.errors import (
     PlanError,
 )
@@ -346,3 +347,158 @@ def test_default_audits_with_custom_audit_definitions(tmp_path: Path):
         if audit_name == "positive_amount":
             assert "column" in audit_args
             assert audit_args["column"].name == "amount"
+
+
+def _create_env_variables_project(tmp_path: Path) -> Context:
+    create_temp_file(
+        tmp_path,
+        Path("models", "events.sql"),
+        dedent(
+            """
+            MODEL (
+                name test.events,
+                kind INCREMENTAL_BY_TIME_RANGE (time_column ds),
+                start '2024-01-01',
+                cron '@daily',
+                audits (env_completeness, env_completeness_jinja, env_python_macro)
+            );
+
+            SELECT 1 AS id, @start_ds AS ds
+            """
+        ),
+    )
+    create_temp_file(
+        tmp_path,
+        Path("audits", "env_completeness.sql"),
+        dedent(
+            """
+            AUDIT (name env_completeness);
+
+            SELECT * FROM @this_model
+            WHERE @this_env <> 'never_used_env' AND ds < @env_start_ds AND ds > '2999-01-01'
+            """
+        ),
+    )
+    create_temp_file(
+        tmp_path,
+        Path("audits", "env_completeness_jinja.sql"),
+        dedent(
+            """
+            AUDIT (name env_completeness_jinja);
+
+            JINJA_QUERY_BEGIN;
+            SELECT * FROM {{ this_model }}
+            WHERE '{{ this_env }}' <> 'never_used_env_jinja' AND ds < '{{ env_start_ds }}' AND ds > '2999-01-01'
+            JINJA_END;
+            """
+        ),
+    )
+    create_temp_file(
+        tmp_path,
+        Path("macros", "env_macros.py"),
+        dedent(
+            """
+            from sqlglot import exp
+
+            from sqlmesh import macro
+
+
+            @macro()
+            def env_label(evaluator):
+                return exp.Literal.string(f"{evaluator.this_env}|{evaluator.env_start_dt:%Y-%m-%d}")
+            """
+        ),
+    )
+    create_temp_file(
+        tmp_path,
+        Path("audits", "env_python_macro.sql"),
+        dedent(
+            """
+            AUDIT (name env_python_macro);
+
+            SELECT * FROM @this_model WHERE @env_label() = 'never'
+            """
+        ),
+    )
+    create_temp_file(
+        tmp_path,
+        Path("audits", "standalone_env_completeness.sql"),
+        dedent(
+            """
+            AUDIT (name standalone_env_completeness, standalone true);
+
+            SELECT * FROM test.events
+            WHERE @this_env = 'never_used_env_standalone' AND ds >= @env_start_ds
+            """
+        ),
+    )
+    return Context(paths=tmp_path, config=Config())
+
+
+def _audit_queries(spy) -> t.Dict[str, str]:
+    return {r.audit.name: r.query.sql("duckdb") for r in spy.spy_return_list if r.query}
+
+
+def test_audits_render_environment_name_and_start(tmp_path: Path, mocker):
+    from sqlmesh.core.snapshot.evaluator import SnapshotEvaluator
+
+    context = _create_env_variables_project(tmp_path)
+    spy = mocker.spy(SnapshotEvaluator, "_audit")
+
+    # Dev environment where only part of the history is backfilled
+    context.plan("dev_x", start="2024-01-03", end="2024-01-05", no_prompts=True, auto_apply=True)
+    queries = _audit_queries(spy)
+    assert {"env_completeness", "env_completeness_jinja", "standalone_env_completeness"} <= set(
+        queries
+    )
+    assert "'dev_x' <> 'never_used_env'" in queries["env_completeness"]
+    assert "\"ds\" < '2024-01-03'" in queries["env_completeness"]
+    assert "'dev_x' <> 'never_used_env_jinja'" in queries["env_completeness_jinja"]
+    assert "\"ds\" < '2024-01-03'" in queries["env_completeness_jinja"]
+    assert "'dev_x' = 'never_used_env_standalone'" in queries["standalone_env_completeness"]
+    assert "\"ds\" >= '2024-01-03'" in queries["standalone_env_completeness"]
+
+    assert "'dev_x|2024-01-03' = 'never'" in queries["env_python_macro"]
+
+    # Prod environment
+    spy.reset_mock()
+    context.plan("prod", no_prompts=True, auto_apply=True)
+    queries = _audit_queries(spy)
+    assert "'prod' <> 'never_used_env'" in queries["env_completeness"]
+    assert "\"ds\" < '2024-01-01'" in queries["env_completeness"]
+
+    # Context.audit has no environment, so the fallbacks (prod, epoch) apply
+    spy.reset_mock()
+    assert context.audit(start="2024-01-02", end="2024-01-05")
+    queries = _audit_queries(spy)
+    assert "'prod' <> 'never_used_env'" in queries["env_completeness"]
+    assert "\"ds\" < '1970-01-01'" in queries["env_completeness"]
+
+
+def test_environment_variables_in_audits_do_not_affect_fingerprints(tmp_path: Path):
+    context = _create_env_variables_project(tmp_path)
+    snapshot_id = context.get_snapshot("test.events").snapshot_id
+
+    def stored_fingerprint():
+        return context.state_reader.get_snapshots([snapshot_id])[snapshot_id].fingerprint
+
+    context.plan("dev_x", start="2024-01-03", end="2024-01-05", no_prompts=True, auto_apply=True)
+    after_dev = stored_fingerprint()
+    dev_start = context.state_reader.get_environment("dev_x").start_at
+
+    context.plan("prod", no_prompts=True, auto_apply=True)
+    after_prod = stored_fingerprint()
+    prod_start = context.state_reader.get_environment("prod").start_at
+
+    # The environments have different starts, but the stored snapshot is the same
+    assert to_ds(dev_start) != to_ds(prod_start)
+    assert after_dev == after_prod
+    assert after_dev.data_hash == after_prod.data_hash
+    assert after_dev.metadata_hash == after_prod.metadata_hash
+
+    # A reload sees no changes either
+    context.load()
+    assert context.get_snapshot("test.events").fingerprint == after_dev
+    plan = context.plan_builder("prod", skip_tests=True).build()
+    assert not plan.new_snapshots
+    assert not plan.context_diff.has_changes

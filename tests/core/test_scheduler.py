@@ -6,7 +6,7 @@ from sqlglot import parse_one, parse
 from sqlglot.helper import first
 
 from sqlmesh.core.context import Context, ExecutionContext
-from sqlmesh.core.environment import EnvironmentNamingInfo
+from sqlmesh.core.environment import Environment, EnvironmentNamingInfo
 from sqlmesh.core.macros import RuntimeStage
 from sqlmesh.core.model import load_sql_based_model
 from sqlmesh.core.model.definition import AuditResult, SqlModel
@@ -559,6 +559,88 @@ def test_external_model_audit(mocker, make_snapshot):
     )
 
     spy.assert_called_once()
+
+
+def _env_audit_scheduler(mocker: MockerFixture, make_snapshot, state_sync=None):
+    model = load_sql_based_model(
+        parse(  # type: ignore
+            """
+            MODEL (
+                name test_schema.test_model,
+                kind EXTERNAL,
+                columns (id int),
+                audits not_null(columns := id)
+            );
+
+            SELECT 1;
+            """
+        ),
+    )
+    snapshot = make_snapshot(model)
+    snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    evaluator = SnapshotEvaluator(adapters=mocker.MagicMock())
+    spy = mocker.spy(evaluator, "_audit")
+    scheduler = Scheduler(
+        snapshots=[snapshot],
+        snapshot_evaluator=evaluator,
+        state_sync=state_sync or mocker.MagicMock(),
+        max_workers=2,
+        default_catalog=None,
+    )
+    return scheduler, snapshot, spy
+
+
+@pytest.mark.parametrize("audit_only", [False, True])
+def test_run_merged_intervals_forwards_environment_to_audits(
+    mocker: MockerFixture, make_snapshot, audit_only: bool
+):
+    scheduler, snapshot, spy = _env_audit_scheduler(mocker, make_snapshot)
+
+    errors, _ = scheduler.run_merged_intervals(
+        merged_intervals={snapshot: [(to_timestamp("2022-01-01"), to_timestamp("2022-01-02"))]},
+        deployability_index=DeployabilityIndex.all_deployable(),
+        environment_naming_info=EnvironmentNamingInfo(name="dev_x"),
+        environment_start="2021-12-15",
+        audit_only=audit_only,
+    )
+
+    spy.assert_called_once()
+    assert spy.call_args.kwargs["this_env"] == "dev_x"
+    assert spy.call_args.kwargs["environment_start"] == "2021-12-15"
+    assert "environment_naming_info" not in spy.call_args.kwargs
+
+
+def test_run_loads_environment_start_from_state(mocker: MockerFixture, make_snapshot):
+    state_sync = mocker.MagicMock()
+    state_sync.get_environment.return_value = mocker.MagicMock(
+        naming_info=EnvironmentNamingInfo(name="dev_x"), start_at="2021-12-15"
+    )
+    scheduler, snapshot, spy = _env_audit_scheduler(mocker, make_snapshot, state_sync)
+
+    scheduler.run("dev_x", "2022-01-01", "2022-01-01", "2022-01-30")
+
+    spy.assert_called_once()
+    assert spy.call_args.kwargs["this_env"] == "dev_x"
+    assert spy.call_args.kwargs["environment_start"] == "2021-12-15"
+
+
+def test_audit_uses_start_of_environment_instance(mocker: MockerFixture, make_snapshot):
+    # The audit only plan stage passes the whole Environment, which carries the start
+    env = Environment(
+        name="dev_x",
+        snapshots=[],
+        start_at="2021-12-15",
+        plan_id="plan_id",
+        suffix_target=EnvironmentNamingInfo().suffix_target,
+    )
+    scheduler, snapshot, spy = _env_audit_scheduler(mocker, make_snapshot)
+
+    scheduler.audit(env, "2022-01-01", "2022-01-02", "2022-01-30")
+
+    spy.assert_called_once()
+    assert spy.call_args.kwargs["this_env"] == "dev_x"
+    assert spy.call_args.kwargs["environment_start"] == "2021-12-15"
 
 
 def test_audit_failure_notifications(

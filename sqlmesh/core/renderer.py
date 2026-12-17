@@ -178,6 +178,9 @@ class BaseExpressionRenderer:
         if should_cache and self._cache:
             return self._cache
 
+        # The environment start is only used to derive the env_start_* variables
+        environment_start = kwargs.pop("environment_start", None)
+
         environment_naming_info = kwargs.get("environment_naming_info")
         if environment_naming_info is not None:
             kwargs["this_env"] = getattr(environment_naming_info, "name")
@@ -255,6 +258,7 @@ class BaseExpressionRenderer:
                 to_datetime(execution_time or c.EPOCH),
                 start_time,
                 end_time,
+                environment_start=environment_start,
             ),
             **kwargs,
         }

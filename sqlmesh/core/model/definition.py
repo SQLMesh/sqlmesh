@@ -20,6 +20,7 @@ from sqlglot.time import format_time
 from sqlmesh.core import constants as c
 from sqlmesh.core import dialect as d
 from sqlmesh.core.audit import Audit, ModelAudit
+from sqlmesh.core.audit.definition import with_environment_defaults
 from sqlmesh.core.node import IntervalUnit
 from sqlmesh.core.macros import MacroRegistry, macro
 from sqlmesh.core.model.common import (
@@ -540,7 +541,7 @@ class _Model(ModelMeta, frozen=True):
                 "this_model": exp.select("*").from_(quoted_model_name).where(where).subquery()
                 if where is not None
                 else quoted_model_name,
-                **kwargs,
+                **with_environment_defaults(kwargs),
             },  # type: ignore
         )
 

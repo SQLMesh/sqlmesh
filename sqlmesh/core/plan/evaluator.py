@@ -253,6 +253,7 @@ class BuiltInPlanEvaluator(PlanEvaluator):
             merged_intervals=stage.snapshot_to_intervals,
             deployability_index=stage.deployability_index,
             environment_naming_info=plan.environment.naming_info,
+            environment_start=plan.environment.start_at,
             execution_time=plan.execution_time,
             circuit_breaker=self._circuit_breaker,
             start=plan.start,

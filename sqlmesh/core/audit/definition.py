@@ -8,6 +8,7 @@ from pathlib import Path
 from pydantic import Field
 from sqlglot import exp
 
+from sqlmesh.core import constants as c
 from sqlmesh.core import dialect as d
 from sqlmesh.core.macros import MacroRegistry, macro
 from sqlmesh.core.model.common import (
@@ -34,6 +35,16 @@ from sqlmesh.utils.pydantic import PydanticModel, field_validator, model_validat
 if t.TYPE_CHECKING:
     from sqlmesh.core._typing import Self
     from sqlmesh.core.snapshot import DeployabilityIndex, Node, Snapshot
+
+
+def with_environment_defaults(kwargs: t.Dict[str, t.Any]) -> t.Dict[str, t.Any]:
+    """Adds the environment variables available in audits, falling back to prod and the epoch
+    when there is no environment (eg. while loading the project or in `Context.audit`)."""
+    return {
+        **kwargs,
+        "this_env": kwargs.get("this_env") or c.PROD,
+        "environment_start": kwargs.get("environment_start") or c.EPOCH,
+    }
 
 
 class AuditCommonMetaMixin:
@@ -230,7 +241,7 @@ class StandaloneAudit(_Node, AuditMixin):
             execution_time=execution_time,
             snapshots=snapshots,
             deployability_index=deployability_index,
-            **{**self.defaults, **kwargs},  # type: ignore
+            **{**self.defaults, **with_environment_defaults(kwargs)},  # type: ignore
         )
 
         if rendered_query is None:
