@@ -12,12 +12,11 @@ This guide is for maintainers with write access to `SQLMesh/sqlmesh`. It covers 
 
 The [`Release`](workflows/release.yaml) workflow runs when a tag that matches `v*.*.*` is pushed. The package version comes from the tag through `setuptools_scm`, so you don't edit a version number in the code.
 
-The workflow does four things:
+The workflow does three things:
 
 1. Builds the web UI and bundles it into the package.
 2. Publishes `sqlmesh` to PyPI with `make publish`.
-3. Publishes the test package to the private `tobiko-private` registry with `make publish-tests`.
-4. Creates a GitHub release with notes generated from the pull requests merged since the previous tag.
+3. Creates a GitHub release with notes generated from the pull requests merged since the previous tag.
 
 Each step publishes immediately and there's no approval gate. Check `main` before you tag.
 
@@ -45,7 +44,7 @@ Each step publishes immediately and there's no approval gate. Check `main` befor
 
 4. Watch the [Release](https://github.com/SQLMesh/sqlmesh/actions/workflows/release.yaml) run until it finishes.
 5. Check that the new version is on [PyPI](https://pypi.org/project/sqlmesh/#history).
-6. Edit the generated release on the [Releases page](https://github.com/SQLMesh/sqlmesh/releases). Under **Breaking changes**, add a short upgrade note for each entry. Say what users will see after upgrading, such as a migration or a metadata-only change in `sqlmesh plan`.
+6. Edit the generated release on the [Releases page](https://github.com/SQLMesh/sqlmesh/releases). Under **Breaking changes**, add a short upgrade note for each entry. Copy it from the `### Upgrade note` section of that pull request's description. If a pull request has none, write one that says what users will see after upgrading and what to do, such as running `sqlmesh migrate` or applying a metadata-only change in `sqlmesh plan`.
 
 If the workflow fails after the PyPI step, don't delete or reuse the tag. PyPI doesn't accept the same version twice. Fix the cause and release the next version.
 

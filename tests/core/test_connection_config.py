@@ -16,6 +16,7 @@ from sqlmesh.core.config.connection import (
     ClickhouseConnectionConfig,
     ConnectionConfig,
     DatabricksConnectionConfig,
+    DorisConnectionConfig,
     DuckDBAttachOptions,
     DuckDBConnectionConfig,
     FabricConnectionConfig,
@@ -803,6 +804,18 @@ def test_duckdb_attach_catalog(make_config):
     assert config.catalogs.get("test2").read_only is False
     assert config.catalogs.get("test2").path == "test2.duckdb"
     assert not config.is_recommended_for_state_sync
+
+
+def test_duckdb_attach_catalog_path_with_apostrophe(make_config, tmp_path):
+    path = tmp_path / "Pat's.duckdb"
+    config = make_config(type="duckdb", catalogs={"test catalog": str(path)})
+    adapter = config.create_engine_adapter()
+    try:
+        assert adapter.fetchone("SELECT current_database()") == ("test catalog",)
+    finally:
+        adapter.close()
+
+    assert path.is_file()
 
 
 def test_duckdb_attach_ducklake_catalog(make_config):
@@ -2585,3 +2598,65 @@ def test_starrocks(make_config):
     assert advanced_config.charset == "utf8mb4"
     assert advanced_config.ssl_disabled is True
     assert advanced_config.concurrent_tasks == 10
+
+
+def test_doris(make_config, monkeypatch):
+    """Test DorisConnectionConfig defaults, options, and state sync status."""
+    from sqlmesh.core.engine_adapter import DorisEngineAdapter
+
+    config = make_config(
+        type="doris",
+        host="doris-fe",
+        user="admin",
+        check_import=False,
+    )
+    assert isinstance(config, DorisConnectionConfig)
+    assert config.type_ == "doris"
+    assert config.port == 9030
+    assert config.password == ""
+    assert config.connect_timeout == 10
+    assert config.DIALECT == "doris"
+    assert config.DISPLAY_NAME == "Apache Doris"
+    assert config.DISPLAY_ORDER == 20
+    assert config.is_forbidden_for_state_sync is True
+    assert config.is_recommended_for_state_sync is False
+    monkeypatch.setattr(
+        DorisConnectionConfig,
+        "_connection_factory",
+        property(lambda self: lambda **kwargs: None),
+    )
+    assert isinstance(config.create_engine_adapter(), DorisEngineAdapter)
+
+    advanced_config = make_config(
+        type="doris",
+        host="doris-fe",
+        user="admin",
+        password="secret",
+        port=9031,
+        database="analytics",
+        charset="utf8mb4",
+        collation="utf8mb4_unicode_ci",
+        ssl_disabled=True,
+        connect_timeout=30,
+        concurrent_tasks=8,
+        check_import=False,
+    )
+    assert advanced_config.port == 9031
+    assert advanced_config.database == "analytics"
+    assert advanced_config.charset == "utf8mb4"
+    assert advanced_config.collation == "utf8mb4_unicode_ci"
+    assert advanced_config.ssl_disabled is True
+    assert advanced_config.connect_timeout == 30
+    assert advanced_config.concurrent_tasks == 8
+    assert {
+        "host",
+        "user",
+        "password",
+        "port",
+        "database",
+        "charset",
+        "collation",
+        "ssl_disabled",
+        "connect_timeout",
+        "local_infile",
+    }.issubset(advanced_config._connection_kwargs_keys)
