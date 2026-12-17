@@ -162,7 +162,7 @@ pip install "sqlmesh[bigquery]"
 | `job_creation_timeout_seconds`  | The maximum amount of time, in seconds, to wait for the underlying job to be created.                                                                             |  int   |    N     |
 | `job_execution_timeout_seconds` | The maximum amount of time, in seconds, to wait for the underlying job to complete.                                                                               |  int   |    N     |
 | `job_retries`                   | The number of times to retry the underlying job if it fails. (Default: `1`)                                                                                       |  int   |    N     |
-| `job_retry_deadline_seconds`    | The maximum total time, in seconds, to spend retrying a failed job.                                                                                               |  int   |    N     |
+| `job_retry_deadline_seconds`    | The maximum total time, in seconds, to spend on the retries set by `job_retries`.                                                                                 |  int   |    N     |
 | `priority`                      | The priority of the underlying job. (Default: `INTERACTIVE`)                                                                                                      | string |    N     |
 | `maximum_bytes_billed`          | The maximum number of bytes to be billed for the underlying job.                                                                                                  |  int   |    N     |
 

@@ -7,12 +7,12 @@ NOTE: Spark may not be used for the SQLMesh [state connection](../../reference/c
 
 ### Connection options
 
-| Option       | Description                                                                                   |  Type  | Required |
-|--------------|-----------------------------------------------------------------------------------------------|:------:|:--------:|
-| `type`       | Engine type name - must be `spark`                                                            | string |    Y     |
-| `config_dir` | Value to set for `SPARK_CONFIG_DIR`                                                           | string |    N     |
-| `catalog`    | The catalog to use when issuing commands. See [Catalog Support](#catalog-support) for details | string |    N     |
-| `config`     | Key/value pairs to set for the Spark Configuration.                                           |  dict  |    N     |
+| Option        | Description                                                                                                                                                                               |  Type  | Required |
+|---------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|:------:|:--------:|
+| `type`        | Engine type name - must be `spark`                                                                                                                                                        | string |    Y     |
+| `config_dir`  | Value to set for `SPARK_CONFIG_DIR`                                                                                                                                                       | string |    N     |
+| `catalog`     | The catalog to use when issuing commands. See [Catalog Support](#catalog-support) for details                                                                                             | string |    N     |
+| `config`      | Key/value pairs to set for the Spark Configuration.                                                                                                                                       |  dict  |    N     |
 | `wap_enabled` | Use Write-Audit-Publish for tables that support it, such as Iceberg tables: each run writes to a WAP branch, and the branch is published after the model's audits run. (Default: `False`) |  bool  |    N     |
 
 ## Catalog Support
