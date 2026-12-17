@@ -449,6 +449,10 @@ Options:
                               only they will be expanded as raw queries.
   --dialect TEXT              The SQL dialect to render the query as.
   --no-format                 Disable fancy formatting of the query.
+  --use-project-index         Use the persistent project index to load and
+                              render only the target model and its upstream
+                              dependencies. Can also be enabled with
+                              render.use_project_index.
   --max-text-width INTEGER    The max number of characters in a segment before
                               creating new lines in pretty mode.
   --leading-comma             Determines whether or not the comma is leading
@@ -658,14 +662,17 @@ Options:
 
 ## lint
 ```
-Usage: sqlmesh lint [OPTIONS]
-  Run linter for the target model(s).
+Usage: sqlmesh lint [OPTIONS] [PATHS]...
+  Run the linter for the target model(s).
+
+  Models can be selected by name with --model, by model file path, or by both.
 
 Options:
-  --model TEXT           A model to lint. Multiple models can be linted.  If no models are specified, every model will be linted.
-  --use-project-index    Use the persistent project index. With --model, only the selected models and their upstream dependencies
-                         are loaded, resolved, and validated, so errors in unrelated models are not reported. Without --model,
-                         every model is still loaded and linted.
+  --model TEXT           A model to lint. Multiple models can be linted.  If no models or paths are specified, every model will be
+                         linted.
+  --use-project-index    Use the persistent project index. With --model or model file paths, only the selected models and their
+                         upstream dependencies are loaded, resolved, and validated, so errors in unrelated models are not reported.
+                         Without a selection, every model is still loaded and linted.
   --local                Lint using only locally loaded project files without loading state. In multi-repository setups, or when
                          linting only a subset of projects, this may cause additional linting errors because SQLMesh will not resolve
                          references or schemas from models that exist only in remote state.

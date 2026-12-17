@@ -77,12 +77,18 @@ test('noselectstar quickfix', async ({ page, sharedCodeServer, tempDir }) => {
   const replaceSelectStar = quickFixMenu.getByRole('menuitem', {
     name: /Replace SELECT \* with/i,
   })
-  await replaceSelectStar.first().waitFor({ state: 'visible' })
-  await replaceSelectStar.first().click()
+  // VS Code can drop a click that lands right after the menu renders (for
+  // example while it re-renders to add AI actions), leaving the menu open.
+  // Retry the click until the menu closes.
+  await expect(async () => {
+    if (await quickFixMenu.isVisible()) {
+      await replaceSelectStar.first().click({ timeout: 5_000 })
+    }
+    await expect(quickFixMenu).toBeHidden({ timeout: 5_000 })
+  }).toPass({ timeout: 60_000 })
   // The code action edits the open document. It stays unsaved until the
   // editor writes it, so the on-disk assertion below would keep seeing
   // SELECT * on a busy CI runner.
-  await quickFixMenu.waitFor({ state: 'hidden' })
   await saveFile(page)
 
   // Wait for the quick fix to be applied by polling the file content

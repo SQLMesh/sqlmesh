@@ -31,3 +31,23 @@ def test_project_init_dbt(tmp_path: Path):
     ctx = Context(paths=tmp_path)
     assert ctx.config.model_defaults.start
     assert ctx.config.virtual_environment_mode == VirtualEnvironmentMode.DEV_ONLY
+
+
+def test_project_init_fabric(tmp_path: Path):
+    fabric_dir = tmp_path / "fabric"
+    fabric_dir.mkdir()
+    init_example_project(path=fabric_dir, engine_type="fabric")
+
+    config_text = (fabric_dir / "config.yaml").read_text()
+    assert "      autocommit: false\n" in config_text
+    assert "# autocommit:" not in config_text
+
+    parsed = yaml.load(config_text)
+    assert parsed["gateways"]["fabric"]["connection"]["autocommit"] is False
+
+    mssql_dir = tmp_path / "mssql"
+    mssql_dir.mkdir()
+    init_example_project(path=mssql_dir, engine_type="mssql")
+
+    mssql_config_text = (mssql_dir / "config.yaml").read_text()
+    assert "      autocommit: false\n" not in mssql_config_text
