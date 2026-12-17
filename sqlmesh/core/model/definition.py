@@ -537,11 +537,18 @@ class _Model(ModelMeta, frozen=True):
             snapshots=snapshots,
             deployability_index=deployability_index,
             **{
-                **audit.defaults,
-                "this_model": exp.select("*").from_(quoted_model_name).where(where).subquery()
-                if where is not None
-                else quoted_model_name,
-                **with_environment_defaults(kwargs),
+                **with_environment_defaults(
+                    audit.defaults,
+                    {
+                        "this_model": exp.select("*")
+                        .from_(quoted_model_name)
+                        .where(where)
+                        .subquery()
+                        if where is not None
+                        else quoted_model_name,
+                        **kwargs,
+                    },
+                ),
             },  # type: ignore
         )
 

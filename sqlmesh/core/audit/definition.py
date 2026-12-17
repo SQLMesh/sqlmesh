@@ -37,14 +37,18 @@ if t.TYPE_CHECKING:
     from sqlmesh.core.snapshot import DeployabilityIndex, Node, Snapshot
 
 
-def with_environment_defaults(kwargs: t.Dict[str, t.Any]) -> t.Dict[str, t.Any]:
-    """Adds the environment variables available in audits, falling back to prod and the epoch
-    when there is no environment (eg. while loading the project or in `Context.audit`)."""
-    return {
-        **kwargs,
-        "this_env": kwargs.get("this_env") or c.PROD,
-        "environment_start": kwargs.get("environment_start") or c.EPOCH,
-    }
+def with_environment_defaults(
+    defaults: t.Dict[str, t.Any], kwargs: t.Dict[str, t.Any]
+) -> t.Dict[str, t.Any]:
+    """Merges audit defaults with the render kwargs and adds the environment variables available in audits.
+
+    The environment name and start are only filled in with prod and the epoch when neither the audit
+    defaults nor the kwargs provide them (eg. while loading the project or in `Context.audit`).
+    """
+    merged = {**defaults, **kwargs}
+    merged.setdefault("this_env", c.PROD)
+    merged.setdefault(c.ENVIRONMENT_START_KWARG, c.EPOCH)
+    return merged
 
 
 class AuditCommonMetaMixin:
@@ -241,7 +245,7 @@ class StandaloneAudit(_Node, AuditMixin):
             execution_time=execution_time,
             snapshots=snapshots,
             deployability_index=deployability_index,
-            **{**self.defaults, **with_environment_defaults(kwargs)},  # type: ignore
+            **with_environment_defaults(self.defaults, kwargs),  # type: ignore
         )
 
         if rendered_query is None:

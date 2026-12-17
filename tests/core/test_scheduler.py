@@ -5,6 +5,7 @@ from pytest_mock.plugin import MockerFixture
 from sqlglot import parse_one, parse
 from sqlglot.helper import first
 
+from sqlmesh.core import constants as c
 from sqlmesh.core.context import Context, ExecutionContext
 from sqlmesh.core.environment import Environment, EnvironmentNamingInfo
 from sqlmesh.core.macros import RuntimeStage
@@ -607,7 +608,7 @@ def test_run_merged_intervals_forwards_environment_to_audits(
 
     spy.assert_called_once()
     assert spy.call_args.kwargs["this_env"] == "dev_x"
-    assert spy.call_args.kwargs["environment_start"] == "2021-12-15"
+    assert spy.call_args.kwargs[c.ENVIRONMENT_START_KWARG] == "2021-12-15"
     assert "environment_naming_info" not in spy.call_args.kwargs
 
 
@@ -622,7 +623,7 @@ def test_run_loads_environment_start_from_state(mocker: MockerFixture, make_snap
 
     spy.assert_called_once()
     assert spy.call_args.kwargs["this_env"] == "dev_x"
-    assert spy.call_args.kwargs["environment_start"] == "2021-12-15"
+    assert spy.call_args.kwargs[c.ENVIRONMENT_START_KWARG] == "2021-12-15"
 
 
 def test_audit_uses_start_of_environment_instance(mocker: MockerFixture, make_snapshot):
@@ -640,7 +641,7 @@ def test_audit_uses_start_of_environment_instance(mocker: MockerFixture, make_sn
 
     spy.assert_called_once()
     assert spy.call_args.kwargs["this_env"] == "dev_x"
-    assert spy.call_args.kwargs["environment_start"] == "2021-12-15"
+    assert spy.call_args.kwargs[c.ENVIRONMENT_START_KWARG] == "2021-12-15"
 
 
 def test_audit_failure_notifications(

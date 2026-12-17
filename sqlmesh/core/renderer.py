@@ -179,7 +179,7 @@ class BaseExpressionRenderer:
             return self._cache
 
         # The environment start is only used to derive the env_start_* variables
-        environment_start = kwargs.pop("environment_start", None)
+        environment_start = kwargs.pop(c.ENVIRONMENT_START_KWARG, None)
 
         environment_naming_info = kwargs.get("environment_naming_info")
         if environment_naming_info is not None:

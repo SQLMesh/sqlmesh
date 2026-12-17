@@ -16,6 +16,7 @@ from sqlglot import expressions as exp
 from sqlglot import parse, parse_one, select
 
 from sqlmesh.core.audit import ModelAudit, StandaloneAudit
+from sqlmesh.core import constants as c
 from sqlmesh.core import dialect as d
 from sqlmesh.core.dialect import schema_, to_schema
 from sqlmesh.core.engine_adapter import (
@@ -3730,7 +3731,7 @@ def test_audit_with_environment_variables(adapter_mock, make_snapshot):
         snapshots={},
         start="2020-01-01",
         this_env="dev_x",
-        environment_start="2024-03-05 12:30:00",
+        **{c.ENVIRONMENT_START_KWARG: "2024-03-05 12:30:00"},
     )
 
     query = adapter_mock.fetchone.call_args_list[0][0][0].sql(dialect="duckdb")

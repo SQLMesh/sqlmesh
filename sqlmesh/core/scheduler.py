@@ -944,7 +944,7 @@ class Scheduler:
         if environment_naming_info:
             kwargs["this_env"] = environment_naming_info.name
         if environment_start is not None:
-            kwargs["environment_start"] = environment_start
+            kwargs[c.ENVIRONMENT_START_KWARG] = environment_start
 
         audit_results = self.snapshot_evaluator.audit(
             snapshot=snapshot,
