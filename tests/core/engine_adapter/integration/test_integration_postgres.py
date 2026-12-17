@@ -810,7 +810,9 @@ def test_metadata_description_updates_dev_only_view_in_place(
     table_oid_query = (
         f"SELECT oid, obj_description(oid) FROM pg_class WHERE oid = '{table_name}'::regclass"
     )
-    oid, _ = engine_adapter.fetchone(table_oid_query)
+    row = engine_adapter.fetchone(table_oid_query)
+    assert row is not None
+    oid, _ = row
     context.upsert_model("test_schema.v", description="Updated description")
     context.plan(auto_apply=True, no_prompts=True)
     assert engine_adapter.fetchone(table_oid_query) == (oid, "Updated description")
