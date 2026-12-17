@@ -845,11 +845,17 @@ class DorisEngineAdapter(MySQLEngineAdapter):
     def _wait_for_schema_change(
         self,
         table: exp.Table,
-        timeout_seconds: float = 60.0,
+        timeout_seconds: t.Optional[float] = None,
         poll_interval: float = 0.25,
     ) -> None:
         if table.catalog and table.catalog.lower() != "internal":
             return
+
+        timeout = (
+            timeout_seconds
+            if timeout_seconds is not None
+            else float(self._extra_config.get("schema_change_timeout", 60.0))
+        )
 
         restore_catalog: t.Optional[str] = None
         if table.catalog:
@@ -869,7 +875,7 @@ class DorisEngineAdapter(MySQLEngineAdapter):
                 f"SHOW ALTER TABLE COLUMN{db_clause} "
                 f"WHERE TableName = {table_literal} ORDER BY CreateTime DESC LIMIT 1"
             )
-            deadline = time.monotonic() + timeout_seconds
+            deadline = time.monotonic() + timeout
 
             while True:
                 self.execute(status_sql)
