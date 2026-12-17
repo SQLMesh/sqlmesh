@@ -2,15 +2,23 @@
 
 # type: ignore
 import typing as t
-from unittest.mock import call
+from unittest.mock import MagicMock, call
 
+import pandas as pd  # noqa: TID253
 import pytest
 from pytest_mock.plugin import MockerFixture
 from sqlglot import exp, parse_one
 
+from sqlmesh.core.config.connection import DorisConnectionConfig
 from sqlmesh.core.engine_adapter import DorisEngineAdapter
-from sqlmesh.core.engine_adapter.shared import CommentCreationTable, CommentCreationView
-from sqlmesh.utils.errors import SQLMeshError
+from sqlmesh.core.engine_adapter.shared import (
+    CatalogSupport,
+    CommentCreationTable,
+    CommentCreationView,
+    DataObject,
+    DataObjectType,
+)
+from sqlmesh.utils.errors import SQLMeshError, UnsupportedCatalogOperationError
 from tests.core.engine_adapter import to_sql_calls
 
 pytestmark = [pytest.mark.doris, pytest.mark.engine]
@@ -19,6 +27,7 @@ pytestmark = [pytest.mark.doris, pytest.mark.engine]
 def test_capability_flags(make_mocked_engine_adapter: t.Callable):
     adapter = make_mocked_engine_adapter(DorisEngineAdapter)
     assert adapter.DIALECT == "doris"
+    assert adapter.catalog_support == CatalogSupport.FULL_SUPPORT
     assert adapter.SUPPORTS_TRANSACTIONS is False
     assert adapter.SUPPORTS_INDEXES is False
     assert adapter.SUPPORTS_TUPLE_IN is False
@@ -430,4 +439,210 @@ def test_alter_table_skips_empty_column_comments_and_uses_database_when_unqualif
         "SELECT column_name, column_comment FROM information_schema.`columns` WHERE (table_name = 'cur' AND table_schema = DATABASE()) AND column_name IN ('x')",
         "ALTER TABLE `cur` MODIFY COLUMN `x` VARCHAR(20)",
         "SHOW ALTER TABLE COLUMN WHERE TableName = 'cur' ORDER BY CreateTime DESC LIMIT 1",
+    ]
+
+
+def test_catalog_get_and_set(make_mocked_engine_adapter: t.Callable):
+    adapter = make_mocked_engine_adapter(DorisEngineAdapter)
+    adapter.cursor.fetchone.side_effect = [("internal",), (b"iceberg_cat",), None]
+
+    assert adapter.get_current_catalog() == "internal"
+    assert adapter.get_current_catalog() == "iceberg_cat"
+    assert adapter.get_current_catalog() is None
+
+    adapter.set_current_catalog("iceberg_cat")
+
+    assert to_sql_calls(adapter) == [
+        "SELECT CURRENT_CATALOG()",
+        "SELECT CURRENT_CATALOG()",
+        "SELECT CURRENT_CATALOG()",
+        "SWITCH `iceberg_cat`",
+    ]
+
+
+def test_get_data_objects_catalog_qualified(
+    make_mocked_engine_adapter: t.Callable, mocker: MockerFixture
+):
+    adapter = make_mocked_engine_adapter(DorisEngineAdapter, patch_get_data_objects=False)
+    rows = pd.DataFrame(
+        [
+            {"name": "tbl", "schema_name": "analytics", "type": "table"},
+            {"name": "ext_tbl", "schema_name": "analytics", "type": "table"},
+            {"name": "vw", "schema_name": "analytics", "type": "view"},
+            {"name": "mv", "schema_name": "analytics", "type": "materialized_view"},
+        ]
+    )
+    fetchdf_mock = mocker.patch.object(adapter, "fetchdf", return_value=rows)
+
+    objects = adapter.get_data_objects("iceberg.analytics", {"tbl", "ext_tbl", "vw", "mv"})
+    assert objects == [
+        DataObject(catalog="iceberg", schema="analytics", name="tbl", type=DataObjectType.TABLE),
+        DataObject(
+            catalog="iceberg", schema="analytics", name="ext_tbl", type=DataObjectType.TABLE
+        ),
+        DataObject(catalog="iceberg", schema="analytics", name="vw", type=DataObjectType.VIEW),
+        DataObject(
+            catalog="iceberg",
+            schema="analytics",
+            name="mv",
+            type=DataObjectType.MATERIALIZED_VIEW,
+        ),
+    ]
+    explicit_sql = fetchdf_mock.call_args.args[0].sql(dialect="doris", identify=True)
+    assert "FROM `iceberg`.`information_schema`.`tables`" in explicit_sql
+    assert "WHEN 'EXTERNAL TABLE' THEN 'table'" in explicit_sql
+    assert "WHEN 'SYSTEM VIEW' THEN 'view'" in explicit_sql
+    assert "WHEN 'MATERIALIZED VIEW' THEN 'materialized_view'" in explicit_sql
+    assert "`table_schema` = 'analytics'" in explicit_sql
+    assert "`table_name` IN (" in explicit_sql
+
+    mocker.patch.object(adapter, "get_current_catalog", return_value="internal")
+    implicit_objects = adapter.get_data_objects("analytics")
+    assert all(obj.catalog == "internal" for obj in implicit_objects)
+    implicit_sql = fetchdf_mock.call_args.args[0].sql(dialect="doris", identify=True)
+    assert "FROM `internal`.`information_schema`.`tables`" in implicit_sql
+
+
+def test_catalog_qualified_ddl_and_schema_change_wait(
+    make_mocked_engine_adapter: t.Callable, mocker: MockerFixture
+):
+    adapter = make_mocked_engine_adapter(DorisEngineAdapter)
+    adapter.create_table(
+        "iceberg.analytics.events",
+        {"id": exp.DataType.build("INT"), "val": exp.DataType.build("VARCHAR(20)")},
+    )
+    adapter.rename_table("internal.analytics.old_t", "internal.analytics.new_t")
+
+    with pytest.raises(UnsupportedCatalogOperationError):
+        adapter.rename_table("internal.analytics.t", "iceberg.analytics.t")
+
+    int_t = exp.DataType.build("INT")
+    ext_ops = adapter.schema_differ.compare_columns(
+        "iceberg.analytics.events", {"id": int_t}, {"id": int_t, "c": int_t}
+    )
+    adapter.alter_table(ext_ops)
+
+    adapter.cursor.description = [("JobId",), ("State",), ("Msg",)]
+    adapter.cursor.fetchone.side_effect = [("internal",), ("1", "FINISHED", "")]
+    mocker.patch("sqlmesh.core.engine_adapter.doris.time.sleep")
+    int_ops = adapter.schema_differ.compare_columns(
+        "internal.analytics.events", {"id": int_t}, {"id": int_t, "c": int_t}
+    )
+    adapter.alter_table(int_ops)
+
+    assert to_sql_calls(adapter) == [
+        "CREATE TABLE IF NOT EXISTS `iceberg`.`analytics`.`events` (`id` INT, `val` VARCHAR(20))",
+        "ALTER TABLE `internal`.`analytics`.`old_t` RENAME `new_t`",
+        "ALTER TABLE `iceberg`.`analytics`.`events` ADD COLUMN `c` INT",
+        "ALTER TABLE `internal`.`analytics`.`events` ADD COLUMN `c` INT",
+        "SELECT CURRENT_CATALOG()",
+        "SHOW ALTER TABLE COLUMN FROM `analytics` WHERE TableName = 'events' ORDER BY CreateTime DESC LIMIT 1",
+    ]
+
+
+def test_alter_table_switches_to_internal_and_restores_external_catalog(
+    make_mocked_engine_adapter: t.Callable,
+):
+    adapter = make_mocked_engine_adapter(DorisEngineAdapter)
+    adapter.cursor.description = [("JobId",), ("State",), ("Msg",)]
+    adapter.cursor.fetchone.side_effect = [("iceberg",), ("1", "FINISHED", "")]
+
+    int_t = exp.DataType.build("INT")
+    ops = adapter.schema_differ.compare_columns(
+        "internal.analytics.events", {"id": int_t}, {"id": int_t, "c": int_t}
+    )
+    adapter.alter_table(ops)
+
+    assert to_sql_calls(adapter) == [
+        "ALTER TABLE `internal`.`analytics`.`events` ADD COLUMN `c` INT",
+        "SELECT CURRENT_CATALOG()",
+        "SWITCH `internal`",
+        "SHOW ALTER TABLE COLUMN FROM `analytics` WHERE TableName = 'events' ORDER BY CreateTime DESC LIMIT 1",
+        "SWITCH `iceberg`",
+    ]
+
+    failing_adapter = make_mocked_engine_adapter(DorisEngineAdapter)
+    failing_adapter.cursor.description = [("JobId",), ("State",), ("Msg",)]
+    failing_adapter.cursor.fetchone.side_effect = [("iceberg",), ("1", "CANCELLED", "incompatible")]
+
+    with pytest.raises(SQLMeshError, match="cancelled"):
+        failing_adapter.alter_table(ops)
+
+    assert to_sql_calls(failing_adapter) == [
+        "ALTER TABLE `internal`.`analytics`.`events` ADD COLUMN `c` INT",
+        "SELECT CURRENT_CATALOG()",
+        "SWITCH `internal`",
+        "SHOW ALTER TABLE COLUMN FROM `analytics` WHERE TableName = 'events' ORDER BY CreateTime DESC LIMIT 1",
+        "SWITCH `iceberg`",
+    ]
+
+
+def test_fetchdf_initializes_cursor_with_catalog_and_database(mocker: MockerFixture):
+    cfg = DorisConnectionConfig(
+        host="doris-fe",
+        user="admin",
+        catalog="iceberg",
+        database="analytics",
+        check_import=False,
+    )
+    events: t.List[str] = []
+    cursor = MagicMock()
+    cursor.execute.side_effect = lambda sql: events.append(f"cursor:{sql}")
+    conn = MagicMock()
+    conn.cursor.return_value = cursor
+
+    def fake_read_sql_query(sql: str, con: t.Any, **kwargs: t.Any) -> pd.DataFrame:
+        assert con is conn
+        events.append(f"read_sql_query:{sql}")
+        return pd.DataFrame({"x": [1]})
+
+    mocker.patch("pandas.io.sql.read_sql_query", side_effect=fake_read_sql_query)
+
+    adapter = DorisEngineAdapter(lambda: conn, cursor_init=cfg._cursor_init)
+    df = adapter.fetchdf("SELECT 1")
+
+    assert list(df["x"]) == [1]
+    assert events == [
+        "cursor:SWITCH `iceberg`",
+        "cursor:USE `analytics`",
+        "read_sql_query:SELECT 1",
+    ]
+
+
+def test_alter_table_preserves_column_comments_with_catalog(make_mocked_engine_adapter: t.Callable):
+    adapter = make_mocked_engine_adapter(DorisEngineAdapter)
+    adapter.cursor.description = [("JobId",), ("State",), ("Msg",)]
+    adapter.cursor.fetchall.return_value = [("x", "important")]
+    adapter.cursor.fetchone.side_effect = [("iceberg",), ("1", "FINISHED", "")]
+
+    alter_ops = adapter.schema_differ.compare_columns(
+        "internal.rv.cur",
+        {"id": exp.DataType.build("INT"), "x": exp.DataType.build("VARCHAR(10)")},
+        {"id": exp.DataType.build("INT"), "x": exp.DataType.build("VARCHAR(20)")},
+    )
+    adapter.alter_table(alter_ops)
+
+    assert to_sql_calls(adapter) == [
+        "SELECT column_name, column_comment FROM internal.information_schema.`columns` WHERE (table_name = 'cur' AND table_schema = 'rv') AND column_name IN ('x')",
+        "ALTER TABLE `internal`.`rv`.`cur` MODIFY COLUMN `x` VARCHAR(20)",
+        "SELECT CURRENT_CATALOG()",
+        "SWITCH `internal`",
+        "SHOW ALTER TABLE COLUMN FROM `rv` WHERE TableName = 'cur' ORDER BY CreateTime DESC LIMIT 1",
+        "SWITCH `iceberg`",
+        "ALTER TABLE `internal`.`rv`.`cur` MODIFY COLUMN `x` COMMENT 'important'",
+    ]
+
+    ext_adapter = make_mocked_engine_adapter(DorisEngineAdapter)
+    ext_adapter.cursor.fetchall.return_value = [("x", "ext comment")]
+    ext_ops = ext_adapter.schema_differ.compare_columns(
+        "iceberg.rv.cur",
+        {"id": exp.DataType.build("INT"), "x": exp.DataType.build("VARCHAR(10)")},
+        {"id": exp.DataType.build("INT"), "x": exp.DataType.build("VARCHAR(20)")},
+    )
+    ext_adapter.alter_table(ext_ops)
+
+    assert to_sql_calls(ext_adapter) == [
+        "SELECT column_name, column_comment FROM iceberg.information_schema.`columns` WHERE (table_name = 'cur' AND table_schema = 'rv') AND column_name IN ('x')",
+        "ALTER TABLE `iceberg`.`rv`.`cur` MODIFY COLUMN `x` VARCHAR(20)",
+        "ALTER TABLE `iceberg`.`rv`.`cur` MODIFY COLUMN `x` COMMENT 'ext comment'",
     ]
