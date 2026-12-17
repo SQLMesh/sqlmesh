@@ -847,6 +847,21 @@ def test_wap_publish(make_mocked_engine_adapter: t.Callable, mocker: MockerFixtu
     )
 
 
+def test_wap_discard(make_mocked_engine_adapter: t.Callable):
+    adapter = make_mocked_engine_adapter(SparkEngineAdapter)
+    adapter.connection.get_current_catalog.return_value = "spark_catalog"
+    adapter.spark.catalog.currentDatabase.return_value = "default"
+
+    table_name = "test_db.test_table"
+    wap_id = "test_wap_id"
+
+    adapter.wap_discard(table_name, wap_id)
+
+    adapter.cursor.execute.assert_called_once_with(
+        f"ALTER TABLE spark_catalog.{table_name} DROP BRANCH wap_{wap_id}"
+    )
+
+
 @pytest.mark.parametrize("wap_enabled", [True, False])
 def test_create_table_iceberg(
     mocker: MockerFixture, make_mocked_engine_adapter: t.Callable, wap_enabled: bool

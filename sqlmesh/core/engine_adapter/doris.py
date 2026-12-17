@@ -2,26 +2,35 @@
 
 from __future__ import annotations
 
+import itertools
 import logging
 import re
 import time
 import typing as t
+from dataclasses import replace
 
-from sqlglot import exp, parse_one
+from sqlglot import Dialect, TokenType, exp, parse_one
 
-from sqlmesh.core.engine_adapter.base import EngineAdapter
+from sqlmesh.core.engine_adapter.base import EngineAdapter, _decoded_str
 from sqlmesh.core.engine_adapter.mysql import MySQLEngineAdapter
 from sqlmesh.core.engine_adapter.shared import (
+    CatalogSupport,
     CommentCreationView,
+    DataObject,
+    DataObjectType,
     set_catalog,
+    to_schema,
 )
-from sqlmesh.core.schema_diff import TableAlterOperation
+from sqlmesh.core.schema_diff import (
+    TableAlterChangeColumnTypeOperation,
+    TableAlterOperation,
+)
 from sqlmesh.utils import columns_to_types_all_known
 from sqlmesh.utils.errors import SQLMeshError
 
 if t.TYPE_CHECKING:
-    from sqlmesh.core._typing import TableName
-    from sqlmesh.core.engine_adapter._typing import QueryOrDF
+    from sqlmesh.core._typing import SchemaName, TableName
+    from sqlmesh.core.engine_adapter._typing import DF, QueryOrDF
     from sqlmesh.core.engine_adapter.shared import SourceQuery
     from sqlmesh.core.node import IntervalUnit
 
@@ -30,6 +39,104 @@ logger = logging.getLogger(__name__)
 _BUCKETS_RE = re.compile(r"^(.+?)(?:\s+BUCKETS\s+(\d+|AUTO))?$", re.IGNORECASE)
 _HASH_RE = re.compile(r"^HASH\s*\((.+)\)$", re.IGNORECASE)
 _PARTITION_FUNC_RE = re.compile(r"^(RANGE|LIST)\s*\((.+)\)$", re.IGNORECASE)
+
+# sqlglot's Doris tokenizer does not recognize these UDTs inside nested types
+# (ARRAY<...>, MAP<...>, STRUCT<...>) and drops them unless mapped via placeholders.
+_NESTED_UDT_PLACEHOLDERS = (
+    (
+        re.compile(r"\bLARGEINT(?:\(\d+\)|\b)(?!\s*`?\s*:)", flags=re.IGNORECASE),
+        "INT128",
+        exp.DataType.Type.INT128,
+        "LARGEINT",
+    ),
+    (
+        re.compile(r"\bIPV4\b(?!\s*`?\s*:)", flags=re.IGNORECASE),
+        "UINT128",
+        exp.DataType.Type.UINT128,
+        "IPV4",
+    ),
+    (
+        re.compile(r"\bIPV6\b(?!\s*`?\s*:)", flags=re.IGNORECASE),
+        "UINT256",
+        exp.DataType.Type.UINT256,
+        "IPV6",
+    ),
+)
+
+_DDL_SKIP_TOKEN_TYPES = {
+    TokenType.L_PAREN,
+    TokenType.R_PAREN,
+    TokenType.COMMA,
+    TokenType.STRING,
+    TokenType.NUMBER,
+    TokenType.NULL,
+    TokenType.TRUE,
+    TokenType.FALSE,
+}
+
+# Doris forbids ALTER TABLE ... MODIFY COLUMN to these target types on KEY columns.
+_NON_KEY_WIDENING_TYPES = {
+    exp.DataType.Type.TEXT,
+    exp.DataType.Type.FLOAT,
+    exp.DataType.Type.DOUBLE,
+}
+
+
+def _build_doris_schema_differ_kwargs(dialect: str = "doris") -> t.Dict[str, t.Any]:
+    tinyint_t = exp.DataType.build("TINYINT", dialect=dialect)
+    smallint_t = exp.DataType.build("SMALLINT", dialect=dialect)
+    int_t = exp.DataType.build("INT", dialect=dialect)
+    bigint_t = exp.DataType.build("BIGINT", dialect=dialect)
+    largeint_t = exp.DataType.build("LARGEINT", dialect=dialect, udt=True)
+    float_t = exp.DataType.build("FLOAT", dialect=dialect)
+    double_t = exp.DataType.build("DOUBLE", dialect=dialect)
+    decimal_t = exp.DataType.build("DECIMAL", dialect=dialect)
+    char_t = exp.DataType.build("CHAR", dialect=dialect)
+    varchar_t = exp.DataType.build("VARCHAR", dialect=dialect)
+    string_t = exp.DataType.build("STRING", dialect=dialect)
+    date_t = exp.DataType.build("DATE", dialect=dialect)
+    datetime_t = exp.DataType.build("DATETIME", dialect=dialect)
+    datetime_prec_types = [
+        exp.DataType.build(f"DATETIME({p})", dialect=dialect) for p in range(0, 7)
+    ]
+
+    return {
+        "parameterized_type_defaults": {
+            decimal_t.this: [(38, 9), (9, 0), (0,)],
+            char_t.this: [(1,)],
+            varchar_t.this: [(65533,)],
+            datetime_t.this: [(0,)],
+            tinyint_t.this: [(4,)],
+            smallint_t.this: [(6,)],
+            int_t.this: [(11,)],
+            bigint_t.this: [(20,)],
+        },
+        # Exclude USERDEFINED so distinct UDTs (e.g. LARGEINT vs IPV4/IPV6) are not
+        # matched by the generic same-DType precision-increase rule.
+        "precision_increase_allowed_types": {
+            char_t.this,
+            varchar_t.this,
+            datetime_t.this,
+            decimal_t.this,
+        },
+        "types_with_unlimited_length": {
+            string_t.this: {varchar_t.this, char_t.this, string_t.this},
+            varchar_t.this: {varchar_t.this, char_t.this},
+        },
+        "compatible_types": {
+            tinyint_t: {smallint_t, int_t, bigint_t, largeint_t, double_t, string_t},
+            smallint_t: {int_t, bigint_t, largeint_t, double_t, string_t},
+            int_t: {bigint_t, largeint_t, double_t, string_t},
+            bigint_t: {largeint_t, string_t},
+            largeint_t: {string_t},
+            float_t: {double_t, string_t},
+            double_t: {string_t},
+            date_t: {datetime_t, *datetime_prec_types},
+            datetime_t: set(datetime_prec_types),
+            datetime_prec_types[0]: {datetime_t, *datetime_prec_types[1:]},
+            **{datetime_prec_types[p]: set(datetime_prec_types[p + 1 :]) for p in range(1, 6)},
+        },
+    }
 
 
 @set_catalog()
@@ -40,14 +147,319 @@ class DorisEngineAdapter(MySQLEngineAdapter):
     SUPPORTS_INDEXES = False
     SUPPORTS_TUPLE_IN = False
     COMMENT_CREATION_VIEW = CommentCreationView.IN_SCHEMA_DEF_NO_COMMANDS
-    SCHEMA_DIFFER_KWARGS = {
-        "parameterized_type_defaults": {
-            exp.DataType.build("DECIMAL", dialect=DIALECT).this: [(38, 9), (9, 0), (0,)],
-            exp.DataType.build("CHAR", dialect=DIALECT).this: [(1,)],
-            exp.DataType.build("VARCHAR", dialect=DIALECT).this: [(65533,)],
-            exp.DataType.build("DATETIME", dialect=DIALECT).this: [(0,)],
-        },
-    }
+    SCHEMA_DIFFER_KWARGS = _build_doris_schema_differ_kwargs(DIALECT)
+
+    # Override: Base EngineAdapter.columns() parses DESCRIBE output without normalizing
+    # Doris-specific type aliases (DECIMALV2/V3, DATETIMEV2, DATEV2, JSONB, TINYINT(1),
+    # integer display widths, LARGEINT) or stripping STRUCT field quotes/NULL constraints.
+    def columns(
+        self, table_name: TableName, include_pseudo_columns: bool = False
+    ) -> t.Dict[str, exp.DataType]:
+        self.execute(exp.Describe(this=exp.to_table(table_name), kind="TABLE"))
+        describe_output = self.cursor.fetchall()
+        cols: t.Dict[str, exp.DataType] = {}
+        for row in itertools.takewhile(
+            lambda r: not _decoded_str(r[0]).startswith("#"),
+            describe_output,
+        ):
+            column_name = _decoded_str(row[0]) if len(row) > 0 and row[0] else ""
+            raw_type = _decoded_str(row[1]).strip() if len(row) > 1 and row[1] else ""
+            if column_name.strip() and raw_type:
+                cols[column_name] = self._parse_describe_type(raw_type)
+        return cols
+
+    @classmethod
+    def _parse_describe_type(cls, raw_type: str) -> exp.DataType:
+        # Negative lookahead prevents rewriting STRUCT field names (e.g. `datev2:INT`).
+        normalized = re.sub(
+            r"\bDECIMALV[23]\b(?!\s*`?\s*:)", "DECIMAL", raw_type, flags=re.IGNORECASE
+        )
+        normalized = re.sub(
+            r"\bDATETIMEV2\b(?!\s*`?\s*:)", "DATETIME", normalized, flags=re.IGNORECASE
+        )
+        normalized = re.sub(r"\bDATEV2\b(?!\s*`?\s*:)", "DATE", normalized, flags=re.IGNORECASE)
+        normalized = re.sub(r"\bJSONB\b(?!\s*`?\s*:)", "JSON", normalized, flags=re.IGNORECASE)
+        normalized = re.sub(r"\bTINYINT\(1\)", "BOOLEAN", normalized, flags=re.IGNORECASE)
+        normalized = re.sub(
+            r"\b(TINYINT|SMALLINT|INT|BIGINT)\(\d+\)",
+            r"\1",
+            normalized,
+            flags=re.IGNORECASE,
+        )
+
+        substituted_udts: t.List[t.Tuple[exp.DType, str]] = []
+        for pattern, placeholder, placeholder_type, target_udt in _NESTED_UDT_PLACEHOLDERS:
+            normalized, count = pattern.subn(placeholder, normalized)
+            if count:
+                substituted_udts.append((placeholder_type, target_udt))
+
+        dtype = exp.DataType.build(normalized, dialect=cls.DIALECT, udt=True)
+
+        for placeholder_type, target_udt in substituted_udts:
+            udt_node = exp.DataType.build(target_udt, dialect=cls.DIALECT, udt=True)
+            if dtype.is_type(placeholder_type):
+                dtype = udt_node
+            else:
+                for node in list(dtype.find_all(exp.DataType)):
+                    if node.is_type(placeholder_type):
+                        node.replace(udt_node.copy())
+
+        for col_def in dtype.find_all(exp.ColumnDef):
+            if isinstance(col_def.this, exp.Identifier) and col_def.this.quoted:
+                col_def.this.set("quoted", False)
+            constraints = [
+                c
+                for c in (col_def.args.get("constraints") or [])
+                if not (
+                    isinstance(c, exp.NotNullColumnConstraint) and bool(c.args.get("allow_null"))
+                )
+                and not (
+                    isinstance(getattr(c, "kind", None), exp.NotNullColumnConstraint)
+                    and bool(c.kind.args.get("allow_null"))
+                )
+            ]
+            col_def.set("constraints", constraints or None)
+
+        if "<" in raw_type:
+            for node in dtype.find_all(exp.DataType):
+                if (
+                    node.this in (exp.DataType.Type.ARRAY, exp.DataType.Type.STRUCT)
+                    and not node.expressions
+                ) or (node.this == exp.DataType.Type.MAP and len(node.expressions) < 2):
+                    raise SQLMeshError(f"Failed to parse nested Doris column type: {raw_type!r}")
+
+        return dtype
+
+    # Override: Doris forbids ALTER TABLE ... MODIFY COLUMN on distribution, partition,
+    # and MOW cluster-key columns, and restricts widening KEY columns to TEXT/FLOAT/DOUBLE.
+    # Reclassify those column modifications as destructive so plans halt before apply.
+    def get_alter_operations(
+        self,
+        current_table_name: TableName,
+        target_table_name: TableName,
+        *,
+        ignore_destructive: bool = False,
+        ignore_additive: bool = False,
+    ) -> t.List[TableAlterOperation]:
+        operations = t.cast(
+            t.List[TableAlterOperation],
+            self.schema_differ.compare_columns(
+                current_table_name,
+                self.columns(current_table_name),
+                self.columns(target_table_name),
+                ignore_destructive=ignore_destructive,
+                ignore_additive=False,
+            ),
+        )
+        if any(
+            isinstance(op, TableAlterChangeColumnTypeOperation) and not op.is_destructive
+            for op in operations
+        ):
+            immutable_cols, key_cols = self._get_table_constrained_columns(current_table_name)
+            if immutable_cols or key_cols:
+                operations = [
+                    replace(op, is_part_of_destructive_change=True)
+                    if (
+                        isinstance(op, TableAlterChangeColumnTypeOperation)
+                        and not op.is_destructive
+                        and (
+                            op.column_parts[0].name.lower() in immutable_cols
+                            or (
+                                op.column_parts[0].name.lower() in key_cols
+                                and op.column_type.this in _NON_KEY_WIDENING_TYPES
+                            )
+                        )
+                    )
+                    else op
+                    for op in operations
+                ]
+
+        return [
+            op
+            for op in operations
+            if not (ignore_destructive and op.is_destructive)
+            and not (ignore_additive and op.is_additive)
+        ]
+
+    def _get_table_constrained_columns(
+        self, table_name: TableName
+    ) -> t.Tuple[t.Set[str], t.Set[str]]:
+        table_sql = exp.to_table(table_name).sql(dialect=self.dialect, identify=True)
+        self.execute(f"SHOW CREATE TABLE {table_sql}")
+        row = self.cursor.fetchone()
+        if isinstance(row, (tuple, list)) and len(row) >= 2 and row[1]:
+            return self._extract_ddl_constrained_columns(_decoded_str(row[1]))
+        return set(), set()
+
+    @classmethod
+    def _extract_ddl_constrained_columns(
+        cls, create_table_sql: str
+    ) -> t.Tuple[t.Set[str], t.Set[str]]:
+        """Extract immutable (distribution/partition/cluster-key) and KEY column names from CREATE TABLE DDL."""
+        tokens = Dialect.get_or_raise(cls.DIALECT).tokenize(create_table_sql)
+        n = len(tokens)
+        i = 0
+        while i < n and tokens[i].token_type != TokenType.L_PAREN:
+            if tokens[i].token_type == TokenType.VIEW:
+                return set(), set()
+            i += 1
+        if i >= n:
+            return set(), set()
+
+        depth = 0
+        while i < n:
+            tt = tokens[i].token_type
+            if tt == TokenType.L_PAREN:
+                depth += 1
+            elif tt == TokenType.R_PAREN:
+                depth -= 1
+                if depth == 0:
+                    i += 1
+                    break
+            i += 1
+
+        def read_paren_columns(start: int) -> t.Tuple[t.Set[str], int]:
+            if start >= n or tokens[start].token_type != TokenType.L_PAREN:
+                return set(), start
+            cols: t.Set[str] = set()
+            d = 0
+            j = start
+            while j < n:
+                tok = tokens[j]
+                if tok.token_type == TokenType.L_PAREN:
+                    d += 1
+                elif tok.token_type == TokenType.R_PAREN:
+                    d -= 1
+                    if d == 0:
+                        return cols, j + 1
+                elif tok.token_type not in _DDL_SKIP_TOKEN_TYPES:
+                    if not (j + 1 < n and tokens[j + 1].token_type == TokenType.L_PAREN):
+                        cols.add(tok.text.lower())
+                j += 1
+            return cols, j
+
+        immutable_cols: t.Set[str] = set()
+        key_cols: t.Set[str] = set()
+        while i < n:
+            tok = tokens[i]
+            word = tok.text.upper()
+            if word == "PROPERTIES" and i + 1 < n and tokens[i + 1].token_type == TokenType.L_PAREN:
+                break
+            if (
+                word == "DISTRIBUTED"
+                and i + 3 < n
+                and tokens[i + 1].text.upper() == "BY"
+                and tokens[i + 2].text.upper() == "HASH"
+            ):
+                cols, i = read_paren_columns(i + 3)
+                immutable_cols.update(cols)
+                continue
+            if (
+                tok.token_type == TokenType.PARTITION_BY
+                and i + 2 < n
+                and tokens[i + 1].text.upper() in ("RANGE", "LIST")
+            ):
+                cols, i = read_paren_columns(i + 2)
+                immutable_cols.update(cols)
+                continue
+            if tok.token_type == TokenType.ORDER_BY and i + 1 < n:
+                cols, i = read_paren_columns(i + 1)
+                immutable_cols.update(cols)
+                continue
+            if (
+                word in ("UNIQUE", "DUPLICATE", "AGGREGATE")
+                and i + 2 < n
+                and tokens[i + 1].text.upper() == "KEY"
+            ):
+                cols, i = read_paren_columns(i + 2)
+                key_cols.update(cols)
+                continue
+            i += 1
+
+        return immutable_cols, key_cols
+
+    # Override: Base EngineAdapter defaults to CatalogSupport.UNSUPPORTED; Doris supports
+    # 3-part catalog.database.table identifiers across internal and external catalogs.
+    @property
+    def catalog_support(self) -> CatalogSupport:
+        return CatalogSupport.FULL_SUPPORT
+
+    # Override: Base EngineAdapter raises NotImplementedError; Doris exposes the active
+    # catalog via CURRENT_CATALOG() (sqlglot's exp.func("current_catalog") omits parens).
+    def get_current_catalog(self) -> t.Optional[str]:
+        result = self.fetchone(exp.select(exp.Anonymous(this="CURRENT_CATALOG")))
+        if result and result[0] is not None:
+            return _decoded_str(result[0])
+        return None
+
+    # Override: Base EngineAdapter raises NotImplementedError; Doris switches the active
+    # catalog with `SWITCH <catalog>`.
+    def set_current_catalog(self, catalog: str) -> None:
+        catalog_sql = exp.to_identifier(catalog, quoted=True).sql(dialect=self.dialect)
+        self.execute(f"SWITCH {catalog_sql}")
+
+    # Override: PandasNativeFetchDFSupportMixin._fetch_native_df passes the raw pooled
+    # connection to pandas without opening self.cursor, skipping _cursor_init
+    # (SWITCH <catalog> / USE <database>) on a fresh thread. Touch self.cursor first so
+    # the configured catalog and database are active before pandas executes the query.
+    def _fetch_native_df(
+        self, query: t.Union[exp.Expr, str], quote_identifiers: bool = False
+    ) -> DF:
+        _ = self.cursor
+        return super()._fetch_native_df(query, quote_identifiers=quote_identifiers)
+
+    # Override: MySQLEngineAdapter._get_data_objects queries unqualified
+    # information_schema.tables and returns catalog=None; Doris exposes per-catalog
+    # metadata via `<catalog>.information_schema.tables` and maps external tables as
+    # `EXTERNAL TABLE`.
+    def _get_data_objects(
+        self, schema_name: SchemaName, object_names: t.Optional[t.Set[str]] = None
+    ) -> t.List[DataObject]:
+        schema_exp = to_schema(schema_name)
+        catalog = schema_exp.catalog or self.get_current_catalog()
+        query = (
+            exp.select(
+                exp.column("table_name").as_("name"),
+                exp.column("table_schema").as_("schema_name"),
+                exp.case(exp.column("table_type"))
+                .when(
+                    exp.Literal.string("BASE TABLE"),
+                    exp.Literal.string("table"),
+                )
+                .when(
+                    exp.Literal.string("EXTERNAL TABLE"),
+                    exp.Literal.string("table"),
+                )
+                .when(
+                    exp.Literal.string("VIEW"),
+                    exp.Literal.string("view"),
+                )
+                .when(
+                    exp.Literal.string("SYSTEM VIEW"),
+                    exp.Literal.string("view"),
+                )
+                .when(
+                    exp.Literal.string("MATERIALIZED VIEW"),
+                    exp.Literal.string("materialized_view"),
+                )
+                .else_(exp.column("table_type"))
+                .as_("type"),
+            )
+            .from_(exp.table_("tables", db="information_schema", catalog=catalog))
+            .where(exp.column("table_schema").eq(schema_exp.db))
+        )
+        if object_names:
+            query = query.where(exp.column("table_name").isin(*object_names))
+        df = self.fetchdf(query)
+        return [
+            DataObject(
+                catalog=catalog,
+                schema=str(row.schema_name),
+                name=str(row.name),
+                type=DataObjectType.from_str(str(row.type)),
+            )
+            for row in df.itertuples()
+        ]
 
     # Override: No capability flag converts unconditional DELETE ... WHERE TRUE
     # (emitted by replace_query / SCD_TYPE_2 when SUPPORTS_REPLACE_TABLE = False) to
@@ -418,7 +830,7 @@ class DorisEngineAdapter(MySQLEngineAdapter):
             return {}
         query = (
             exp.select(exp.column("column_name"), exp.column("column_comment"))
-            .from_(exp.table_("columns", db="information_schema"))
+            .from_(exp.table_("columns", db="information_schema", catalog=table.catalog or None))
             .where(exp.column("table_name").eq(exp.Literal.string(table.name)))
             .where(
                 exp.column("table_schema").eq(
@@ -436,48 +848,62 @@ class DorisEngineAdapter(MySQLEngineAdapter):
         timeout_seconds: float = 60.0,
         poll_interval: float = 0.25,
     ) -> None:
-        db_clause = (
-            f" FROM {exp.to_identifier(table.db).sql(dialect=self.dialect, identify=True)}"
-            if table.db
-            else ""
-        )
-        table_literal = exp.Literal.string(table.name).sql(dialect=self.dialect)
-        status_sql = (
-            f"SHOW ALTER TABLE COLUMN{db_clause} "
-            f"WHERE TableName = {table_literal} ORDER BY CreateTime DESC LIMIT 1"
-        )
-        deadline = time.monotonic() + timeout_seconds
+        if table.catalog and table.catalog.lower() != "internal":
+            return
 
-        while True:
-            self.execute(status_sql)
-            row = self.cursor.fetchone()
-            if not row:
-                return
+        restore_catalog: t.Optional[str] = None
+        if table.catalog:
+            current_catalog = self.get_current_catalog()
+            if current_catalog and current_catalog.lower() != "internal":
+                self.set_current_catalog("internal")
+                restore_catalog = current_catalog
 
-            columns = [d[0].lower() for d in (self.cursor.description or []) if d]
-            if "state" in columns:
-                state_idx = columns.index("state")
-                msg_idx = columns.index("msg") if "msg" in columns else None
-            elif len(row) > 9:
-                state_idx = 9
-                msg_idx = 10 if len(row) > 10 else None
-            else:
-                return
+        try:
+            db_clause = (
+                f" FROM {exp.to_identifier(table.db).sql(dialect=self.dialect, identify=True)}"
+                if table.db
+                else ""
+            )
+            table_literal = exp.Literal.string(table.name).sql(dialect=self.dialect)
+            status_sql = (
+                f"SHOW ALTER TABLE COLUMN{db_clause} "
+                f"WHERE TableName = {table_literal} ORDER BY CreateTime DESC LIMIT 1"
+            )
+            deadline = time.monotonic() + timeout_seconds
 
-            state = str(row[state_idx]).upper()
-            if state == "FINISHED":
-                return
-            if state == "CANCELLED":
-                msg = row[msg_idx] if msg_idx is not None else ""
-                raise SQLMeshError(
-                    f"Doris schema change on table '{table.sql(dialect=self.dialect)}' was cancelled: {msg}"
-                )
-            if time.monotonic() >= deadline:
-                raise SQLMeshError(
-                    f"Timed out waiting for Doris schema change on table '{table.sql(dialect=self.dialect)}' "
-                    f"(last state: {state})."
-                )
-            time.sleep(poll_interval)
+            while True:
+                self.execute(status_sql)
+                row = self.cursor.fetchone()
+                if not row:
+                    return
+
+                columns = [d[0].lower() for d in (self.cursor.description or []) if d]
+                if "state" in columns:
+                    state_idx = columns.index("state")
+                    msg_idx = columns.index("msg") if "msg" in columns else None
+                elif len(row) > 9:
+                    state_idx = 9
+                    msg_idx = 10 if len(row) > 10 else None
+                else:
+                    return
+
+                state = str(row[state_idx]).upper()
+                if state == "FINISHED":
+                    return
+                if state == "CANCELLED":
+                    msg = row[msg_idx] if msg_idx is not None else ""
+                    raise SQLMeshError(
+                        f"Doris schema change on table '{table.sql(dialect=self.dialect)}' was cancelled: {msg}"
+                    )
+                if time.monotonic() >= deadline:
+                    raise SQLMeshError(
+                        f"Timed out waiting for Doris schema change on table '{table.sql(dialect=self.dialect)}' "
+                        f"(last state: {state})."
+                    )
+                time.sleep(poll_interval)
+        finally:
+            if restore_catalog is not None:
+                self.set_current_catalog(restore_catalog)
 
     def _extract_key_spec(
         self, table_properties: t.Mapping[str, t.Any]
