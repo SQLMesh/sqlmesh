@@ -161,8 +161,8 @@ pip install "sqlmesh[bigquery]"
 | `impersonated_service_account`  | If set, SQLMesh will attempt to impersonate this service account                                                                                                                                | string |    N     |
 | `job_creation_timeout_seconds`  | The maximum amount of time, in seconds, to wait for the underlying job to be created.                                                                             |  int   |    N     |
 | `job_execution_timeout_seconds` | The maximum amount of time, in seconds, to wait for the underlying job to complete.                                                                               |  int   |    N     |
-| `job_retries`                   | The number of times to retry the underlying job if it fails. (Default: `1`)                                                                                       |  int   |    N     |
-| `job_retry_deadline_seconds`    | The maximum total time, in seconds, to spend on the retries set by `job_retries`.                                                                                 |  int   |    N     |
+| `job_retries`                   | The number of times to retry a failed API request for the underlying job. (Default: `1`)                                                                          |  int   |    N     |
+| `job_retry_deadline_seconds`    | The time, in seconds, after which no more retries set by `job_retries` start. It does not stop an attempt in progress.                                            |  int   |    N     |
 | `priority`                      | The priority of the underlying job. (Default: `INTERACTIVE`)                                                                                                      | string |    N     |
 | `maximum_bytes_billed`          | The maximum number of bytes to be billed for the underlying job.                                                                                                  |  int   |    N     |
 
