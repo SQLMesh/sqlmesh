@@ -6,6 +6,7 @@ from sqlglot import exp
 from pathlib import Path
 from packaging import version
 
+from sqlmesh.core.dialect import make_drop_exp
 from sqlmesh.core.engine_adapter.base import MERGE_TARGET_ALIAS
 from sqlmesh.core.engine_adapter.mixins import (
     GetCurrentCatalogFromFunctionMixin,
@@ -75,8 +76,8 @@ class DuckDBEngineAdapter(GetCurrentCatalogFromFunctionMixin, RowDiffMixin):
                 db_file_path.unlink()
         else:
             self.execute(
-                exp.Drop(
-                    this=exp.Table(this=catalog_name), kind="DATABASE", cascade=True, exists=True
+                make_drop_exp(
+                    exp.Table(this=catalog_name), kind="DATABASE", cascade=True, exists=True
                 )
             )
 
