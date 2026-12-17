@@ -2755,6 +2755,11 @@ class DorisConnectionConfig(ConnectionConfig):
                     f"Cannot combine `ssl_disabled=True` with TLS/SSL options: {', '.join(set_fields)}."
                 )
 
+        if bool(self.ssl_cert) != bool(self.ssl_key):
+            raise ConfigError(
+                "`ssl_cert` and `ssl_key` must both be set when configuring client certificates."
+            )
+
         if self.ssl_key_password is not None and not self.ssl_key:
             raise ConfigError("`ssl_key_password` requires `ssl_key` to be set.")
 
