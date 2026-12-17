@@ -4,6 +4,7 @@ from __future__ import annotations
 import pathlib
 import re
 import sys
+import time
 import typing as t
 import shutil
 from datetime import datetime, timedelta, date
@@ -810,6 +811,8 @@ def test_insert_overwrite_by_time_partition(ctx_query_and_df: TestContext):
     table = ctx.table("test_table")
     if ctx.dialect == "bigquery":
         partitioned_by = ["DATE(ds)"]
+    elif ctx.dialect == "doris":
+        partitioned_by = None
     else:
         partitioned_by = ctx.partitioned_by  # type: ignore
     ctx.engine_adapter.create_table(
@@ -905,6 +908,8 @@ def test_insert_overwrite_by_time_partition_source_columns(ctx_query_and_df: Tes
     table = ctx.table("test_table")
     if ctx.dialect == "bigquery":
         partitioned_by = ["DATE(ds)"]
+    elif ctx.dialect == "doris":
+        partitioned_by = None
     else:
         partitioned_by = ctx.partitioned_by  # type: ignore
     ctx.engine_adapter.create_table(
@@ -2025,6 +2030,12 @@ def test_sushi(
             "example uses cross-engine incremental/SCD models without a StarRocks primary_key, so "
             "this end-to-end test does not apply to StarRocks"
         )
+    if ctx.dialect == "doris":
+        pytest.skip(
+            "Doris requires incremental models to use a UNIQUE KEY table; the shared sushi "
+            "example uses cross-engine incremental models without a Doris unique_key, so this "
+            "end-to-end test does not apply to Doris"
+        )
     if ctx.dialect == "db2":
         pytest.skip(
             "Db2 does not support CREATE SCHEMA IF NOT EXISTS (SQL0104N). The test_sushi "
@@ -2439,6 +2450,12 @@ def test_init_project(ctx: TestContext, tmp_path: pathlib.Path):
             "project's incremental_model has no StarRocks primary_key, so this cross-engine test "
             "does not apply to StarRocks"
         )
+    if ctx.dialect == "doris":
+        pytest.skip(
+            "Doris requires incremental models to use a UNIQUE KEY table; the default example "
+            "project's incremental_model has no Doris unique_key, so this cross-engine test "
+            "does not apply to Doris"
+        )
 
     schema_name = ctx.add_test_suffix(TEST_SCHEMA)
     state_schema = ctx.add_test_suffix("sqlmesh_state")
@@ -2684,6 +2701,7 @@ def test_dialects(ctx: TestContext):
                 "spark": pd.Timestamp("2020-01-01 00:00:00"),
                 "databricks": pd.Timestamp("2020-01-01 00:00:00"),
                 "starrocks": pd.Timestamp("2020-01-01 00:00:00"),
+                "doris": pd.Timestamp("2020-01-01 00:00:00"),
             },
         ),
         (
@@ -3248,6 +3266,8 @@ def test_value_normalization(
             pytest.skip("Trino on Hive doesn't support TIMESTAMP WITH TIME ZONE fields")
         if ctx.dialect == "fabric":
             pytest.skip("Fabric doesn't support TIMESTAMP WITH TIME ZONE fields")
+        if ctx.dialect == "doris":
+            pytest.skip("Doris v1 maps TIMESTAMPTZ to naive DATETIME on sqlglot 30.8")
 
     if not isinstance(ctx.engine_adapter, RowDiffMixin):
         pytest.skip(
@@ -3258,7 +3278,7 @@ def test_value_normalization(
 
     # resolve dialect-specific types
     if column_type in (DATA_TYPE.DATETIME, DATA_TYPE.TIMESTAMP, DATA_TYPE.TIMESTAMPTZ):
-        if ctx.dialect in ("mysql", "trino"):
+        if ctx.dialect in ("mysql", "trino", "doris"):
             # MySQL needs DATETIME(6) instead of DATETIME or subseconds will be truncated.
             # It also needs TIMESTAMP(6) as the column type for CREATE TABLE or the truncation will occur
             full_column_type = exp.DataType.build(
@@ -3283,8 +3303,7 @@ def test_value_normalization(
         exp.to_table(ctx.table("test_value_normalization")), dialect=ctx.dialect
     )
     columns_to_types_normalized = {
-        normalize_identifiers(k, dialect=ctx.dialect).sql(dialect=ctx.dialect): v
-        for k, v in columns_to_types.items()
+        normalize_identifiers(k, dialect=ctx.dialect).name: v for k, v in columns_to_types.items()
     }
 
     ctx.engine_adapter.create_table(
@@ -3339,7 +3358,8 @@ def test_table_diff_grain_check_single_key(ctx: TestContext):
 
     columns_to_types = {
         "key1": exp.DataType.build("int"),
-        "value": exp.DataType.build("varchar"),
+        # text is VARCHAR(MAX) in T-SQL, where a plain VARCHAR column only holds one character
+        "value": exp.DataType.build("text"),
     }
 
     ctx.engine_adapter.create_table(src_table, columns_to_types)
@@ -3467,13 +3487,14 @@ def test_table_diff_arbitrary_condition(ctx: TestContext):
 
     columns_to_types_src = {
         "id": exp.DataType.build("int"),
-        "value": exp.DataType.build("varchar"),
+        # text is VARCHAR(MAX) in T-SQL, where a plain VARCHAR column only holds one character
+        "value": exp.DataType.build("text"),
         "ts": exp.DataType.build("timestamp"),
     }
 
     columns_to_types_target = {
         "item_id": exp.DataType.build("int"),
-        "value": exp.DataType.build("varchar"),
+        "value": exp.DataType.build("text"),
         "ts": exp.DataType.build("timestamp"),
     }
 
@@ -3801,6 +3822,12 @@ def test_janitor(
             "used here has an incremental_model without a StarRocks primary_key, so this "
             "cross-engine test does not apply to StarRocks"
         )
+    if ctx.dialect == "doris":
+        pytest.skip(
+            "Doris requires incremental models to use a UNIQUE KEY table; the example project "
+            "used here has an incremental_model without a Doris unique_key, so this "
+            "cross-engine test does not apply to Doris"
+        )
 
     schema = ctx.schema()  # catalog.schema
     parsed_schema = d.to_schema(schema)
@@ -3882,6 +3909,34 @@ def test_janitor(
         "seed_model",
     ]
 
+    is_fabric_catalog = (
+        environment_suffix_target == EnvironmentSuffixTarget.CATALOG and ctx.dialect == "fabric"
+    )
+
+    def assert_dev_warehouse(*, present: bool) -> None:
+        api_client = sqlmesh.engine_adapter.api_client
+        url = api_client._endpoint_url("warehouses")
+        warehouse_name = dev_env_schema.catalog
+        for attempt in range(6):
+            if attempt:
+                time.sleep(5)
+            response = api_client.session.get(url, timeout=10, allow_redirects=False)
+            response.raise_for_status()
+            assert response.status_code == 200, (
+                f"Expected HTTP 200 from Fabric warehouse listing, got {response.status_code}"
+            )
+            page = response.json()
+            assert not (page.get("continuationToken") or page.get("continuationUri")), (
+                "Fabric janitor test requires a workspace with an unpaginated warehouse listing"
+            )
+            if any(item["displayName"] == warehouse_name for item in page["value"]) == present:
+                return
+        expected = "listed before" if present else "absent after"
+        pytest.fail(f"Expected Fabric warehouse {warehouse_name!r} to be {expected} janitor")
+
+    if is_fabric_catalog:
+        assert_dev_warehouse(present=True)
+
     # invalidate dev and run the janitor to clean it up
     sqlmesh.invalidate_environment("dev")
     assert sqlmesh.run_janitor(
@@ -3898,7 +3953,10 @@ def test_janitor(
     assert not md.tables
     assert not md.managed_tables
 
-    if environment_suffix_target != EnvironmentSuffixTarget.TABLE:
+    if is_fabric_catalog:
+        # The SQL endpoint can still serve views after Fabric has deleted the warehouse item.
+        assert_dev_warehouse(present=False)
+    elif environment_suffix_target != EnvironmentSuffixTarget.TABLE:
         if environment_suffix_target == EnvironmentSuffixTarget.SCHEMA:
             md = ctx.get_metadata_results(dev_env_schema)
         else:
@@ -4026,7 +4084,7 @@ def test_unicode_characters(ctx: TestContext, tmp_path: Path):
     SELECT 1 as id
     """
 
-    (tmp_path / "models" / "客户数据.sql").write_text(model_def)
+    (tmp_path / "models" / "客户数据.sql").write_text(model_def, encoding="utf-8")
 
     context = ctx.create_context(path=tmp_path)
     context.plan(auto_apply=True, no_prompts=True)
