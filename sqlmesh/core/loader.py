@@ -15,7 +15,7 @@ from pathlib import Path
 from pydantic import ValidationError
 import concurrent.futures
 
-from sqlglot.errors import SqlglotError
+from sqlglot.errors import SqlglotError, TokenError
 from sqlglot import exp
 from sqlglot.helper import subclasses
 
@@ -512,17 +512,31 @@ class SqlMeshLoader(Loader):
         """Loads all user defined macros."""
         # Store a copy of the macro registry
         standard_macros = macro.get_registry()
-        jinja_macros = JinjaMacroRegistry()
-        extractor = MacroExtractor()
+        try:
+            jinja_macros = JinjaMacroRegistry()
+            extractor = MacroExtractor()
 
-        macros_max_mtime: t.Optional[float] = None
+            macros_max_mtime: t.Optional[float] = None
 
-        for path in self._glob_paths(
-            self.config_path / c.MACROS,
-            ignore_patterns=self.config.ignore_patterns,
-            extension=".py",
-        ):
-            if import_python_file(path, self.config_path):
+            for path in self._glob_paths(
+                self.config_path / c.MACROS,
+                ignore_patterns=self.config.ignore_patterns,
+                extension=".py",
+            ):
+                if import_python_file(path, self.config_path):
+                    self._track_file(path)
+                    macro_file_mtime = self._path_mtimes[path]
+                    macros_max_mtime = (
+                        max(macros_max_mtime, macro_file_mtime)
+                        if macros_max_mtime
+                        else macro_file_mtime
+                    )
+
+            for path in self._glob_paths(
+                self.config_path / c.MACROS,
+                ignore_patterns=self.config.ignore_patterns,
+                extension=".sql",
+            ):
                 self._track_file(path)
                 macro_file_mtime = self._path_mtimes[path]
                 macros_max_mtime = (
@@ -530,26 +544,24 @@ class SqlMeshLoader(Loader):
                     if macros_max_mtime
                     else macro_file_mtime
                 )
+                with open(path, "r", encoding="utf-8") as file:
+                    try:
+                        extracted = extractor.extract(
+                            file.read(), dialect=self.config.model_defaults.dialect
+                        )
+                    except TokenError as e:
+                        raise ConfigError(
+                            f"Failed to load macro file {path.relative_to(self.config_path)}: {e}. "
+                            "Check the file for syntax errors, such as an unterminated string or comment.",
+                            path,
+                        )
+                    jinja_macros.add_macros(extracted)
 
-        for path in self._glob_paths(
-            self.config_path / c.MACROS,
-            ignore_patterns=self.config.ignore_patterns,
-            extension=".sql",
-        ):
-            self._track_file(path)
-            macro_file_mtime = self._path_mtimes[path]
-            macros_max_mtime = (
-                max(macros_max_mtime, macro_file_mtime) if macros_max_mtime else macro_file_mtime
-            )
-            with open(path, "r", encoding="utf-8") as file:
-                jinja_macros.add_macros(
-                    extractor.extract(file.read(), dialect=self.config.model_defaults.dialect)
-                )
+            self._macros_max_mtime = macros_max_mtime
 
-        self._macros_max_mtime = macros_max_mtime
-
-        macros = macro.get_registry()
-        macro.set_registry(standard_macros)
+            macros = macro.get_registry()
+        finally:
+            macro.set_registry(standard_macros)
 
         return macros, jinja_macros
 
