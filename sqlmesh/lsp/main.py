@@ -566,6 +566,10 @@ class SQLMeshLanguageServer:
         @self.server.feature(types.INITIALIZE)
         def initialize(ls: LanguageServer, params: types.InitializeParams) -> None:
             """Initialize the server when the client connects."""
+            ls.show_message(
+                "The SQLMesh VSCode extension is deprecated and will be removed in a future version.",
+                types.MessageType.Warning,
+            )
             try:
                 # Check the custom options
                 if params.initialization_options:
