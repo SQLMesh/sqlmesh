@@ -116,7 +116,8 @@ class TrinoEngineAdapter(
                 return catalog_type_override
             row = (
                 self.fetchone(
-                    f"select connector_name from system.metadata.catalogs where catalog_name='{catalog}'"
+                    "select connector_name from system.metadata.catalogs where catalog_name="
+                    + exp.Literal.string(catalog).sql(self.dialect)
                 )
                 or ()
             )
