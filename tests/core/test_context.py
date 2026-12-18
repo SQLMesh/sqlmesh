@@ -36,6 +36,7 @@ from sqlmesh.core.config import (
     SnowflakeConnectionConfig,
 )
 from sqlmesh.core.context import Context
+from sqlmesh.utils import CompletionStatus
 from sqlmesh.core.console import create_console, get_console
 from sqlmesh.core.dialect import parse, schema_
 from sqlmesh.core.engine_adapter.duckdb import DuckDBEngineAdapter
@@ -3197,6 +3198,63 @@ def grant_usage_role(evaluator, schemas, role):
             "GRANT SELECT ON VIEW memory.db__dev.test_after_model /* sqlglot.meta replace=false */ TO ROLE admin_role",
         ]
     )
+
+
+def test_run_after_all_failure_does_not_mask_run_failure(
+    tmp_path: pathlib.Path, mocker: MockerFixture
+) -> None:
+    """End-to-end regression test for https://github.com/SQLMesh/sqlmesh/issues/6316.
+
+    A blocking audit failure during `context.run()` must still be reported as
+    `CompletionStatus.FAILURE`, even when the project's `after_all` statements also fail on
+    that same run. The state sync must still be recycled exactly once.
+    """
+    models_dir = pathlib.Path("models")
+
+    config = Config(
+        model_defaults=ModelDefaultsConfig(dialect="duckdb"),
+        after_all=["SELECT CAST(x AS INT) FROM hook_flags"],
+    )
+
+    model_file = """
+MODEL (
+  name test_schema.test_model,
+  kind INCREMENTAL_BY_TIME_RANGE (
+    time_column ds
+  ),
+  start '2024-01-01',
+  cron '@daily',
+  audits (
+    accepted_range(column=v, min_v=0)
+  )
+);
+
+SELECT
+  @start_ds::DATE AS ds,
+  CASE WHEN @start_ds = '2024-01-02' THEN -1 ELSE 1 END AS v
+"""
+    create_temp_file(tmp_path, pathlib.Path(models_dir, "test_model.sql"), model_file)
+
+    with time_machine.travel("2024-01-02 00:00:00 UTC"):
+        context = Context(paths=tmp_path, config=config)
+
+        # The after_all statement must succeed while applying the initial plan, which only
+        # backfills up to "now" (2024-01-01, the only complete daily interval so far).
+        context.engine_adapter.execute("CREATE TABLE hook_flags (x VARCHAR)")
+        context.engine_adapter.execute("INSERT INTO hook_flags VALUES ('0')")
+
+        context.plan(auto_apply=True, no_prompts=True)
+
+    # Now make the after_all statement fail for the run that follows.
+    context.engine_adapter.execute("DELETE FROM hook_flags")
+    context.engine_adapter.execute("INSERT INTO hook_flags VALUES ('boom')")
+
+    recycle_spy = mocker.spy(context.state_sync, "recycle")
+
+    completion_status = context.run(execution_time="2024-01-03")
+
+    assert completion_status == CompletionStatus.FAILURE
+    recycle_spy.assert_called_once()
 
 
 def test_plan_environment_statements(tmp_path: pathlib.Path):

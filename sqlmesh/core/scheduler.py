@@ -13,7 +13,11 @@ from sqlmesh.core.execution_observation import (
     console_observer_scope,
     execution_context_factory,
 )
-from sqlmesh.core.environment import EnvironmentNamingInfo, execute_environment_statements
+from sqlmesh.core.environment import (
+    EnvironmentNamingInfo,
+    EnvironmentStatements,
+    execute_environment_statements,
+)
 from sqlmesh.core.macros import RuntimeStage
 from sqlmesh.core.model.definition import AuditResult
 from sqlmesh.core.node import IntervalUnit
@@ -488,42 +492,10 @@ class Scheduler:
                 audit_only=audit_only,
             )
 
-            if run_environment_statements:
-                environment_statements = self.state_sync.get_environment_statements(
-                    environment_naming_info.name
-                )
-                execute_environment_statements(
-                    adapter=self.snapshot_evaluator.adapter,
-                    environment_statements=environment_statements,
-                    runtime_stage=RuntimeStage.BEFORE_ALL,
-                    environment_naming_info=environment_naming_info,
-                    default_catalog=self.default_catalog,
-                    snapshots=self.snapshots_by_name,
-                    start=start,
-                    end=end,
-                    execution_time=execution_time,
-                    selected_models=selected_models,
-                )
-
-            # We only need to create physical tables if the snapshot is not representative or if it
-            # needs backfill
-            snapshots_to_create_candidates = [
-                s
-                for s in selected_snapshots
-                if not deployability_index.is_representative(s) or s in batched_intervals
-            ]
-            snapshots_to_create = {
-                s.snapshot_id
-                for s in self.snapshot_evaluator.get_snapshots_to_create(
-                    snapshots_to_create_candidates, deployability_index
-                )
-            }
-
-            dag = self._dag(
-                batched_intervals,
-                snapshot_dag=snapshot_dag,
-                snapshots_to_create=snapshots_to_create,
-            )
+            environment_statements: t.List[EnvironmentStatements] = []
+            before_all_succeeded = False
+            workload_failed = False
+            primary_exc: t.Optional[BaseException] = None
 
             def run_node(node: SchedulingUnit) -> None:
                 if isinstance(node, EvaluateNode):
@@ -624,6 +596,44 @@ class Scheduler:
                     )
 
             try:
+                if run_environment_statements:
+                    environment_statements = self.state_sync.get_environment_statements(
+                        environment_naming_info.name
+                    )
+                    execute_environment_statements(
+                        adapter=self.snapshot_evaluator.adapter,
+                        environment_statements=environment_statements,
+                        runtime_stage=RuntimeStage.BEFORE_ALL,
+                        environment_naming_info=environment_naming_info,
+                        default_catalog=self.default_catalog,
+                        snapshots=self.snapshots_by_name,
+                        start=start,
+                        end=end,
+                        execution_time=execution_time,
+                        selected_models=selected_models,
+                    )
+                before_all_succeeded = True
+
+                # We only need to create physical tables if the snapshot is not representative or if it
+                # needs backfill
+                snapshots_to_create_candidates = [
+                    s
+                    for s in selected_snapshots
+                    if not deployability_index.is_representative(s) or s in batched_intervals
+                ]
+                snapshots_to_create = {
+                    s.snapshot_id
+                    for s in self.snapshot_evaluator.get_snapshots_to_create(
+                        snapshots_to_create_candidates, deployability_index
+                    )
+                }
+
+                dag = self._dag(
+                    batched_intervals,
+                    snapshot_dag=snapshot_dag,
+                    snapshots_to_create=snapshots_to_create,
+                )
+
                 with self.snapshot_evaluator.concurrent_context():
                     errors, skipped_intervals = concurrent_apply_to_dag(
                         dag,
@@ -648,23 +658,79 @@ class Scheduler:
 
                     self.console.log_failed_models(errors)
 
+                    workload_failed = bool(errors)
                     return errors, skipped_intervals
+            except BaseException as workload_exc:
+                workload_failed = True
+                primary_exc = workload_exc
+                raise
             finally:
-                if run_environment_statements:
-                    execute_environment_statements(
-                        adapter=self.snapshot_evaluator.adapter,
-                        environment_statements=environment_statements,
-                        runtime_stage=RuntimeStage.AFTER_ALL,
-                        environment_naming_info=environment_naming_info,
-                        default_catalog=self.default_catalog,
-                        snapshots=self.snapshots_by_name,
-                        start=start,
-                        end=end,
-                        execution_time=execution_time,
-                        selected_models=selected_models,
-                    )
+                try:
+                    if run_environment_statements and before_all_succeeded:
+                        self._execute_after_all(
+                            environment_statements=environment_statements,
+                            environment_naming_info=environment_naming_info,
+                            start=start,
+                            end=end,
+                            execution_time=execution_time,
+                            selected_models=selected_models,
+                            suppress_errors=workload_failed,
+                            primary_exc=primary_exc,
+                        )
+                finally:
+                    self._recycle_state_sync()
 
-                self.state_sync.recycle()
+    def _execute_after_all(
+        self,
+        *,
+        environment_statements: t.List[EnvironmentStatements],
+        environment_naming_info: EnvironmentNamingInfo,
+        start: t.Optional[TimeLike],
+        end: t.Optional[TimeLike],
+        execution_time: t.Optional[TimeLike],
+        selected_models: t.Optional[t.Set[str]],
+        suppress_errors: bool,
+        primary_exc: t.Optional[BaseException],
+    ) -> None:
+        """Runs the AFTER_ALL environment statements.
+
+        If the workload already failed (``suppress_errors``), an AFTER_ALL failure is logged
+        and surfaced on the console instead of being raised, so it never masks the original
+        failure. If the workload succeeded, an AFTER_ALL failure is raised as before.
+        """
+        try:
+            execute_environment_statements(
+                adapter=self.snapshot_evaluator.adapter,
+                environment_statements=environment_statements,
+                runtime_stage=RuntimeStage.AFTER_ALL,
+                environment_naming_info=environment_naming_info,
+                default_catalog=self.default_catalog,
+                snapshots=self.snapshots_by_name,
+                start=start,
+                end=end,
+                execution_time=execution_time,
+                selected_models=selected_models,
+            )
+        except Exception as after_all_exc:
+            # Note: catching Exception, not BaseException, so that a Ctrl+C during AFTER_ALL
+            # itself still propagates as KeyboardInterrupt.
+            if not suppress_errors:
+                # AFTER_ALL is the only failure in this run: preserve today's contract and raise it.
+                raise
+            logger.error(
+                "The after_all statements failed after the run had already failed",
+                exc_info=after_all_exc,
+            )
+            self.console.log_error(f"The after_all statements also failed:\n{after_all_exc}")
+            if primary_exc is not None and hasattr(primary_exc, "add_note"):
+                # Python >= 3.11
+                primary_exc.add_note(f"after_all statements also failed: {after_all_exc}")
+
+    def _recycle_state_sync(self) -> None:
+        try:
+            self.state_sync.recycle()
+        except Exception:
+            logger.exception("Failed to recycle the state sync")
 
     def _dag(
         self,
