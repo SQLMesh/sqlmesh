@@ -30,19 +30,19 @@ In your `pip` command, specify the extra's name in brackets to automatically ins
 
 There are two types of extras.
 
-Some extras add features, like the SQLMesh VSCode extension or Github CI/CD bot:
+Some extras add features, like the Github CI/CD bot:
 
 ??? info "Feature extras commands"
-    | Feature             | `pip` command                   |
-    | ------------------- | ------------------------------- |
-    | VSCode extension    | `pip install "sqlmesh[lsp]"`    |
-    | Github CI/CD bot    | `pip install "sqlmesh[github]"` |
-    | dbt projects        | `pip install "sqlmesh[dbt]"`    |
-    | dlt projects        | `pip install "sqlmesh[dlt]"`    |
-    | Slack notifications | `pip install "sqlmesh[slack]"`  |
-    | Development setup   | `pip install "sqlmesh[dev]"`    |
-    | Browser UI          | `pip install "sqlmesh[web]"`    |
-    | LLM SQL prompt      | `pip install "sqlmesh[llm]"`    |
+    | Feature                       | `pip` command                   |
+    | ----------------------------- | ------------------------------- |
+    | Github CI/CD bot              | `pip install "sqlmesh[github]"` |
+    | dbt projects                  | `pip install "sqlmesh[dbt]"`    |
+    | dlt projects                  | `pip install "sqlmesh[dlt]"`    |
+    | Slack notifications           | `pip install "sqlmesh[slack]"`  |
+    | Development setup             | `pip install "sqlmesh[dev]"`    |
+    | LLM SQL prompt                | `pip install "sqlmesh[llm]"`    |
+    | VSCode extension (deprecated) | `pip install "sqlmesh[lsp]"`    |
+    | Browser UI (deprecated)       | `pip install "sqlmesh[web]"`    |
 
 Other extras are required to use specific SQL engines, like Bigquery or Postgres:
 
@@ -69,10 +69,9 @@ Multiple extras can be installed at once, as in `pip install "sqlmesh[github,sla
 
 Now that you've installed SQLMesh, it's time to get started with the SQLMesh example project.
 
-SQLMesh has three user interfaces - choose one for the example project and jump right in:
+SQLMesh has two user interfaces - choose one for the example project and jump right in:
 
 - [Command line interface (CLI)](./quickstart/cli.md)
 - [Notebook interface](./quickstart/notebook.md)
-- [Browser UI graphical interface](./quickstart/ui.md)
 
 Have an existing dbt project you want to run? Install the dbt extra and [check out SQLMesh's dbt adapter](./integrations/dbt.md).
