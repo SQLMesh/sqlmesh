@@ -24,6 +24,7 @@ from sqlmesh.core.node import IntervalUnit
 from sqlmesh.core.macros import MacroRegistry, macro
 from sqlmesh.core.model.common import (
     ParsableSql,
+    gen_for_jinja_extraction,
     make_python_env,
     parse_dependencies,
     parse_strings_with_macro_refs,
@@ -835,7 +836,10 @@ class _Model(ModelMeta, frozen=True):
             # Transpile the time column format into the generic dialect
             formatted_time = format_time(
                 self.time_column.format,
-                d.Dialect.get_or_raise(self.dialect).TIME_MAPPING,
+                {
+                    token: value.removesuffix("strict")
+                    for token, value in d.Dialect.get_or_raise(self.dialect).TIME_MAPPING.items()
+                },
             )
             assert formatted_time is not None
             self.time_column.format = formatted_time
@@ -2071,9 +2075,14 @@ def create_models_from_blueprints(
         loader_kwargs["default_catalog"] = original_default_catalog
         blueprint_variables = _extract_blueprint_variables(blueprint, path)
 
-        if gateway:
+        gateway_name: t.Optional[str]
+        if isinstance(gateway, str):
+            # Python decorator gateway names are literals, not SQL expressions. In particular,
+            # parsing a gateway such as "secondary-gw" as SQL would interpret it as subtraction.
+            gateway_name = gateway.lower()
+        elif gateway:
             rendered_gateway = render_expression(
-                expression=exp.maybe_parse(gateway, dialect=dialect),
+                expression=gateway,
                 module_path=module_path,
                 macros=loader_kwargs.get("macros"),
                 jinja_macros=loader_kwargs.get("jinja_macros"),
@@ -2082,7 +2091,11 @@ def create_models_from_blueprints(
                 default_catalog=loader_kwargs.get("default_catalog"),
                 blueprint_variables=blueprint_variables,
             )
-            gateway_name = rendered_gateway[0].name if rendered_gateway else None
+            gateway_name = rendered_gateway[0].name.lower() if rendered_gateway else None
+        elif configured_gateway := (loader_kwargs.get("defaults") or {}).get("gateway"):
+            # Config gateway names are literals, not SQL expressions. In particular, parsing a
+            # gateway such as "secondary-gw" as SQL would interpret it as subtraction.
+            gateway_name = configured_gateway.lower()
         else:
             gateway_name = None
 
@@ -2574,6 +2587,12 @@ def _create_model(
     use_original_sql: bool = False,
     **kwargs: t.Any,
 ) -> Model:
+    """Creates a model of the given class, applying the project's model defaults.
+
+    Defaults that don't apply to the model class are dropped. External models, for example, don't
+    inherit the default gateway or the default pre-statements, post-statements and on-virtual-update
+    statements.
+    """
     validate_extra_and_required_fields(
         klass,
         {"name", *kwargs} - {"grain", "table_properties"},
@@ -2600,6 +2619,15 @@ def _create_model(
         kwargs["kind"] = create_model_kind(raw_kind, dialect, defaults or {})
 
     defaults = {k: v for k, v in (defaults or {}).items() if k in klass.all_fields()}
+    if issubclass(klass, ExternalModel):
+        # An external model's gateway selects a gateway-specific source definition in
+        # external_models.yaml, so it must remain explicit rather than inheriting the
+        # gateway used to execute managed models in the project.
+        defaults.pop("gateway", None)
+        # External models are symbolic, so their statements are never executed. They are also
+        # built without the project's macros, so default statements could not be rendered.
+        for statement_field in ("pre_statements", "post_statements", "on_virtual_update"):
+            defaults.pop(statement_field, None)
     if not issubclass(klass, SqlModel):
         defaults.pop("optimize_query", None)
 
@@ -2646,7 +2674,7 @@ def _create_model(
         statements.append(kwargs["kind"].merge_filter)
 
     jinja_macro_references, referenced_variables = extract_macro_references_and_variables(
-        *(gen(e if isinstance(e, exp.Expr) else e[0]) for e in statements)
+        *(gen_for_jinja_extraction(e if isinstance(e, exp.Expr) else e[0]) for e in statements)
     )
 
     if jinja_macros:

@@ -1,10 +1,12 @@
+import json
 import logging
+import os
 import pathlib
 import typing as t
 import re
 from datetime import date, timedelta, datetime
 from tempfile import TemporaryDirectory
-from unittest.mock import PropertyMock, call, patch
+from unittest.mock import ANY, PropertyMock, call, patch
 
 import time_machine
 import pytest
@@ -16,6 +18,7 @@ from sqlglot.errors import SchemaError
 
 import sqlmesh.core.constants
 from sqlmesh.cli.project_init import init_example_project
+from sqlmesh.core.audit import StandaloneAudit
 from sqlmesh.core.console import TerminalConsole
 from sqlmesh.core import dialect as d, constants as c
 from sqlmesh.core.config import (
@@ -29,6 +32,7 @@ from sqlmesh.core.config import (
     LinterConfig,
     ModelDefaultsConfig,
     PlanConfig,
+    RenderConfig,
     SnowflakeConnectionConfig,
 )
 from sqlmesh.core.context import Context
@@ -36,9 +40,10 @@ from sqlmesh.core.console import create_console, get_console
 from sqlmesh.core.dialect import parse, schema_
 from sqlmesh.core.engine_adapter.duckdb import DuckDBEngineAdapter
 from sqlmesh.core.environment import Environment, EnvironmentNamingInfo, EnvironmentStatements
+from sqlmesh.core.loader import SqlMeshLoader
 from sqlmesh.core.plan.definition import Plan
 from sqlmesh.core.macros import MacroEvaluator, RuntimeStage
-from sqlmesh.core.model import load_sql_based_model, model, SqlModel, Model
+from sqlmesh.core.model import load_sql_based_model, model, SqlModel, Model, update_model_schemas
 from sqlmesh.core.model.common import ParsableSql
 from sqlmesh.core.model.cache import OptimizedQueryCache
 from sqlmesh.core.snapshot import SnapshotChangeCategory
@@ -272,6 +277,206 @@ def test_render_seed_model(sushi_context, assert_exp_eq):
           (4, 'Chris')) AS t(id, name)
         """,
     )
+
+
+@pytest.mark.slow
+def test_load_only_hydrates_remote_snapshots_missing_locally(sushi_context: Context) -> None:
+    prod = sushi_context.state_reader.get_environment("prod")
+    assert prod is not None
+    sushi_context._projects = {"local_project"}
+
+    local_node_names = {*sushi_context.models, *sushi_context.standalone_audits}
+    expected_remote_names = {
+        snapshot_info.name
+        for snapshot_info in prod.snapshots
+        if snapshot_info.name not in local_node_names
+    }
+    assert len(expected_remote_names) < len(prod.snapshots)
+
+    with patch.object(
+        sushi_context.state_reader,
+        "get_snapshots",
+        wraps=sushi_context.state_reader.get_snapshots,
+    ) as get_snapshots_mock:
+        sushi_context.load(update_schemas=False)
+
+    load_snapshot_names = {
+        snapshot_info.name
+        for call_args in get_snapshots_mock.call_args_list
+        for snapshot_info in call_args.args[0]
+    }
+    assert load_snapshot_names == expected_remote_names
+
+
+@pytest.mark.slow
+def test_load_hydrates_opposite_type_snapshot_name_collision(
+    sushi_context: Context, make_snapshot: t.Callable
+) -> None:
+    prod = sushi_context.state_reader.get_environment("prod")
+    assert prod is not None
+    sushi_context._projects = {"local_project"}
+
+    local_model = next(iter(sushi_context.models.values()))
+    remote_audit_snapshot = make_snapshot(
+        StandaloneAudit(
+            name=local_model.fqn,
+            query=parse_one("SELECT NULL LIMIT 0"),
+            project="remote_project",
+        )
+    )
+    remote_audit_snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    prod_with_collision = prod.copy(
+        update={"snapshots_": [*prod.snapshots, remote_audit_snapshot.table_info]}
+    )
+
+    with (
+        patch.object(
+            sushi_context.state_reader,
+            "get_environment",
+            return_value=prod_with_collision,
+        ),
+        patch.object(
+            sushi_context.state_reader,
+            "get_snapshots",
+            wraps=sushi_context.state_reader.get_snapshots,
+        ) as get_snapshots_mock,
+    ):
+        sushi_context.load(update_schemas=False)
+
+    requested_snapshot_names = {
+        snapshot_info.name
+        for call_args in get_snapshots_mock.call_args_list
+        for snapshot_info in call_args.args[0]
+    }
+    assert remote_audit_snapshot.name in requested_snapshot_names
+
+
+@pytest.mark.slow
+def test_render_only_creates_snapshots_for_upstream_models(sushi_context: Context):
+    model = sushi_context.get_model("sushi.top_waiters", raise_if_missing=True)
+    upstream_fqns = {model.fqn, *sushi_context.dag.upstream(model.fqn)}
+
+    # Sanity check that the project contains models outside of the target model's subgraph.
+    assert set(sushi_context.models) - upstream_fqns
+
+    with patch.object(
+        sushi_context.state_reader,
+        "get_snapshots",
+        wraps=sushi_context.state_reader.get_snapshots,
+    ) as default_get_snapshots_mock:
+        sushi_context.render("sushi.top_waiters")
+
+    default_requested_names = {
+        snapshot.name
+        for call_args in default_get_snapshots_mock.call_args_list
+        for snapshot in call_args.args[0]
+    }
+    assert set(sushi_context.models) <= default_requested_names
+
+    with patch.object(
+        sushi_context.state_reader,
+        "get_snapshots",
+        wraps=sushi_context.state_reader.get_snapshots,
+    ) as get_snapshots_mock:
+        sushi_context.render("sushi.top_waiters", use_project_index=True)
+
+    requested_names = {
+        snapshot.name
+        for call_args in get_snapshots_mock.call_args_list
+        for snapshot in call_args.args[0]
+    }
+    assert model.fqn in requested_names
+    assert requested_names == upstream_fqns
+
+
+def test_render_only_loads_upstream_model_files(tmp_path: pathlib.Path) -> None:
+    create_temp_file(
+        tmp_path,
+        pathlib.Path("models", "a.sql"),
+        "MODEL(name a, kind FULL); SELECT 1 AS col;",
+    )
+    create_temp_file(
+        tmp_path,
+        pathlib.Path("models", "b.sql"),
+        "MODEL(name b, kind FULL); SELECT col FROM a;",
+    )
+    create_temp_file(
+        tmp_path,
+        pathlib.Path("models", "c.sql"),
+        "MODEL(name c, kind FULL); SELECT col FROM b;",
+    )
+    config = Config(
+        model_defaults=ModelDefaultsConfig(dialect="duckdb"),
+        render=RenderConfig(use_project_index=True),
+    )
+
+    # Populate the persistent model path/dependency index.
+    Context(config=config, paths=tmp_path, load=False).load(use_project_index=True)
+
+    ctx = Context(config=config, paths=tmp_path, load=False)
+    loader = t.cast(SqlMeshLoader, ctx._loaders[0])
+    with patch.object(
+        loader,
+        "_load_sql_models",
+        wraps=loader._load_sql_models,
+    ) as load_sql_models_mock:
+        ctx.render("b")
+
+    selected_paths = load_sql_models_mock.call_args.kwargs["selected_paths"]
+    assert {path.name for path in selected_paths} == {"a.sql", "b.sql"}
+    assert set(ctx.models) == {
+        ctx.get_model("a", raise_if_missing=True).fqn,
+        ctx.get_model("b", raise_if_missing=True).fqn,
+    }
+
+    non_indexed_ctx = Context(config=config, paths=tmp_path, load=False)
+    non_indexed_loader = t.cast(SqlMeshLoader, non_indexed_ctx._loaders[0])
+    with patch.object(
+        non_indexed_loader,
+        "_load_sql_models",
+        wraps=non_indexed_loader._load_sql_models,
+    ) as load_sql_models_mock:
+        non_indexed_ctx.render("b", use_project_index=False)
+
+    assert load_sql_models_mock.call_args.kwargs["selected_paths"] is None
+    assert len(non_indexed_ctx.models) == 3
+
+
+def test_render_loads_new_target_after_scoped_render(tmp_path: pathlib.Path) -> None:
+    create_temp_file(
+        tmp_path,
+        pathlib.Path("models", "a.sql"),
+        "MODEL(name a, kind FULL); SELECT 1 AS col;",
+    )
+    create_temp_file(
+        tmp_path,
+        pathlib.Path("models", "b.sql"),
+        "MODEL(name b, kind FULL); SELECT col FROM a;",
+    )
+    create_temp_file(
+        tmp_path,
+        pathlib.Path("models", "c.sql"),
+        "MODEL(name c, kind FULL); SELECT col FROM b;",
+    )
+    config = Config(
+        model_defaults=ModelDefaultsConfig(dialect="duckdb"),
+        render=RenderConfig(use_project_index=True),
+    )
+
+    # Populate the persistent model path/dependency index.
+    Context(config=config, paths=tmp_path, load=False).load(use_project_index=True)
+
+    ctx = Context(config=config, paths=tmp_path, load=False)
+    ctx.render("b")
+    assert "c" not in {model.name for model in ctx.models.values()}
+
+    # A target outside of the previously loaded scope must trigger another scoped load.
+    ctx.render("c")
+    assert {model.name for model in ctx.models.values()} == {"a", "b", "c"}
+
+    # A target already within the loaded scope reuses it instead of reloading.
+    with patch.object(ctx, "load", side_effect=AssertionError("unexpected reload")):
+        ctx.render("b")
 
 
 @pytest.mark.slow
@@ -1928,6 +2133,40 @@ def test_invalidate_environment_no_sync_skips_cleanup(sushi_context, mocker: Moc
     state_sync_mock.delete_expired_environments.assert_not_called()
 
 
+def test_invalidate_environment_nonexistent_raises(sushi_context, mocker: MockerFixture) -> None:
+    """Invalidating an environment that does not exist should error instead of
+    reporting success, so a mistyped name is caught rather than silently accepted."""
+    state_sync_mock = mocker.patch.object(
+        type(sushi_context), "state_sync", new_callable=mocker.PropertyMock
+    ).return_value
+    state_sync_mock.get_environment.return_value = None
+
+    with pytest.raises(SQLMeshError, match="Environment 'doesnotexist' was not found"):
+        sushi_context.invalidate_environment("doesnotexist", must_exist=True)
+
+    state_sync_mock.invalidate_environment.assert_not_called()
+
+
+def test_invalidate_environment_nonexistent_is_a_noop_by_default(
+    sushi_context, mocker: MockerFixture
+) -> None:
+    """Without must_exist, invalidating a missing environment stays a no-op.
+
+    Internal callers depend on this. `GithubController.try_invalidate_pr_environment`
+    invalidates the PR environment after a prod deploy, and that environment may never
+    have been created — a forward-only deploy, for instance. Raising there turns a
+    routine cleanup into a failed deploy.
+    """
+    state_sync_mock = mocker.patch.object(
+        type(sushi_context), "state_sync", new_callable=mocker.PropertyMock
+    ).return_value
+    state_sync_mock.get_environment.return_value = None
+
+    sushi_context.invalidate_environment("doesnotexist")
+
+    state_sync_mock.invalidate_environment.assert_called_once_with("doesnotexist")
+
+
 @pytest.mark.slow
 def test_plan_default_end(sushi_context_pre_scheduling: Context):
     prod_plan_builder = sushi_context_pre_scheduling.plan_builder("prod")
@@ -2573,8 +2812,6 @@ def test_requirements(copy_to_temp_path: t.Callable):
         "dev", no_prompts=True, skip_tests=True, skip_backfill=True, auto_apply=True
     ).environment
     requirements = {"ipywidgets", "numpy", "pandas", "test_package"}
-    if IS_WINDOWS:
-        requirements.add("pendulum")
     assert environment.requirements["pandas"] == "2.2.2"
     assert set(environment.requirements) == requirements
 
@@ -2582,10 +2819,7 @@ def test_requirements(copy_to_temp_path: t.Callable):
     context._excluded_requirements = {"ipywidgets", "ruamel.yaml", "ruamel.yaml.clib"}
     diff = context.plan_builder("dev", skip_tests=True, skip_backfill=True).build().context_diff
     assert set(diff.previous_requirements) == requirements
-    reqs = {"numpy", "pandas"}
-    if IS_WINDOWS:
-        reqs.add("pendulum")
-    assert set(diff.requirements) == reqs
+    assert set(diff.requirements) == {"numpy", "pandas"}
 
 
 def test_deactivate_automatic_requirement_inference(copy_to_temp_path: t.Callable):
@@ -3254,6 +3488,353 @@ def test_model_linting(tmp_path: pathlib.Path, sushi_context) -> None:
             sushi_context.plan(environment="dev", auto_apply=True, no_prompts=True)
 
 
+def test_lint_models_scoped_schema_resolution(tmp_path: pathlib.Path) -> None:
+    def create_context() -> Context:
+        return Context(
+            config=Config(
+                model_defaults=ModelDefaultsConfig(dialect="duckdb"),
+                linter=LinterConfig(enabled=True, rules=["noselectstar"]),
+            ),
+            paths=tmp_path,
+            load=False,
+        )
+
+    create_temp_file(
+        tmp_path,
+        pathlib.Path("models", "a.sql"),
+        "MODEL(name a); SELECT 1 AS col FROM raw.unregistered_source;",
+    )
+    create_temp_file(tmp_path, pathlib.Path("models", "b.sql"), "MODEL(name b); SELECT col FROM a;")
+    create_temp_file(tmp_path, pathlib.Path("models", "c.sql"), "MODEL(name c); SELECT * FROM b;")
+    create_temp_file(tmp_path, pathlib.Path("models", "d.sql"), "MODEL(name d); SELECT 2 AS col;")
+
+    # Case: Without the opt-in, linting a specific model preserves the full-load behavior.
+    ctx = create_context()
+    with patch(
+        "sqlmesh.core.context.update_model_schemas", wraps=update_model_schemas
+    ) as schemas_mock:
+        violations = ctx.lint_models(["b"])
+
+    assert violations == []
+    assert schemas_mock.call_count == 1
+    assert set(schemas_mock.call_args.kwargs["models"]) == set(ctx.models)
+
+    # Case: The project-index opt-in scopes schema resolution to the target and its
+    # upstream dependencies. The initial full file load also creates the index.
+    ctx = create_context()
+    with patch(
+        "sqlmesh.core.context.update_model_schemas", wraps=update_model_schemas
+    ) as schemas_mock:
+        violations = ctx.lint_models(["b"], use_project_index=True)
+
+    assert violations == []
+    assert schemas_mock.call_count == 1
+    updated_models = schemas_mock.call_args.kwargs["models"]
+    assert set(updated_models) == {
+        ctx.get_model("a", raise_if_missing=True).fqn,
+        ctx.get_model("b", raise_if_missing=True).fqn,
+    }
+
+    # Case: Once a full load has populated the model index, an edited target still
+    # loads only its file and upstream dependencies. If the edit introduces a new
+    # dependency outside this set, Context.load safely retries with a full load.
+    create_temp_file(
+        tmp_path,
+        pathlib.Path("models", "b.sql"),
+        "MODEL(name b); SELECT col + 1 AS col FROM a;",
+    )
+    ctx = create_context()
+    loader = t.cast(SqlMeshLoader, ctx._loaders[0])
+    with patch.object(
+        loader,
+        "_load_sql_models",
+        wraps=loader._load_sql_models,
+    ) as load_sql_models_mock:
+        assert ctx.lint_models(["b"], use_project_index=True) == []
+
+    assert load_sql_models_mock.call_count == 1
+    selected_paths = load_sql_models_mock.call_args.kwargs["selected_paths"]
+    assert {path.name for path in selected_paths} == {"a.sql", "b.sql"}
+    assert set(ctx.models) == {
+        ctx.get_model("a", raise_if_missing=True).fqn,
+        ctx.get_model("b", raise_if_missing=True).fqn,
+    }
+
+    # Case: A newly introduced dependency that is known to the index triggers a safe
+    # full reload instead of leaving the context incomplete.
+    create_temp_file(
+        tmp_path,
+        pathlib.Path("models", "b.sql"),
+        "MODEL(name b); SELECT col FROM d;",
+    )
+    ctx = create_context()
+    loader = t.cast(SqlMeshLoader, ctx._loaders[0])
+    with patch.object(
+        loader,
+        "_load_sql_models",
+        wraps=loader._load_sql_models,
+    ) as load_sql_models_mock:
+        assert ctx.lint_models(["b"], use_project_index=True) == []
+
+    assert load_sql_models_mock.call_count == 2
+    assert set(ctx.models) == {
+        ctx.get_model(model_name, raise_if_missing=True).fqn for model_name in ("a", "b", "c", "d")
+    }
+
+    # Case: Violations are still detected when linting specific models.
+    with pytest.raises(
+        LinterError, match="Linter detected errors in the code. Please fix them before proceeding."
+    ):
+        create_context().lint_models(["c"], use_project_index=True)
+
+    # Case: Linting without a model selection triggers a full load and lints every model.
+    ctx = create_context()
+    with patch(
+        "sqlmesh.core.context.update_model_schemas", wraps=update_model_schemas
+    ) as schemas_mock:
+        with pytest.raises(
+            LinterError,
+            match="Linter detected errors in the code. Please fix them before proceeding.",
+        ):
+            ctx.lint_models()
+
+    assert schemas_mock.call_count == 1
+    assert set(schemas_mock.call_args.kwargs["models"]) == set(ctx.models)
+
+
+def test_lint_models_by_path(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def create_context() -> Context:
+        return Context(
+            config=Config(
+                model_defaults=ModelDefaultsConfig(dialect="duckdb"),
+                linter=LinterConfig(enabled=True, rules=["noselectstar"]),
+            ),
+            paths=tmp_path,
+            load=False,
+        )
+
+    sql_path = create_temp_file(
+        tmp_path, pathlib.Path("models", "a.sql"), "MODEL(name a); SELECT 1 AS col;"
+    )
+    violating_path = create_temp_file(
+        tmp_path, pathlib.Path("models", "b.sql"), "MODEL(name b); SELECT * FROM a;"
+    )
+    python_path = create_temp_file(
+        tmp_path,
+        pathlib.Path("models", "c.py"),
+        """import typing as t
+import pandas as pd
+from sqlmesh import ExecutionContext, model
+
+@model("c", columns={"col": "int"})
+def execute(context: ExecutionContext, **kwargs: t.Any) -> pd.DataFrame:
+    return pd.DataFrame({"col": [1]})
+""",
+    )
+
+    # Case: a path selects only the models defined in that file.
+    ctx = create_context()
+    violations = ctx.lint_models(paths=[violating_path], raise_on_error=False)
+    assert [violation.model.name for violation in violations] == ["b"]
+
+    # Case: linting an unrelated file doesn't report the violation in b.sql.
+    assert create_context().lint_models(paths=[sql_path]) == []
+
+    # Case: Python model files are selectable too.
+    assert create_context().lint_models(paths=[python_path]) == []
+
+    # Case: relative paths resolve against the current working directory, not the project
+    # path. Those are the same directory in most of this test, so this case deliberately
+    # runs from elsewhere: pre-commit invokes hooks from the repository root, which is not
+    # necessarily the project.
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    with pytest.raises(SQLMeshError, match="No models were found at the following path\\(s\\)"):
+        create_context().lint_models(paths=[pathlib.Path("models", "c.py")])
+
+    monkeypatch.chdir(tmp_path)
+    assert create_context().lint_models(paths=[pathlib.Path("models", "c.py")]) == []
+
+    # Case: a file that exists but defines no models is an error, not a silent no-op.
+    audit_path = create_temp_file(
+        tmp_path,
+        pathlib.Path("audits", "assert_positive.sql"),
+        "AUDIT(name assert_positive); SELECT * FROM @this_model WHERE col < 0;",
+    )
+    with pytest.raises(SQLMeshError, match="No models were found at the following path\\(s\\)"):
+        create_context().lint_models(paths=[audit_path])
+
+    # Case: a directory says so rather than reporting that it contains no models.
+    with pytest.raises(SQLMeshError, match="Expected model files but got director"):
+        create_context().lint_models(paths=[tmp_path / "models"])
+
+    # Case: paths and names can be combined, and a model selected by both is linted once.
+    ctx = create_context()
+    violations = ctx.lint_models(["b"], paths=[violating_path, sql_path], raise_on_error=False)
+    assert [violation.model.name for violation in violations] == ["b"]
+
+    # Case: an unknown path is an error rather than a silent full-project lint.
+    unknown_path = tmp_path / "models" / "missing.sql"
+    with pytest.raises(SQLMeshError, match="No models were found at the following path\\(s\\)"):
+        create_context().lint_models(paths=[unknown_path])
+
+    # Case: an error-level violation still raises when selected by path.
+    with pytest.raises(
+        LinterError, match="Linter detected errors in the code. Please fix them before proceeding."
+    ):
+        create_context().lint_models(paths=[violating_path])
+
+
+def test_lint_models_by_path_with_project_index(tmp_path: pathlib.Path) -> None:
+    def create_context() -> Context:
+        return Context(
+            config=Config(
+                model_defaults=ModelDefaultsConfig(dialect="duckdb"),
+                linter=LinterConfig(enabled=True, rules=["noselectstar"]),
+            ),
+            paths=tmp_path,
+            load=False,
+        )
+
+    create_temp_file(
+        tmp_path,
+        pathlib.Path("models", "a.sql"),
+        "MODEL(name a); SELECT 1 AS col FROM raw.unregistered_source;",
+    )
+    target_path = create_temp_file(
+        tmp_path, pathlib.Path("models", "b.sql"), "MODEL(name b); SELECT col FROM a;"
+    )
+    create_temp_file(tmp_path, pathlib.Path("models", "c.sql"), "MODEL(name c); SELECT * FROM b;")
+
+    # The initial full file load also creates the index.
+    assert create_context().lint_models(paths=[target_path], use_project_index=True) == []
+
+    ctx = create_context()
+    loader = t.cast(SqlMeshLoader, ctx._loaders[0])
+    with patch.object(loader, "_load_sql_models", wraps=loader._load_sql_models) as load_mock:
+        assert ctx.lint_models(paths=[target_path], use_project_index=True) == []
+
+    # Only the target file and its upstream dependencies are loaded off the index.
+    assert load_mock.call_count == 1
+    selected_paths = load_mock.call_args.kwargs["selected_paths"]
+    assert {path.name for path in selected_paths} == {"a.sql", "b.sql"}
+    assert set(ctx.models) == {
+        ctx.get_model(model_name, raise_if_missing=True).fqn for model_name in ("a", "b")
+    }
+
+    # Case: an unknown path is rejected before any models are loaded.
+    ctx = create_context()
+    loader = t.cast(SqlMeshLoader, ctx._loaders[0])
+    with patch.object(loader, "_load_sql_models", wraps=loader._load_sql_models) as load_mock:
+        with pytest.raises(SQLMeshError, match="No models were found at the following path\\(s\\)"):
+            ctx.lint_models(paths=[tmp_path / "models" / "missing.sql"], use_project_index=True)
+
+    assert load_mock.call_count == 0
+
+
+def test_lint_models_by_path_with_project_index_symlinked_model_file(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A model file that is itself a symlink is still matched against the index."""
+    create_temp_file(tmp_path, pathlib.Path("models", "a.sql"), "MODEL(name a); SELECT 1 AS col;")
+    external_path = create_temp_file(
+        tmp_path, pathlib.Path("external", "b.sql"), "MODEL(name b); SELECT col FROM a;"
+    )
+    link_path = tmp_path / "models" / "b.sql"
+    os.symlink(external_path, link_path)
+
+    def create_context() -> Context:
+        return Context(
+            config=Config(
+                model_defaults=ModelDefaultsConfig(dialect="duckdb"),
+                linter=LinterConfig(enabled=True, rules=["noselectstar"]),
+            ),
+            paths=tmp_path,
+            load=False,
+        )
+
+    # The initial full file load also creates the index.
+    assert create_context().lint_models(paths=[link_path], use_project_index=True) == []
+
+    ctx = create_context()
+    loader = t.cast(SqlMeshLoader, ctx._loaders[0])
+    with patch.object(loader, "_load_sql_models", wraps=loader._load_sql_models) as load_mock:
+        assert ctx.lint_models(paths=[link_path], use_project_index=True) == []
+
+    selected_paths = load_mock.call_args.kwargs["selected_paths"]
+    assert {path.name for path in selected_paths} == {"a.sql", "b.sql"}
+
+
+def test_lint_models_project_index_reloads_loaded_context(tmp_path: pathlib.Path) -> None:
+    create_temp_file(tmp_path, pathlib.Path("models", "a.sql"), "MODEL(name a); SELECT 1 AS col;")
+    create_temp_file(tmp_path, pathlib.Path("models", "b.sql"), "MODEL(name b); SELECT col FROM a;")
+    create_temp_file(tmp_path, pathlib.Path("models", "c.sql"), "MODEL(name c); SELECT 2 AS col;")
+
+    context = Context(
+        config=Config(
+            model_defaults=ModelDefaultsConfig(dialect="duckdb"),
+            linter=LinterConfig(enabled=True, use_project_index=True),
+        ),
+        paths=tmp_path,
+    )
+    context.load(use_project_index=True)
+    loader = t.cast(SqlMeshLoader, context._loaders[0])
+
+    with patch.object(loader, "_load_sql_models", wraps=loader._load_sql_models) as load_mock:
+        assert context.lint_models(["b"]) == []
+
+    assert load_mock.call_count == 1
+    selected_paths = load_mock.call_args.kwargs["selected_paths"]
+    assert {path.name for path in selected_paths} == {"a.sql", "b.sql"}
+    assert set(context.models) == {
+        context.get_model(model_name, raise_if_missing=True).fqn for model_name in ("a", "b")
+    }
+
+
+@pytest.mark.parametrize("invalid_files_shape", ["file_list", "model_list"])
+def test_invalid_model_index_falls_back_to_full_load(
+    tmp_path: pathlib.Path, invalid_files_shape: str
+) -> None:
+    create_temp_file(
+        tmp_path,
+        pathlib.Path("models", "a.sql"),
+        "MODEL(name a); SELECT 1 AS col;",
+    )
+    create_temp_file(
+        tmp_path,
+        pathlib.Path("models", "b.sql"),
+        "MODEL(name b); SELECT col FROM a;",
+    )
+    config = Config(model_defaults=ModelDefaultsConfig(dialect="duckdb"))
+
+    indexed_context = Context(config=config, paths=tmp_path, load=False)
+    indexed_context.load(use_project_index=True)
+    indexed_loader = t.cast(SqlMeshLoader, indexed_context._loaders[0])
+    index = json.loads(indexed_loader._model_index_path.read_text(encoding="utf-8"))
+    if invalid_files_shape == "file_list":
+        index["files"] = list(index["files"])
+    else:
+        relative_path = next(iter(index["files"]))
+        index["files"][relative_path] = []
+    indexed_loader._model_index_path.write_text(json.dumps(index), encoding="utf-8")
+
+    context = Context(config=config, paths=tmp_path, load=False)
+    loader = t.cast(SqlMeshLoader, context._loaders[0])
+    with patch.object(
+        loader,
+        "_load_sql_models",
+        wraps=loader._load_sql_models,
+    ) as load_sql_models_mock:
+        assert context.lint_models(["b"], use_project_index=True) == []
+
+    assert load_sql_models_mock.call_args.kwargs["selected_paths"] is None
+    assert set(context.models) == {
+        context.get_model("a", raise_if_missing=True).fqn,
+        context.get_model("b", raise_if_missing=True).fqn,
+    }
+
+
 def test_plan_selector_expression_no_match(sushi_context: Context) -> None:
     with pytest.raises(
         PlanError,
@@ -3569,11 +4150,19 @@ def test_prompt_if_uncategorized_snapshot(mocker: MockerFixture, tmp_path: Path)
     assert context.config.plan.no_prompts == True
 
 
+def test_plan_skip_tests_and_test_changed_only(sushi_context: Context) -> None:
+    with pytest.raises(
+        PlanError,
+        match="Cannot combine --skip-tests with --test-changed-only.",
+    ):
+        sushi_context.plan("dev", skip_tests=True, test_changed_only=True, no_prompts=True)
+
+
 def test_plan_explain_skips_tests(sushi_context: Context, mocker: MockerFixture) -> None:
     sushi_context.console = TerminalConsole()
     spy = mocker.spy(sushi_context, "_run_plan_tests")
     sushi_context.plan(environment="dev", explain=True, no_prompts=True, include_unmodified=True)
-    spy.assert_called_once_with(skip_tests=True)
+    spy.assert_called_once_with(skip_tests=True, test_changed_only=False, model_names=ANY)
 
 
 def test_dev_environment_virtual_update_with_environment_statements(tmp_path: Path) -> None:
@@ -4130,6 +4719,72 @@ ON_VIRTUAL_UPDATE_END;
     # Default statements should come first
     assert model.on_virtual_update[0].sql() == "SELECT 'Model-defailt virtual update' AS message"
     assert model.on_virtual_update[1].sql() == "SELECT 'Model-specific update' AS message"
+
+
+@pytest.mark.parametrize("statement_type", ["pre_statements", "post_statements"])
+def test_model_defaults_statements_not_applied_to_external_models(
+    tmp_path: Path, statement_type: str
+):
+    """Changing a default statement that calls a project macro doesn't break the plan.
+
+    External models used to inherit the statement without the project's macros, so the second
+    plan failed when it rendered their copy to compare it.
+    """
+    (tmp_path / "macros").mkdir()
+    (tmp_path / "macros" / "tag.py").write_text(
+        """
+from sqlmesh import macro
+
+
+@macro()
+def tag_query(evaluator, version):
+    return None
+"""
+    )
+    (tmp_path / "external_models.yaml").write_text(
+        """
+- name: '"db"."ext_db"."ext_table"'
+  columns:
+    id: int
+"""
+    )
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models" / "test_model.sql").write_text(
+        """
+MODEL (name test.test_model, kind FULL);
+
+SELECT id FROM db.ext_db.ext_table
+"""
+    )
+
+    def write_config(version: str) -> None:
+        (tmp_path / "config.yaml").write_text(
+            f"""
+gateways:
+    local:
+        connection:
+            type: duckdb
+            database: {tmp_path / "db.duckdb"}
+default_gateway: local
+model_defaults:
+    dialect: duckdb
+    {statement_type}:
+        - "@tag_query('{version}')"
+"""
+        )
+
+    write_config("v1")
+    ctx = Context(paths=[tmp_path])
+    ctx.engine_adapter.execute("CREATE SCHEMA ext_db")
+    ctx.engine_adapter.execute("CREATE TABLE ext_db.ext_table AS SELECT 1 AS id")
+    ctx.plan(auto_apply=True, no_prompts=True)
+
+    write_config("v2")
+    ctx = Context(paths=[tmp_path])
+    plan = ctx.plan(no_prompts=True)
+    assert [s.name for s in plan.directly_modified] == ['"db"."test"."test_model"']
+    assert not ctx.get_model("db.ext_db.ext_table").pre_statements
+    assert not ctx.get_model("db.ext_db.ext_table").post_statements
 
 
 def test_uppercase_gateway_external_models(tmp_path):

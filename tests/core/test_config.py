@@ -16,6 +16,7 @@ from sqlmesh.core.config import (
     ModelDefaultsConfig,
     BigQueryConnectionConfig,
     MotherDuckConnectionConfig,
+    RenderConfig,
     BuiltInSchedulerConfig,
     EnvironmentSuffixTarget,
     TableNamingConvention,
@@ -68,6 +69,13 @@ config = Config(gateways=GatewayConfig(connection=DuckDBConnectionConfig()), mod
         """
         )
     return config_path
+
+
+def test_render_config() -> None:
+    config = Config.parse_obj({"render": {"use_project_index": True}})
+
+    assert config.render == RenderConfig(use_project_index=True)
+    assert Config().update_with(config).render.use_project_index is True
 
 
 def test_update_with_gateways():
@@ -553,6 +561,30 @@ def test_connection_config_serialization():
     }
 
 
+def test_default_test_connection_from_yaml(tmp_path):
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        """
+default_test_connection:
+    type: duckdb
+    database: test.db
+    concurrent_tasks: 4
+
+model_defaults:
+    dialect: duckdb
+"""
+    )
+
+    config = load_config_from_paths(Config, project_paths=[config_path])
+
+    assert config.default_test_connection_ == DuckDBConnectionConfig(
+        database="test.db", concurrent_tasks=4
+    )
+    assert config.get_test_connection() == DuckDBConnectionConfig(
+        database="test.db", concurrent_tasks=4
+    )
+
+
 def test_variables():
     variables = {
         "int_var": 1,
@@ -964,6 +996,27 @@ def test_gateway_model_defaults(tmp_path):
     )
 
     assert ctx.config.model_defaults == expected
+
+
+def test_model_defaults_gateway_from_yaml(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        """
+gateways:
+  project_gateway:
+    connection:
+      type: duckdb
+
+model_defaults:
+  dialect: duckdb
+  gateway: project_gateway
+""",
+        encoding="utf-8",
+    )
+
+    config = load_config_from_paths(Config, project_paths=[config_path])
+
+    assert config.model_defaults.gateway == "project_gateway"
 
 
 def test_model_defaults_cron_tz(tmp_path):

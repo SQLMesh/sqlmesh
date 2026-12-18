@@ -81,6 +81,52 @@ starrocks_ready() {
     docker exec -i starrocks-fe mysql -h127.0.0.1 -P9030 -uroot -e "ADMIN SET frontend config ('default_replication_num' = '1');"
 }
 
+doris_ready() {
+    local hostname="${DOCKER_HOSTNAME:-localhost}"
+    echo "Probing '$hostname' on port 9030"
+    local deadline=$((SECONDS + 180))
+    until nc -z "$hostname" 9030; do
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            echo "ERROR: Timed out waiting for Doris FE port 9030"
+            docker logs --tail 50 doris-fe || true
+            exit 1
+        fi
+        sleep 1
+    done
+
+    echo "Waiting for Doris FE MySQL endpoint..."
+    until docker exec doris-fe mysql -h127.0.0.1 -P9030 -uroot -e "SHOW FRONTENDS\G" 2>/dev/null | grep -q "Alive: true"; do
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            echo "ERROR: Timed out waiting for Doris FE readiness"
+            docker logs --tail 50 doris-fe || true
+            exit 1
+        fi
+        sleep 2
+    done
+
+    docker exec doris-fe mysql -h127.0.0.1 -P9030 -uroot -e 'ALTER SYSTEM ADD BACKEND "172.30.80.3:9050";' || true
+
+    echo "Checking for 1 alive Doris backend..."
+    deadline=$((SECONDS + 180))
+    while true; do
+        ALIVE_BACKENDS=$(docker exec doris-fe mysql -h127.0.0.1 -P9030 -uroot -e "SHOW BACKENDS\G" 2>/dev/null | grep -c "^ *Alive: true *$" || true)
+        if [[ "$ALIVE_BACKENDS" =~ ^[0-9]+$ ]] && [ "$ALIVE_BACKENDS" -ge 1 ]; then
+            echo "Doris has $ALIVE_BACKENDS alive backend(s)"
+            break
+        fi
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            echo "ERROR: Timed out waiting for an alive Doris backend"
+            docker logs --tail 50 doris-fe || true
+            docker logs --tail 50 doris-be || true
+            exit 1
+        fi
+        echo "Waiting for Doris backend to become alive..."
+        sleep 3
+    done
+
+    docker exec doris-fe mysql -h127.0.0.1 -P9030 -uroot -e 'SELECT 1' >/dev/null
+}
+
 trino_ready() {
     # Trino has a built-in healthcheck script, just call that
     docker compose -f tests/core/engine_adapter/integration/docker/compose.trino.yaml exec trino /bin/bash -c '/usr/lib/trino/bin/health-check'
@@ -88,6 +134,20 @@ trino_ready() {
 
 risingwave_ready() {
     probe_port 4566
+}
+
+db2_ready() {
+    probe_port 50001
+
+    echo "Waiting for Db2 to finish initialising (this can take 2-4 minutes)..."
+    while true; do
+        if docker exec db2 su - db2inst1 -c "db2 connect to TESTDB" > /dev/null 2>&1; then
+            echo "Db2 is accepting connections"
+            break
+        fi
+        echo "Db2 not yet ready; sleeping 15s..."
+        sleep 15
+    done
 }
 
 echo "Waiting for $ENGINE to be ready..."

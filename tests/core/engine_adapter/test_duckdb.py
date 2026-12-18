@@ -1,4 +1,5 @@
 import typing as t
+from datetime import date
 
 import pandas as pd  # noqa: TID253
 import pytest
@@ -58,6 +59,216 @@ def test_create_table(adapter: EngineAdapter, duck_conn):
         partitioned_by=[exp.to_column("colb")],
     )
     assert duck_conn.execute("DESCRIBE test_table").fetchall() == expected_columns
+
+
+@pytest.mark.parametrize("by_time", [True, False])
+@pytest.mark.parametrize("use_dataframe", [True, False])
+def test_scd_type_2_preserves_nulls(adapter: EngineAdapter, by_time: bool, use_dataframe: bool):
+    columns_to_types = {
+        name: exp.DataType.build(data_type)
+        for name, data_type in {
+            "id": "INT",
+            "value": "TEXT",
+            "tracked_value": "TEXT",
+            "updated_at": "TIMESTAMP",
+            "valid_from": "TIMESTAMP",
+            "valid_to": "TIMESTAMP",
+        }.items()
+    }
+    source_columns_to_types = {
+        name: data_type
+        for name, data_type in columns_to_types.items()
+        if name not in {"valid_from", "valid_to"}
+    }
+    adapter.create_table("history", columns_to_types)
+    scd_kwargs: t.Dict[str, t.Any] = {
+        "unique_key": [exp.column("id")],
+        "valid_from_col": exp.column("valid_from"),
+        "valid_to_col": exp.column("valid_to"),
+        "target_columns_to_types": columns_to_types,
+    }
+    loads: t.List[t.Tuple[str, t.List[t.Tuple[t.Any, ...]]]] = [
+        (
+            "2026-09-29",
+            [
+                (1, None, "initial", "2026-09-29"),
+                (2, None, "stable", "2026-09-29"),
+                (3, "C", "initial", "2026-09-29"),
+                (4, "deleted", "stable", "2026-09-29"),
+                (None, "null-key", "stable", "2026-09-29"),
+            ],
+        ),
+        (
+            "2026-09-30",
+            [
+                (1, "A", "next", "2026-09-30"),
+                (2, "ignored", "stable", "2026-09-29"),
+                (3, None, "next", "2026-09-30"),
+                (5, "new", "stable", "2026-09-30"),
+            ],
+        ),
+        (
+            "2026-10-01",
+            [
+                (1, "B", "final", "2026-10-01"),
+                (2, "ignored", "stable", "2026-09-29"),
+                (3, None, "next", "2026-09-30"),
+                (5, "new", "stable", "2026-09-30"),
+            ],
+        ),
+    ]
+    for execution_time, rows in loads:
+        source = (
+            pd.DataFrame(rows, columns=list(source_columns_to_types))
+            if use_dataframe
+            else adapter._values_to_sql(
+                rows,
+                target_columns_to_types=source_columns_to_types,
+                batch_start=0,
+                batch_end=len(rows),
+            )
+        )
+        if by_time:
+            adapter.scd_type_2_by_time(
+                "history",
+                source,
+                execution_time=execution_time,
+                updated_at_col=exp.column("updated_at"),
+                updated_at_as_valid_from=True,
+                **scd_kwargs,
+            )
+        else:
+            adapter.scd_type_2_by_column(
+                "history",
+                source,
+                execution_time=execution_time,
+                check_columns=[exp.column("tracked_value")],
+                execution_time_as_valid_from=True,
+                **scd_kwargs,
+            )
+
+    assert adapter.fetchall(
+        "SELECT id, value, CAST(valid_from AS DATE), CAST(valid_to AS DATE) "
+        "FROM history ORDER BY id NULLS LAST, valid_from"
+    ) == [
+        (1, None, date(2026, 9, 29), date(2026, 9, 30)),
+        (1, "A", date(2026, 9, 30), date(2026, 10, 1)),
+        (1, "B", date(2026, 10, 1), None),
+        (2, None, date(2026, 9, 29), None),
+        (3, "C", date(2026, 9, 29), date(2026, 9, 30)),
+        (3, None, date(2026, 9, 30), None),
+        (4, "deleted", date(2026, 9, 29), date(2026, 9, 30)),
+        (5, "new", date(2026, 9, 30), None),
+        (None, "null-key", date(2026, 9, 29), date(2026, 9, 30)),
+    ]
+
+
+def test_scd_type_2_marker_collision(adapter: EngineAdapter):
+    columns_to_types = {
+        name: exp.DataType.build(column_type)
+        for name, column_type in {
+            "id": "INT",
+            "T__EXISTS": "TEXT",
+            "t__exists_2": "TEXT",
+            "_exists_3": "TEXT",
+            "updated_at": "TIMESTAMP",
+            "valid_from": "TIMESTAMP",
+            "valid_to": "TIMESTAMP",
+        }.items()
+    }
+    source_columns_to_types = {
+        name: column_type
+        for name, column_type in columns_to_types.items()
+        if name not in {"valid_from", "valid_to"}
+    }
+    adapter.create_table("history", columns_to_types)
+    loads: t.List[t.Tuple[str, t.List[t.Tuple[t.Any, ...]]]] = [
+        ("2026-09-29", [(1, "keep", "keep", "keep", "2026-09-29")]),
+        (
+            "2026-09-30",
+            [
+                (1, None, "keep", "keep", "2026-09-30"),
+                (2, "keep", "keep", "keep", "2026-09-30"),
+            ],
+        ),
+    ]
+    for execution_time, rows in loads:
+        adapter.scd_type_2_by_time(
+            "history",
+            adapter._values_to_sql(
+                rows,
+                target_columns_to_types=source_columns_to_types,
+                batch_start=0,
+                batch_end=len(rows),
+            ),
+            unique_key=[exp.column("id")],
+            valid_from_col=exp.column("valid_from"),
+            valid_to_col=exp.column("valid_to"),
+            execution_time=execution_time,
+            updated_at_col=exp.column("updated_at"),
+            updated_at_as_valid_from=True,
+            target_columns_to_types=columns_to_types,
+        )
+    assert adapter.fetchall(
+        'SELECT id, "T__EXISTS", t__exists_2, _exists_3 FROM history ORDER BY id, valid_from'
+    ) == [(1, "keep", "keep", "keep"), (1, None, "keep", "keep"), (2, "keep", "keep", "keep")]
+
+
+@pytest.mark.parametrize("by_time", [True, False])
+def test_scd_type_2_null_valid_from(adapter: EngineAdapter, by_time: bool):
+    columns_to_types = {
+        name: exp.DataType.build(data_type)
+        for name, data_type in {
+            "id": "INT",
+            "value": "TEXT",
+            "updated_at": "TIMESTAMP",
+            "valid_from": "TIMESTAMP",
+            "valid_to": "TIMESTAMP",
+        }.items()
+    }
+    source_columns_to_types = {
+        name: data_type
+        for name, data_type in columns_to_types.items()
+        if name not in {"valid_from", "valid_to"}
+    }
+    adapter.create_table("history", columns_to_types)
+    scd_kwargs: t.Dict[str, t.Any] = {
+        "unique_key": [exp.column("id")],
+        "valid_from_col": exp.column("valid_from"),
+        "valid_to_col": exp.column("valid_to"),
+        "target_columns_to_types": columns_to_types,
+    }
+    for is_initial in [True, False]:
+        rows: t.List[t.Tuple[t.Any, ...]] = (
+            [(1, "keep", None)] if is_initial else [(2, "new", "2026-09-30")]
+        )
+        source = adapter._values_to_sql(
+            rows,
+            target_columns_to_types=source_columns_to_types,
+            batch_start=0,
+            batch_end=1,
+        )
+        if by_time:
+            adapter.scd_type_2_by_time(
+                "history",
+                source,
+                execution_time="2026-09-29" if is_initial else "2026-09-30",
+                updated_at_col=exp.column("updated_at"),
+                updated_at_as_valid_from=True,
+                **scd_kwargs,
+            )
+        else:
+            adapter.scd_type_2_by_column(
+                "history",
+                source,
+                execution_time=exp.column("updated_at") if is_initial else "2026-09-30",
+                check_columns=[exp.column("value")],
+                execution_time_as_valid_from=True,
+                **scd_kwargs,
+            )
+        assert adapter.fetchall("SELECT id, value FROM history ORDER BY id") == (
+            [(1, "keep")] if is_initial else [(1, "keep"), (2, "new")]
+        )
 
 
 def test_replace_query_pandas(adapter: EngineAdapter, duck_conn):
@@ -126,17 +337,25 @@ def test_drop_catalog_motherduck(make_mocked_engine_adapter: t.Callable) -> None
     assert to_sql_calls(adapter) == ['DROP DATABASE IF EXISTS "foo" CASCADE']
 
 
-def test_ducklake_partitioning(adapter: EngineAdapter, duck_conn, tmp_path):
+@pytest.fixture
+def ducklake_conn(duck_conn):
+    # Don't call install_extension here: on Windows it fails with "Access is denied"
+    # once an earlier test in this process has loaded DuckLake. LOAD auto-installs it
+    # when missing, and Windows CI pre-installs it before pytest.
+    duck_conn.load_extension("ducklake")
+    return duck_conn
+
+
+@pytest.mark.xdist_group("ducklake_extension")
+def test_ducklake_partitioning(adapter: EngineAdapter, ducklake_conn, tmp_path):
     catalog = "a_ducklake_db"
 
-    duck_conn.install_extension("ducklake")
-    duck_conn.load_extension("ducklake")
-    duck_conn.execute(
+    ducklake_conn.execute(
         f"ATTACH 'ducklake:{tmp_path}/{catalog}.ducklake' AS {catalog} (DATA_PATH '{tmp_path}');"
     )
 
     # no partitions on catalog creation
-    partition_info = duck_conn.execute(
+    partition_info = ducklake_conn.execute(
         f"SELECT * FROM __ducklake_metadata_{catalog}.main.ducklake_partition_info"
     ).fetchdf()
     assert partition_info.empty
@@ -150,7 +369,77 @@ def test_ducklake_partitioning(adapter: EngineAdapter, duck_conn, tmp_path):
     )
 
     # 1 partition after table creation
-    partition_info = duck_conn.execute(
+    partition_info = ducklake_conn.execute(
         f"SELECT * FROM __ducklake_metadata_{catalog}.main.ducklake_partition_info"
     ).fetchdf()
     assert partition_info.shape[0] == 1
+
+
+@pytest.mark.xdist_group("ducklake_extension")
+def test_drop_table_ducklake_no_cascade(adapter: EngineAdapter, ducklake_conn, tmp_path):
+    # DuckLake does not implement DROP TABLE/VIEW ... CASCADE, so the adapter must
+    # omit CASCADE for objects in a DuckLake catalog while keeping it for native catalogs.
+    catalog = "a_ducklake_db"
+
+    ducklake_conn.execute(
+        f"ATTACH 'ducklake:{tmp_path}/{catalog}.ducklake' AS {catalog} (DATA_PATH '{tmp_path}');"
+    )
+
+    ducklake_conn.execute(f"CREATE SCHEMA {catalog}.phys")
+    ducklake_conn.execute(f"CREATE SCHEMA {catalog}.virt")
+    ducklake_conn.execute(f"CREATE TABLE {catalog}.phys.t (i INTEGER)")
+    ducklake_conn.execute(f"CREATE VIEW {catalog}.virt.v AS SELECT * FROM {catalog}.phys.t")
+
+    # native catalog, cascade is passed through
+    ducklake_conn.execute("CREATE TABLE memory.main.native_t (i INTEGER)")
+    ducklake_conn.execute("CREATE VIEW memory.main.native_v AS SELECT * FROM memory.main.native_t")
+
+    adapter.drop_table(f"{catalog}.phys.t", cascade=True)
+    adapter.drop_view(f"{catalog}.virt.v", cascade=True)
+    adapter.drop_table("memory.main.native_t", cascade=True)
+    adapter.drop_view("memory.main.native_v", cascade=True)
+
+    assert not adapter.table_exists(f"{catalog}.phys.t")
+    assert not adapter.table_exists(f"{catalog}.virt.v")
+    assert not adapter.table_exists("memory.main.native_t")
+    assert not adapter.table_exists("memory.main.native_v")
+
+
+@pytest.mark.xdist_group("ducklake_extension")
+def test_drop_table_ducklake_no_cascade_mixed_case_alias(
+    adapter: EngineAdapter, ducklake_conn, tmp_path
+):
+    # Catalog aliases keep their case in duckdb_databases(), but SQLMesh normalizes
+    # table names to lowercase, so the catalog type lookup must be case-insensitive.
+    ducklake_conn.execute(
+        f"ATTACH 'ducklake:{tmp_path}/my_lake.ducklake' AS \"MyLake\" (DATA_PATH '{tmp_path}');"
+    )
+    ducklake_conn.execute("CREATE SCHEMA MyLake.phys")
+    ducklake_conn.execute("CREATE TABLE MyLake.phys.t (i INTEGER)")
+    ducklake_conn.execute("CREATE VIEW MyLake.phys.v AS SELECT * FROM MyLake.phys.t")
+
+    adapter.drop_table("mylake.phys.t", cascade=True)
+    adapter.drop_view("mylake.phys.v", cascade=True)
+
+    assert not adapter.table_exists("mylake.phys.t")
+    assert not adapter.table_exists("mylake.phys.v")
+
+
+def test_drop_object_cascade_by_catalog_type(make_mocked_engine_adapter: t.Callable):
+    adapter = make_mocked_engine_adapter(DuckDBEngineAdapter)
+    adapter.fetchone = lambda *_args, **_kwargs: ("ducklake",)  # type: ignore
+
+    adapter.drop_table("lake.phys.t", cascade=True)
+    adapter.drop_view("lake.virt.v", cascade=True)
+    # schema cascade is supported by DuckLake and must be preserved
+    adapter.drop_schema("lake.virt", cascade=True)
+
+    adapter.fetchone = lambda *_args, **_kwargs: ("duckdb",)  # type: ignore
+    adapter.drop_table("native.phys.t", cascade=True)
+
+    assert to_sql_calls(adapter) == [
+        'DROP TABLE IF EXISTS "lake"."phys"."t"',
+        'DROP VIEW IF EXISTS "lake"."virt"."v"',
+        'DROP SCHEMA IF EXISTS "lake"."virt" CASCADE',
+        'DROP TABLE IF EXISTS "native"."phys"."t" CASCADE',
+    ]

@@ -315,16 +315,23 @@ def _parse_with(self: Parser, skip_with_token: bool = False) -> t.Optional[exp.E
 
 
 def _parse_join(
-    self: Parser, skip_join_token: bool = False, parse_bracket: bool = False
+    self: Parser,
+    skip_join_token: bool = False,
+    parse_bracket: bool = False,
+    alias_tokens: t.Optional[t.Collection[TokenType]] = None,
 ) -> t.Optional[exp.Expr]:
     index = self._index
     method, side, kind = self._parse_join_parts()
     macro = _parse_matching_macro(self, "JOIN")
     if not macro:
         self._retreat(index)
-        return self.__parse_join(skip_join_token=skip_join_token, parse_bracket=parse_bracket)  # type: ignore
+        return self.__parse_join(  # type: ignore
+            skip_join_token=skip_join_token,
+            parse_bracket=parse_bracket,
+            alias_tokens=alias_tokens,
+        )
 
-    join = self.__parse_join(skip_join_token=True)  # type: ignore
+    join = self.__parse_join(skip_join_token=True, alias_tokens=alias_tokens)  # type: ignore
     if method:
         join.set("method", method.text)
     if side:
@@ -356,14 +363,17 @@ def _parse_select(
     consume_pipe: bool = True,
     from_: t.Optional[exp.From] = None,
 ) -> t.Optional[exp.Expr]:
-    select = self.__parse_select(  # type: ignore
+    parse_select = self.__parse_select  # type: ignore
+    kwargs: t.Dict[str, t.Any] = dict(
         nested=nested,
         table=table,
         parse_subquery_alias=parse_subquery_alias,
         parse_set_operation=parse_set_operation,
         consume_pipe=consume_pipe,
-        from_=from_,
     )
+    if "from_" in parse_select.__code__.co_varnames:
+        kwargs["from_"] = from_
+    select = parse_select(**kwargs)
 
     if (
         not select
@@ -404,13 +414,21 @@ def _parse_having(self: Parser, skip_having_token: bool = False) -> t.Optional[e
 
 
 def _parse_order(
-    self: Parser, this: t.Optional[exp.Expr] = None, skip_order_token: bool = False
+    self: Parser,
+    this: t.Optional[exp.Expr] = None,
+    skip_order_token: bool = False,
+    allow_all: bool = True,
 ) -> t.Optional[exp.Expr]:
     macro = _parse_matching_macro(self, "ORDER_BY")
+    parse_order = self.__parse_order  # type: ignore
+    kwargs: t.Dict[str, t.Any] = dict(skip_order_token=skip_order_token)
+    if "allow_all" in parse_order.__code__.co_varnames:
+        kwargs["allow_all"] = allow_all
     if not macro:
-        return self.__parse_order(this, skip_order_token=skip_order_token)  # type: ignore
+        return parse_order(this, **kwargs)
 
-    macro.this.append("expressions", self.__parse_order(this, skip_order_token=True))  # type: ignore
+    kwargs["skip_order_token"] = True
+    macro.this.append("expressions", parse_order(this, **kwargs))
     return macro
 
 
@@ -497,6 +515,37 @@ def _parse_types(
     return parsed_type
 
 
+def _parse_snowflake_stage_path(self: Parser, token: t.Any) -> exp.Expr:
+    # SQLGlot 30.34 tokenizes Snowflake `@name` as STAGE_PATH.
+    text: str = token.text
+    name = text[1:] if text.startswith(SQLMESH_MACRO_PREFIX) else ""
+    if name and name.isidentifier():
+        upper_name = name.upper()
+        if self._curr and self._curr.token_type == TokenType.L_PAREN:
+            no_paren_parser = self.NO_PAREN_FUNCTION_PARSERS.get(upper_name)
+            if no_paren_parser is not None:
+                result = no_paren_parser(self)
+                if isinstance(result, exp.Anonymous):
+                    return self.expression(MacroFunc(this=result))
+                if isinstance(result, exp.Func):
+                    anon = self.expression(
+                        exp.Anonymous(
+                            this=upper_name,
+                            expressions=list(result.args.values()),
+                        )
+                    )
+                    return self.expression(MacroFunc(this=anon))
+                return result  # type: ignore[return-value]
+            self._advance()
+            args = self._parse_csv(lambda: self._parse_lambda())
+            field = self.expression(exp.Anonymous(this=name, expressions=args))
+            result = self.expression(MacroFunc(this=field))
+            self._match(TokenType.R_PAREN, expression=result)
+            return self._parse_window(result)  # type: ignore[return-value]
+        return self.expression(MacroVar(this=name))
+    return self.expression(exp.var(text), token)
+
+
 # Only needed for Snowflake: its "staged file" syntax (@<path>) clashes with our macro
 # var syntax. By converting the Var representation to a MacroVar, we should be able to
 # handle both use cases: if there's no value in the MacroEvaluator's context for that
@@ -541,6 +590,25 @@ def _parse_table_parts(
             )
         ):
             self._retreat(index)
+            # SQLGlot 30.34 tokenizes `@identifier` as STAGE_PATH; the base parser skips it.
+            _stage_path = getattr(TokenType, "STAGE_PATH", None)
+            if (
+                _stage_path is not None
+                and self._curr is not None
+                and self._curr.token_type == _stage_path
+                and self._curr.text.startswith(SQLMESH_MACRO_PREFIX)
+                and "/" not in self._curr.text
+            ):
+                stage_text = self._curr.text
+                self._advance()
+                macro_name = stage_text[1:].upper()
+                if self._curr and self._curr.token_type == TokenType.L_PAREN:
+                    args = self._parse_wrapped_csv(self._parse_conjunction)
+                    field = self.expression(exp.Anonymous(this=macro_name, expressions=args))
+                    return self.expression(MacroFunc(this=field))  # type: ignore[return-value]
+                return self.expression(  # type: ignore[return-value]
+                    exp.Table(this=MacroVar(this=stage_text[1:]))
+                )
             return Parser._parse_table_parts(
                 self, schema=schema, is_db_reference=is_db_reference, fast=fast
             )  # type: ignore[return-value]
@@ -569,13 +637,38 @@ def _parse_alter_table_alter(self: Parser) -> t.Optional[exp.Expr]:
     return alter_column
 
 
+# Snowflake session parameter names in ALTER SESSION SET / UNSET (e.g. TIMEZONE or QUERY_TAG) are
+# keywords, not identifiers, so Snowflake rejects them when quoted: ALTER SESSION SET "TIMEZONE" = 'UTC'
+# is a syntax error. sqlglot parses them as identifiers, which means they get normalized and quoted
+# along with the rest of the statement, so we turn them into vars instead. Vars are also left out of
+# case normalization, so a parameter written as query_tag stays lowercase; Snowflake treats parameter
+# names case-insensitively, so this is intentional.
+# The parsing bug is in sqlglot itself (https://github.com/tobymao/sqlglot/issues/9336). Remove this
+# override once the sqlglot version SQLMesh pins includes the fix.
+def _parse_alter_session(self: Snowflake.Parser) -> exp.AlterSession:
+    alter_session = self.__parse_alter_session()  # type: ignore
+
+    for item in alter_session.expressions:
+        name = item.this.this if isinstance(item.this, exp.EQ) else item.this
+        if isinstance(name, exp.Column) and not name.table:
+            name = name.this
+        if isinstance(name, exp.Identifier) and not name.quoted:
+            name.replace(exp.var(name.name))
+
+    return alter_session
+
+
 def altercolumn_sql(self: Generator, expression: exp.AlterColumn) -> str:
     sql = self._altercolumn_sql(expression)  # type: ignore
 
     # sqlglot's generator returns as soon as it renders the type, so the nullability parsed
     # above has to be appended here
     allow_null = expression.args.get("allow_null")
-    if expression.args.get("dtype") and allow_null is not None:
+    if (
+        expression.args.get("dtype")
+        and allow_null is not None
+        and not hasattr(self, "_alter_column_null_constraint_sql")
+    ):
         sql = f"{sql} NULL" if allow_null else f"{sql} NOT NULL"
 
     return sql
@@ -734,15 +827,198 @@ PARSERS = {
 }
 
 
+_SQLMESH_META_DIALECT = "sqlmesh_meta_dialect"
+
+
+def _holds_expression(annotation: t.Any, _visited: t.Optional[t.FrozenSet[t.Any]] = None) -> bool:
+    """Whether a declared field type bottoms out in a SQLGlot expression.
+
+    Covers List[exp.Expr], Optional[Dict[str, exp.DataType]], Optional[exp.Tuple], the
+    nested Tuple[str, Dict[str, exp.Expr]] shape used by audits/signals, and nested
+    Pydantic models that themselves wrap an expression field, such as `TimeColumn`
+    (IncrementalByTimeRangeKind.time_column).
+
+    Stops at `_ModelKind` subclasses without recursing into their fields: a `kind`
+    property's own nested properties are independently dialect-tagged via the
+    `ModelKind` expression node's own meta when `_props_sql` recurses into them, so
+    treating the `kind` field itself as "holds an expression" -- true only because some
+    other member of the `ModelKind` union has an expression field, e.g.
+    `IncrementalByTimeRangeKind.time_column` -- would route its entire subtree,
+    including scalar sibling properties like `forward_only`, through a dialect-specific
+    generator and transpile them when they shouldn't be (tsql booleans becoming
+    `(1 = 1)`, which silently reparses as `False`).
+    """
+    from sqlmesh.core.model.kind import _ModelKind
+
+    if isinstance(annotation, type):
+        if issubclass(annotation, exp.Expr):
+            return True
+        if issubclass(annotation, _ModelKind):
+            return False
+        visited = _visited or frozenset()
+        if annotation in visited:
+            return False
+        if hasattr(annotation, "model_fields"):
+            visited = visited | {annotation}
+            return any(
+                _holds_expression(field.annotation, visited)
+                for field in annotation.model_fields.values()
+            )
+        return False
+    return any(_holds_expression(arg, _visited) for arg in t.get_args(annotation))
+
+
+@functools.lru_cache(maxsize=1)
+def _meta_render_policy() -> t.Dict[str, bool]:
+    """Map header property name -> whether its value is warehouse SQL.
+
+    Derived from the field declarations themselves, so it stays correct as properties
+    are added: expression-typed values (columns, audits, physical_properties, ...) are
+    the user's warehouse SQL and must render in the model's dialect, while scalar-typed
+    values (allow_partials, description, kind, ...) are SQLMesh's own semantics and must
+    stay dialect-agnostic -- transpiling those is what corrupts `allow_partials TRUE`
+    into tsql's unparseable `(1 = 1)`.
+    """
+    import inspect
+
+    from sqlmesh.core.audit.definition import ModelAudit
+    from sqlmesh.core.metric.definition import MetricMeta
+    from sqlmesh.core.model import kind as kind_module
+    from sqlmesh.core.model.meta import ModelMeta
+
+    sources: t.List[t.Any] = [ModelMeta, ModelAudit, MetricMeta]
+    sources.extend(
+        obj
+        for name, obj in vars(kind_module).items()
+        if inspect.isclass(obj) and hasattr(obj, "model_fields") and name.endswith("Kind")
+    )
+
+    policy: t.Dict[str, bool] = {}
+    for source in sources:
+        for name, field in source.model_fields.items():
+            policy.setdefault((field.alias or name).lower(), _holds_expression(field.annotation))
+
+    # `ModelMeta._pre_root_validator` (sqlmesh/core/model/meta.py) renames these two
+    # user-facing property names to their target field before Pydantic validation, so
+    # they never surface as a `Field(alias=...)` for the reflection above to find. Give
+    # each the render policy of the field it is renamed to.
+    pre_validator_aliases = {
+        "grain": "grains",
+        "table_properties": "physical_properties",
+    }
+    for alias, target in pre_validator_aliases.items():
+        if target in policy:
+            policy[alias] = policy[target]
+
+    return policy
+
+
+@functools.lru_cache(maxsize=None)
+def _dialect_renders_array_as_brackets(dialect_name: t.Optional[str]) -> bool:
+    """Whether `dialect_name`'s own generator spells an array literal as `[a, b]`.
+
+    Checked by actually rendering a sample `exp.Array` with that dialect, rather than
+    inspecting `Dialect.ARRAY_SIZE_NAME` or similar generator flags, because the
+    generator is the single source of truth for what a dialect's array syntax looks
+    like and there is no single shared flag for it across dialects. This also covers
+    dialects (tsql, sqlite, tableau, exasol, fabric) that reuse `[`/`]` for identifier
+    quoting and therefore render arrays as `ARRAY(...)` instead: rewriting their
+    `tags`/`ignored_rules` value to `[a, b]` would not be an array literal in their
+    grammar at all, so it silently reparses as one bracket-quoted identifier and
+    corrupts the value. An unrecognized dialect name renders with the generic
+    generator, which itself does not use brackets, so it falls back to `False`.
+    """
+    try:
+        sample = exp.Array(expressions=[exp.Literal.string("x")])
+        return sample.sql(dialect=dialect_name).startswith("[")
+    except Exception:
+        return False
+
+
 def _props_sql(self: Generator, expressions: t.List[exp.Expr]) -> str:
     props = []
     size = len(expressions)
 
     for i, prop in enumerate(expressions):
+        parent = prop.parent
+        meta_dialect = parent.meta.get(_SQLMESH_META_DIALECT) if parent else None
+
+        def render_with_model_dialect(node: exp.Expr, **overrides: t.Any) -> str:
+            opts: t.Dict[str, t.Any] = {
+                "dialect": meta_dialect,
+                "pretty": self.pretty,
+                "identify": self.identify,
+                "normalize": self.normalize,
+                "pad": self.pad,
+                "indent": self._indent,
+                "normalize_functions": self.normalize_functions,
+                "leading_comma": self.leading_comma,
+                "max_text_width": self.max_text_width,
+                "comments": self.comments,
+            }
+            opts.update(overrides)
+
+            # Keep boolean literals anywhere in the value (audit args, physical_properties,
+            # merge_filter, ...) as `TRUE`/`FALSE`: tsql would otherwise emit `(1 = 1)`,
+            # which reformats differently on the next pass. The value is transpiled with
+            # the model dialect anyway when it is used, e.g. in the rendered audit query.
+            def keep_boolean_literal(n: exp.Expr) -> exp.Expr:
+                if not isinstance(n, exp.Boolean):
+                    return n
+                literal = exp.var("TRUE" if n.this else "FALSE")
+                literal.comments = n.comments
+                return literal
+
+            return node.transform(keep_boolean_literal).sql(**opts)
+
         if isinstance(prop, MacroFunc):
-            sql = self.indent(self.sql(prop, comment=False))
+            # A macro in property position wraps user-authored arguments, so it carries
+            # warehouse SQL the same way `columns` or `audits` do. Clear the outer node's
+            # own comments (not `.this`'s, which `_macro_func_sql` already attaches)
+            # before rendering with the model dialect, mirroring what `comment=False`
+            # does for the non-dialect path below -- passing `comments=False` here
+            # instead would build a fresh Generator with comments globally disabled,
+            # silently dropping every comment in the subtree rather than just the
+            # redundant outer one.
+            if meta_dialect:
+                prop_for_render = prop.copy()
+                prop_for_render.comments = None
+                sql = self.indent(render_with_model_dialect(prop_for_render))
+            else:
+                sql = self.indent(self.sql(prop, comment=False))
         else:
-            sql = self.indent(f"{prop.name} {self.sql(prop, 'value')}")
+            value = prop.args.get("value")
+
+            if (
+                meta_dialect
+                and isinstance(value, exp.Expr)
+                and _meta_render_policy().get(prop.name.lower())
+            ):
+                value_sql = render_with_model_dialect(value)
+            elif (
+                meta_dialect
+                and isinstance(value, exp.Array)
+                and _dialect_renders_array_as_brackets(meta_dialect)
+            ):
+                # Dialect-agnostic properties (e.g. `tags`, `ignored_rules`) that hold a
+                # list still go through the base (dialect=None) generator, which renders
+                # an `exp.Array` as `ARRAY(...)`. On BigQuery `ARRAY(` is parsed as a
+                # subquery constructor, so a multi-element `ARRAY('a', 'b')` fails to
+                # reparse ("Required keyword: 'value' missing for Property"). Render it
+                # as a bracketed list literal instead -- but only for dialects that
+                # actually spell arrays that way; dialects that reuse `[`/`]` for
+                # identifier quoting (tsql, sqlite, ...) keep the generic `ARRAY(...)`
+                # form, which they parse back correctly. The elements themselves stay on
+                # the dialect-agnostic path (`self.expressions`, not
+                # `render_with_model_dialect`): these are SQLMesh's own scalar values
+                # (tag/rule name strings), not user warehouse SQL, so they must not be
+                # transpiled with the model dialect (e.g. tsql boolean literals turning
+                # into `(1 = 1)`).
+                value_sql = f"[{self.expressions(value, flat=True)}]"
+            else:
+                value_sql = self.sql(prop, "value")
+
+            sql = self.indent(f"{prop.name} {value_sql}")
 
         if i < size - 1:
             sql += ","
@@ -800,8 +1076,14 @@ def _whens_sql(self: Generator, expression: exp.Whens) -> str:
     return self.wrap(self.expressions(expression, sep=" ", indent=False))
 
 
-def _parse_interval_span(self: Parser, this: exp.Expr) -> exp.Interval:
-    interval = self.__parse_interval_span(this)  # type: ignore
+def _parse_interval_span(
+    self: Parser, this: exp.Expr, parse_function_unit: bool = True
+) -> exp.Interval:
+    parse_interval_span = self.__parse_interval_span  # type: ignore
+    if "parse_function_unit" in parse_interval_span.__code__.co_varnames:
+        interval = parse_interval_span(this, parse_function_unit=parse_function_unit)
+    else:
+        interval = parse_interval_span(this)
     # Without this, @unit in `INTERVAL @value @unit` is misread as an alias.
     if not interval.args.get("unit") and self._match(TokenType.PARAMETER):
         macro = _parse_macro(self)
@@ -853,11 +1135,29 @@ def format_model_expressions(
     Returns:
         A string representing the formatted model.
     """
+
+    def tag_meta_dialect(expression: exp.Expr) -> exp.Expr:
+        """Record the model dialect on meta nodes so `_props_sql` can render the
+        warehouse-SQL properties (columns, audits, physical_properties, ...) with it
+        while the SQLMesh-owned ones stay dialect-agnostic. Tags nested ModelKind
+        nodes too, since kinds carry expression properties of their own such as
+        `time_data_type` and `unique_key`."""
+        if not dialect or not is_meta_expression(expression):
+            return expression
+
+        expression = expression.copy()
+        for node in expression.find_all(Model, Audit, Metric, ModelKind):
+            node.meta[_SQLMESH_META_DIALECT] = dialect
+        expression.meta[_SQLMESH_META_DIALECT] = dialect
+        return expression
+
     if len(expressions) == 1 and is_meta_expression(expressions[0]):
         # Meta expressions (MODEL/AUDIT/METRIC) are SQLMesh DDL, not standard SQL,
         # so they must never be transpiled to the target dialect (e.g. tsql would
         # rewrite a boolean property like `allow_partials TRUE` to `(1 = 1)`).
-        return expressions[0].sql(
+        # Individual properties whose values *are* warehouse SQL still render with
+        # the model dialect -- see `_props_sql` / `_meta_render_policy`.
+        return tag_meta_dialect(expressions[0]).sql(
             pretty=True, dialect=None, normalize_functions=normalize_functions
         )
 
@@ -893,7 +1193,7 @@ def format_model_expressions(
     return ";\n\n".join(
         # Meta expressions (MODEL/AUDIT/METRIC) are SQLMesh DDL and must stay
         # dialect-agnostic; only the actual query/statement expressions transpile.
-        expression.sql(
+        tag_meta_dialect(expression).sql(
             pretty=True,
             dialect=None if is_meta_expression(expression) else dialect,
             normalize_functions=normalize_functions,
@@ -923,7 +1223,14 @@ def text_diff(
     return "\n".join(unified_diff(a_sql, b_sql))
 
 
-WS_OR_COMMENT = r"(?:\s|--[^\n]*\n|/\*.*?\*/)"
+# Each '*/' closes exactly one '/*', so a run of comments matches in exactly one way. A lazy
+# '/\*.*?\*/' under DOTALL can stretch across several comments, and a failed search then
+# backtracks through every grouping of them. SQLGlot reads block comments as nested, so this
+# matches nesting up to three levels deep; a regex cannot match arbitrary depth.
+BLOCK_COMMENT = r"/\*(?:[^*]|\*(?!/))*\*/"
+for _ in range(2):
+    BLOCK_COMMENT = rf"/\*(?:[^*/]|\*(?!/)|/(?!\*)|{BLOCK_COMMENT})*\*/"
+WS_OR_COMMENT = rf"(?:\s|--[^\n]*\n|{BLOCK_COMMENT})"
 HEADER = r"\b(?:model|audit)\b(?=\s*\()"
 KEY_BOUNDARY = r"(?:\(|,)"  # key is preceded by either '(' or ','
 DIALECT_VALUE = r"['\"]?(?P<dialect>[a-z][a-z0-9]*)['\"]?"
@@ -1229,11 +1536,48 @@ def extend_sqlglot() -> None:
     _override(Parser, _parse_interval_span)
     _override(Parser, _warn_unsupported)
     _override(Snowflake.Parser, _parse_table_parts)
+    _override(Snowflake.Parser, _parse_alter_session)
     _override(TSQL.Parser, _parse_alter_table_alter)
     _override(TSQL.Generator, altercolumn_sql)
 
     # DuckDB's prefix absolute power operator `@` clashes with the macro syntax
     DuckDB.Parser.NO_PAREN_FUNCTION_PARSERS.pop("@", None)
+
+    # SQLGlot 30.34 tokenizes `@` as AT_SIGN (absolute value); `@name` is still a macro.
+    _at_sign_type = getattr(TokenType, "AT_SIGN", None)
+    if _at_sign_type is not None:
+        for _parser in parsers:
+            if _at_sign_type in _parser.UNARY_PARSERS:
+                _original_at_sign = _parser.UNARY_PARSERS[_at_sign_type]
+
+                def _make_macro_or_abs_parser(
+                    _orig: t.Callable,
+                ) -> t.Callable:
+                    def _parse_at_sign_or_macro(self: Parser) -> t.Optional[exp.Expr]:
+                        if self._curr and self._curr.token_type == TokenType.VAR:
+                            result = _parse_macro(self)
+                            if result is not None:
+                                return result
+                        return _orig(self)
+
+                    return _parse_at_sign_or_macro
+
+                _parser.UNARY_PARSERS = {
+                    **_parser.UNARY_PARSERS,
+                    _at_sign_type: _make_macro_or_abs_parser(_original_at_sign),
+                }
+
+    _stage_path_type = getattr(TokenType, "STAGE_PATH", None)
+    if _stage_path_type is not None and _stage_path_type in Snowflake.Parser.PRIMARY_PARSERS:
+        for _parser in parsers:
+            if issubclass(_parser, Snowflake.Parser):
+                _parser.PRIMARY_PARSERS = {
+                    **_parser.PRIMARY_PARSERS,
+                    _stage_path_type: _parse_snowflake_stage_path,
+                }
+
+    # SQLGlot 30.17 stopped marking DuckDB divisions as safe; keep a / b.
+    DuckDB.SAFE_DIVISION = True
 
 
 def select_from_values(
@@ -1597,6 +1941,16 @@ def extract_function_calls(func_calls: t.Any, allow_tuples: bool = False) -> t.A
 
 def is_meta_expression(v: t.Any) -> bool:
     return isinstance(v, (Audit, Metric, Model))
+
+
+# SQLGlot 30.18 renamed Drop's object argument from `this` to `tables`.
+_DROP_USES_TABLES: bool = "tables" in exp.Drop.arg_types
+
+
+def make_drop_exp(obj: exp.Expression, **kwargs: t.Any) -> exp.Drop:
+    if _DROP_USES_TABLES:
+        return exp.Drop(tables=[obj], **kwargs)
+    return exp.Drop(this=obj, **kwargs)
 
 
 def replace_merge_table_aliases(expression: exp.Expr, dialect: t.Optional[str] = None) -> exp.Expr:
