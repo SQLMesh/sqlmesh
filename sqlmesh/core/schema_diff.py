@@ -409,9 +409,16 @@ class SchemaDiffer(PydanticModel):
         return False
 
     def _resolve_type_synonym(self, type: exp.DataType) -> exp.DataType:
-        if type.expressions:
+        synonym = self.type_synonyms.get(type.this)
+        if synonym is None:
             return type
-        return self.type_synonyms.get(type.this, type)
+        resolved = synonym.copy()
+        if type.expressions and not synonym.expressions:
+            resolved.set(
+                "expressions",
+                [expression.copy() for expression in type.expressions],
+            )
+        return resolved
 
     def _is_same_type(self, current_type: exp.DataType, new_type: exp.DataType) -> bool:
         if current_type == new_type:
@@ -629,7 +636,8 @@ class SchemaDiffer(PydanticModel):
     ) -> t.List[TableAlterColumnOperation]:
         # We don't copy on purpose here because current_type may need to be mutated inside
         # _get_operations (struct.expressions.pop and struct.expressions.insert)
-        current_type = exp.DataType.build(current_type, copy=False)
+        current_type = self._resolve_type_synonym(exp.DataType.build(current_type, copy=False))
+        new_type = self._resolve_type_synonym(new_type)
         if not self.nested_support.is_none:
             if new_type.this == current_type.this == exp.DataType.Type.STRUCT:
                 if self.nested_support.is_ignore:
@@ -673,8 +681,10 @@ class SchemaDiffer(PydanticModel):
         if self._is_compatible_type(current_type, new_type):
             if ignore_additive:
                 return []
+            resolved_kwarg = new_kwarg.copy()
+            resolved_kwarg.set("kind", new_type.copy())
             struct.expressions.pop(pos)
-            struct.expressions.insert(pos, new_kwarg)
+            struct.expressions.insert(pos, resolved_kwarg)
             return [
                 TableAlterChangeColumnTypeOperation(
                     target_table=exp.to_table(table_name),
