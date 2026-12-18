@@ -46,7 +46,10 @@ from sqlmesh.utils.concurrency import concurrent_apply_to_dag, NodeExecutionFail
 from sqlmesh.utils.dag import DAG
 from sqlmesh.utils.date import (
     TimeLike,
+    TEMPORAL_TZ_TYPES,
     now_timestamp,
+    make_exclusive,
+    to_datetime,
     validate_date_range,
 )
 from sqlmesh.utils.errors import (
@@ -205,6 +208,7 @@ class Scheduler:
         allow_destructive_snapshots: t.Optional[t.Set[str]] = None,
         allow_additive_snapshots: t.Optional[t.Set[str]] = None,
         target_table_exists: t.Optional[bool] = None,
+        invalidate_refresh: bool = False,
         **kwargs: t.Any,
     ) -> t.List[AuditResult]:
         """Evaluate a snapshot and add the processed interval to the state sync.
@@ -230,6 +234,62 @@ class Scheduler:
         snapshots = parent_snapshots_by_name(snapshot, self.snapshots)
 
         is_deployable = deployability_index.is_deployable(snapshot)
+        use_half_open_time_bounds = False
+
+        if (
+            invalidate_refresh
+            and snapshot.is_incremental_by_time_range
+            and self.state_sync.supports_refresh_invalidation is True
+        ):
+            adapter = self.snapshot_evaluator.get_adapter(snapshot.model.gateway)
+            table_name = snapshot.table_name(is_deployable)
+            uses_wap = (
+                target_table_exists
+                and adapter.wap_enabled
+                and (snapshot.model.wap_supported or adapter.wap_supported(table_name))
+            )
+            if not uses_wap and adapter.requires_refresh_invalidation(table_name):
+                interval = snapshot.inclusive_exclusive(start, end, strict=False, expand=False)
+                if tuple(map(to_datetime, interval)) != (to_datetime(start), make_exclusive(end)):
+                    raise SQLMeshError(
+                        "Refresh invalidation requires aligned model interval bounds"
+                    )
+                columns = (
+                    adapter.columns(table_name)
+                    if target_table_exists
+                    or (target_table_exists is None and adapter.table_exists(table_name))
+                    else snapshot.model.columns_to_types_or_raise
+                )
+                _validate_refresh_time_column(snapshot, interval, columns, adapter.dialect)
+                model = snapshot.model
+                formatter_columns = columns
+                # Annotated models can supply the DELETE formatter's type even
+                # when the physical table has a different type.
+                if (
+                    model.annotated
+                    and not model.on_destructive_change.is_ignore
+                    and not model.on_additive_change.is_ignore
+                ):
+                    formatter_columns = model.columns_to_types_or_raise
+                    _validate_refresh_time_column(
+                        snapshot, interval, formatter_columns, adapter.dialect
+                    )
+                assert model.time_column
+                column = model.time_column.column.name
+                # Mixed zoned/unzoned comparisons can shift DELETE bounds through
+                # the warehouse session timezone, including DATE and formatted values.
+                if columns[column].is_type(*TEMPORAL_TZ_TYPES) != formatter_columns[column].is_type(
+                    *TEMPORAL_TZ_TYPES
+                ):
+                    raise SQLMeshError(
+                        "Refresh invalidation requires matching physical and formatter timezone semantics"
+                    )
+                self.state_sync.invalidate_interval_for_refresh(
+                    snapshot,
+                    interval,
+                    is_dev=not is_deployable,
+                )
+                use_half_open_time_bounds = True
 
         wap_id = self.snapshot_evaluator.evaluate(
             snapshot,
@@ -242,6 +302,7 @@ class Scheduler:
             deployability_index=deployability_index,
             batch_index=batch_index,
             target_table_exists=target_table_exists,
+            use_half_open_time_bounds=use_half_open_time_bounds,
             **kwargs,
         )
         audit_results = self._audit_snapshot(
@@ -441,6 +502,7 @@ class Scheduler:
         audit_only: bool = False,
         auto_restatement_triggers: t.Dict[SnapshotId, t.List[SnapshotId]] = {},
         is_restatement: bool = False,
+        invalidate_refresh: bool = False,
     ) -> t.Tuple[t.List[NodeExecutionFailedError[SchedulingUnit]], t.List[SchedulingUnit]]:
         """Runs precomputed batches of missing intervals.
 
@@ -586,6 +648,7 @@ class Scheduler:
                                 allow_destructive_snapshots=allow_destructive_snapshots,
                                 allow_additive_snapshots=allow_additive_snapshots,
                                 target_table_exists=target_table_exists,
+                                invalidate_refresh=invalidate_refresh,
                                 selected_models=selected_models,
                             )
 
@@ -906,6 +969,7 @@ class Scheduler:
             run_environment_statements=run_environment_statements,
             audit_only=audit_only,
             auto_restatement_triggers=auto_restatement_triggers,
+            invalidate_refresh=True,
             selected_models={
                 s.node.dbt_unique_id for s in merged_intervals if s.node.dbt_unique_id
             },
@@ -1223,3 +1287,90 @@ def _expand_range_as_interval(
 ) -> t.List[Interval]:
     values = expand_range(start_ts, end_ts, interval_unit)
     return [(values[i], values[i + 1]) for i in range(len(values) - 1)]
+
+
+def _validate_refresh_time_column(
+    snapshot: Snapshot, interval: Interval, columns: t.Dict[str, exp.DataType], dialect: str
+) -> None:
+    """Require lossless destructive bounds for this protected refresh.
+
+    DATE and ordered date formats are safe only at their own precision. Reject
+    unproven formats instead of shrinking the warehouse request or its invalidation.
+    """
+    model = snapshot.model
+    assert model.time_column
+    data_type = columns.get(model.time_column.column.name)
+    if data_type is None:
+        raise SQLMeshError("Refresh invalidation cannot establish the time column type")
+    if data_type.is_type(exp.DataType.Type.DATE, exp.DataType.Type.DATE32):
+        time_format = "%Y-%m-%d"
+    elif data_type.is_type(
+        exp.DataType.Type.TIMESTAMP,
+        exp.DataType.Type.TIMESTAMPNTZ,
+        exp.DataType.Type.TIMESTAMPTZ,
+        exp.DataType.Type.DATETIME,
+        exp.DataType.Type.DATETIME2,
+        exp.DataType.Type.TIMESTAMP_S,
+        exp.DataType.Type.TIMESTAMP_MS,
+        exp.DataType.Type.TIMESTAMP_NS,
+    ):
+        # The adapter uses half-open bounds. Both must survive the physical and
+        # formatter casts exactly, including at reduced timestamp precision.
+        precision = {
+            exp.DataType.Type.TIMESTAMP_S: 0,
+            exp.DataType.Type.TIMESTAMP_MS: 3,
+            exp.DataType.Type.TIMESTAMP_NS: 9,
+        }.get(data_type.this)
+        if data_type.expressions:
+            if len(data_type.expressions) != 1 or not data_type.expressions[0].this.is_int:
+                raise SQLMeshError("Refresh invalidation cannot establish timestamp precision")
+            precision = int(data_type.expressions[0].this.this)
+            if precision < 0:
+                raise SQLMeshError("Refresh invalidation cannot establish timestamp precision")
+        if precision is None and not (
+            dialect in {"duckdb", "postgres", "risingwave"}
+            or (
+                dialect in {"tsql", "fabric"}
+                and data_type.is_type(
+                    exp.DataType.Type.TIMESTAMP,
+                    exp.DataType.Type.TIMESTAMPNTZ,
+                    exp.DataType.Type.DATETIME2,
+                )
+            )
+        ):
+            raise SQLMeshError("Refresh invalidation cannot establish default timestamp precision")
+        if precision is not None and precision < 6:
+            for bound in interval:
+                if to_datetime(bound).microsecond % (10 ** (6 - precision)):
+                    raise SQLMeshError(
+                        "Refresh invalidation bounds exceed the time column precision"
+                    )
+        return
+    elif data_type.is_type(*exp.DataType.TEXT_TYPES, *exp.DataType.INTEGER_TYPES):
+        time_format = model.time_column.format or ""
+        supported = {
+            "%Y-%m-%d",
+            "%Y%m%d",
+            "%Y%m%d%H",
+            "%Y%m%d%H%M",
+            "%Y%m%d%H%M%S",
+            "%Y-%m-%d %H",
+            "%Y-%m-%d %H:%M",
+            "%Y-%m-%d %H:%M:%S",
+            "%Y-%m-%d %H:%M:%S.%f",
+        }
+        if time_format not in supported or (
+            data_type.is_type(*exp.DataType.INTEGER_TYPES)
+            and time_format not in {"%Y%m%d", "%Y%m%d%H", "%Y%m%d%H%M", "%Y%m%d%H%M%S"}
+        ):
+            raise SQLMeshError(
+                "Refresh invalidation requires an ordered, supported time column format"
+            )
+    else:
+        raise SQLMeshError("Refresh invalidation cannot establish the time column precision")
+    for bound in interval:
+        rendered = model.convert_to_time_column(bound, columns)
+        literal = rendered.this if isinstance(rendered, exp.Cast) else rendered
+        restored = datetime.strptime(str(literal.this), time_format)
+        if restored != to_datetime(bound).replace(tzinfo=None):
+            raise SQLMeshError("Refresh invalidation bounds exceed the time column precision")

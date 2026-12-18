@@ -455,6 +455,10 @@ class AthenaEngineAdapter(PandasNativeFetchDFSupportMixin, RowDiffMixin):
             **kwargs,
         )
 
+    def requires_refresh_invalidation(self, table_name: TableName) -> bool:
+        # Hive clears partition locations and metadata under a distinct contract.
+        return self._query_table_type(exp.to_table(table_name)) == "iceberg"
+
     def _insert_overwrite_by_time_partition(
         self,
         table_name: TableName,

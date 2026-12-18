@@ -340,6 +340,22 @@ class StateReader(abc.ABC):
 class StateSync(StateReader, abc.ABC):
     """Abstract base class for snapshot and environment state management."""
 
+    @property
+    def supports_refresh_invalidation(self) -> bool:
+        """Whether ordinary refresh can commit invalidation independently."""
+        return False
+
+    def invalidate_interval_for_refresh(
+        self, snapshot: Snapshot, interval: Interval, is_dev: bool = False
+    ) -> None:
+        """Commit missing coverage before non-atomic ordinary time-range replacement.
+
+        The interval is normalized, half-open, and belongs to the actual physical
+        production or development table. Unsupported state stores must refuse
+        before warehouse mutation. This operation is distinct from restatement.
+        """
+        raise NotImplementedError("State sync does not support durable refresh invalidation")
+
     @abc.abstractmethod
     def push_snapshots(self, snapshots: t.Iterable[Snapshot]) -> None:
         """Push snapshots into the state sync.
@@ -545,6 +561,15 @@ class StateSync(StateReader, abc.ABC):
 
 
 class DelegatingStateSync(StateSync):
+    @property
+    def supports_refresh_invalidation(self) -> bool:
+        return self.state_sync.supports_refresh_invalidation
+
+    def invalidate_interval_for_refresh(
+        self, snapshot: Snapshot, interval: Interval, is_dev: bool = False
+    ) -> None:
+        self.state_sync.invalidate_interval_for_refresh(snapshot, interval, is_dev)
+
     def __init__(self, state_sync: StateSync) -> None:
         self.state_sync = state_sync
 

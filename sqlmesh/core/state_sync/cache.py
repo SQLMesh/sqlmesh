@@ -139,6 +139,16 @@ class CachingStateSync(DelegatingStateSync):
                 }
         self.state_sync.add_snapshots_intervals(snapshots_intervals)
 
+    def invalidate_interval_for_refresh(
+        self, snapshot: Snapshot, interval: Interval, is_dev: bool = False
+    ) -> None:
+        self.snapshot_cache = {
+            snapshot_id: value
+            for snapshot_id, value in self.snapshot_cache.items()
+            if snapshot_id.name != snapshot.name
+        }
+        self.state_sync.invalidate_interval_for_refresh(snapshot, interval, is_dev)
+
     def remove_intervals(
         self,
         snapshot_intervals: t.Sequence[t.Tuple[SnapshotIdAndVersionLike, Interval]],

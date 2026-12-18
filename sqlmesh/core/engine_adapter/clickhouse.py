@@ -400,6 +400,11 @@ class ClickhouseEngineAdapter(EngineAdapterWithIndexSupport, LogicalMergeMixin):
             kind="DATABASE",
         )
 
+    def requires_refresh_invalidation(self, table_name: TableName) -> bool:
+        # This adapter stages replacement data and swaps tables or partitions;
+        # its inherited strategy flag does not describe a DELETE/INSERT path.
+        return False
+
     def _insert_overwrite_by_condition(
         self,
         table_name: TableName,
