@@ -7,6 +7,7 @@ import pydantic
 from sqlmesh.utils.date import TimeLike, to_date, to_datetime
 from sqlmesh.utils.pydantic import (
     PydanticModel,
+    SQLGlotCron,
     get_concrete_types_from_typehint,
     validation_error_message,
 )
@@ -109,3 +110,23 @@ def test_validation_error_message_with_list_index_location() -> None:
     # names with an int sequence index (e.g. ("items", 0, "x")).
     message = validation_error_message(ex.value, "Invalid config:")
     assert "Invalid field 'items.0.x'" in message
+
+
+@pytest.mark.parametrize(
+    "cron",
+    ["@daily", "0 0 29 2 *", "0 0 31 4,5 *", "0 0 31 4 1", "0 * * * * 0 2025", "0 0 1 1 * 0 1970"],
+)
+def test_cron_validator_valid(cron: str) -> None:
+    class Test(PydanticModel):
+        cron: SQLGlotCron
+
+    assert Test(cron=cron).cron == cron
+
+
+@pytest.mark.parametrize("cron", ["0 0 31 4 *", "0 0 30 2 *", "0 0 30,31 2 *"])
+def test_cron_validator_never_matches(cron: str) -> None:
+    class Test(PydanticModel):
+        cron: SQLGlotCron
+
+    with pytest.raises(pydantic.ValidationError, match="It never matches a date"):
+        Test(cron=cron)
