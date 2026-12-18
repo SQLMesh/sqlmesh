@@ -580,6 +580,36 @@ def test_partitioned_by(
         ] == partition_by_output
 
 
+@pytest.mark.parametrize(
+    "dialect, partitioned_by, expected",
+    [
+        ("clickhouse", "toYYYYMM(ds)", ['toYYYYMM("ds")']),
+        ("clickhouse", "(toYYYYMM(ds), id)", ['toYYYYMM("ds")', '"id"']),
+        ("bigquery", "DATE_TRUNC(ds, MONTH)", ["DATE_TRUNC(`ds`, MONTH)"]),
+    ],
+)
+def test_partitioned_by_with_equals_sign(dialect, partitioned_by, expected):
+    # `partitioned_by = expr` must behave like `partitioned_by expr`, including after
+    # the model is serialized to and deserialized from state.
+    expressions = d.parse(
+        f"""
+        MODEL (
+            name db.table,
+            dialect {dialect},
+            kind INCREMENTAL_BY_TIME_RANGE (time_column ds),
+            partitioned_by = {partitioned_by},
+        );
+
+        SELECT 1 AS id, CURRENT_DATE AS ds
+        """
+    )
+    model = load_sql_based_model(expressions, dialect=dialect)
+    assert [e.sql(dialect=dialect) for e in model.partitioned_by] == expected
+
+    deserialized = SqlModel.parse_raw(model.json())
+    assert [e.sql(dialect=dialect) for e in deserialized.partitioned_by] == expected
+
+
 def test_opt_out_of_time_column_in_partitioned_by():
     expressions = d.parse(
         """
