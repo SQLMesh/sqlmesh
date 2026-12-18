@@ -939,6 +939,32 @@ def test_plan_nonbreaking_noautocategorization(runner, tmp_path):
     assert_backfill_success(result)
 
 
+def test_plan_forward_only_noautocategorization_noprompts(runner, tmp_path):
+    create_example_project(tmp_path)
+    init_prod_and_backfill(runner, tmp_path)
+
+    update_incremental_model(tmp_path)
+
+    # Input: `2` to classify change as non-breaking, `y` to apply
+    result = runner.invoke(
+        cli,
+        [
+            "--log-file-dir",
+            tmp_path,
+            "--paths",
+            tmp_path,
+            "plan",
+            "--forward-only",
+            "--no-auto-categorization",
+            "--no-prompts",
+        ],
+        input="2\ny\n",
+    )
+    assert result.exit_code == 0
+    assert "Enter the effective date" not in result.output
+    assert_virtual_layer_updated(result)
+
+
 def test_plan_nonbreaking_nodiff(runner, tmp_path):
     create_example_project(tmp_path)
     init_prod_and_backfill(runner, tmp_path)

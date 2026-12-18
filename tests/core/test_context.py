@@ -19,7 +19,7 @@ from sqlglot.errors import SchemaError
 import sqlmesh.core.constants
 from sqlmesh.cli.project_init import init_example_project
 from sqlmesh.core.audit import StandaloneAudit
-from sqlmesh.core.console import TerminalConsole
+from sqlmesh.core.console import NotebookMagicConsole, TerminalConsole
 from sqlmesh.core import dialect as d, constants as c
 from sqlmesh.core.config import (
     load_configs,
@@ -4135,19 +4135,76 @@ def test_prompt_if_uncategorized_snapshot(mocker: MockerFixture, tmp_path: Path)
         query_=ParsableSql(sql=new_incremental_model_query.sql(dialect=incremental_model.dialect)),
     )
 
-    mock_console = mocker.Mock()
-    spy_plan = mocker.spy(mock_console, "plan")
-    context.console = mock_console
+    console = TerminalConsole()
+    prompt_category = mocker.patch.object(console, "_get_snapshot_change_category")
+    prompt = mocker.patch.object(console, "_prompt")
+    mocker.patch.object(console, "_confirm", return_value=False)
+    context.console = console
 
     context.plan()
 
-    calls = spy_plan.mock_calls
-    assert len(calls) == 1
-
-    # Show that the presence of uncategorized snapshots forces no_prompts to
-    # False instead of respecting the default plan config value, which is True
-    assert calls[0].kwargs["no_prompts"] == False
+    # Show that the category of an uncategorized snapshot is prompted for even
+    # though the default plan config value of no_prompts is True, and that the
+    # other prompts remain disabled
     assert context.config.plan.no_prompts == True
+    assert prompt_category.call_count == 1
+    assert prompt_category.call_args.args[0].name == incremental_model.fqn
+    prompt.assert_not_called()
+
+
+def test_notebook_category_change_respects_no_prompts(
+    mocker: MockerFixture, tmp_path: Path
+) -> None:
+    import ipywidgets as widgets
+
+    init_example_project(tmp_path, engine_type="duckdb")
+
+    config = Config(
+        model_defaults=ModelDefaultsConfig(dialect="duckdb"),
+        plan=PlanConfig(
+            auto_categorize_changes=CategorizerConfig(
+                external=AutoCategorizationMode.OFF,
+                python=AutoCategorizationMode.OFF,
+                sql=AutoCategorizationMode.OFF,
+                seed=AutoCategorizationMode.OFF,
+            ),
+        ),
+    )
+    context = Context(paths=tmp_path, config=config)
+    context.plan(no_prompts=True, auto_apply=True)
+
+    incremental_model = context.get_model("sqlmesh_example.incremental_model")
+    incremental_model_query = incremental_model.render_query()
+    new_incremental_model_query = t.cast(exp.Select, incremental_model_query).select("1 AS z")
+    context.upsert_model(
+        "sqlmesh_example.incremental_model",
+        query_=ParsableSql(sql=new_incremental_model_query.sql(dialect=incremental_model.dialect)),
+    )
+
+    display = mocker.Mock()
+    console = NotebookMagicConsole(display=display)
+    mocker.patch.object(console, "_confirm", return_value=False)
+    show_options = mocker.spy(console, "_show_options_after_categorization")
+    context.console = console
+
+    context.plan()
+
+    assert show_options.call_count == 1
+    assert show_options.call_args.kwargs["no_prompts"] == True
+
+    radios = [
+        call.args[0]
+        for call in display.call_args_list
+        if call.args and isinstance(call.args[0], widgets.RadioButtons)
+    ]
+    assert len(radios) == 1
+
+    # Choosing another category redraws the options, which shouldn't bring
+    # the disabled prompts back
+    radios[0].index = 1
+
+    assert show_options.call_count == 2
+    assert show_options.call_args.kwargs["no_prompts"] == True
 
 
 def test_plan_skip_tests_and_test_changed_only(sushi_context: Context) -> None:
