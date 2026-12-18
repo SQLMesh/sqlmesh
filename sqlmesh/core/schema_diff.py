@@ -359,6 +359,9 @@ class SchemaDiffer(PydanticModel):
             concludes the change is compatible and won't result in data loss. If this flag is set to True, it will
             flag these data type changes as destructive. This was added for dbt adapter support and likely shouldn't
             be set outside of that context.
+        precision_increase_requires_same_scale: Whether precision increases must keep the scale unchanged.
+            For example, Snowflake allows increasing NUMBER precision but does not allow changing its scale.
+            Defaults to False so other engines keep their existing behavior.
     """
 
     support_positional_add: bool = False
@@ -369,6 +372,7 @@ class SchemaDiffer(PydanticModel):
         default_factory=dict, alias="coerceable_types"
     )
     precision_increase_allowed_types: t.Optional[t.Set[exp.DType]] = None
+    precision_increase_requires_same_scale: bool = False
     support_coercing_compatible_types: bool = False
     drop_cascade: bool = False
     parameterized_type_defaults: t.Dict[exp.DType, t.List[t.Tuple[t.Union[int, float], ...]]] = {}
@@ -409,9 +413,16 @@ class SchemaDiffer(PydanticModel):
         return False
 
     def _resolve_type_synonym(self, type: exp.DataType) -> exp.DataType:
-        if type.expressions:
+        synonym = self.type_synonyms.get(type.this)
+        if synonym is None:
             return type
-        return self.type_synonyms.get(type.this, type)
+        resolved = synonym.copy()
+        if type.expressions and not synonym.expressions:
+            resolved.set(
+                "expressions",
+                [expression.copy() for expression in type.expressions],
+            )
+        return resolved
 
     def _is_same_type(self, current_type: exp.DataType, new_type: exp.DataType) -> bool:
         if current_type == new_type:
@@ -452,6 +463,13 @@ class SchemaDiffer(PydanticModel):
             new_params = self.get_type_parameters(new_type)
 
             if len(current_params) != len(new_params):
+                return False
+
+            if (
+                self.precision_increase_requires_same_scale
+                and len(current_params) > 1
+                and new_params[1:] != current_params[1:]
+            ):
                 return False
 
             return all(new >= current for current, new in zip(current_params, new_params))
@@ -629,7 +647,8 @@ class SchemaDiffer(PydanticModel):
     ) -> t.List[TableAlterColumnOperation]:
         # We don't copy on purpose here because current_type may need to be mutated inside
         # _get_operations (struct.expressions.pop and struct.expressions.insert)
-        current_type = exp.DataType.build(current_type, copy=False)
+        current_type = self._resolve_type_synonym(exp.DataType.build(current_type, copy=False))
+        new_type = self._resolve_type_synonym(new_type)
         if not self.nested_support.is_none:
             if new_type.this == current_type.this == exp.DataType.Type.STRUCT:
                 if self.nested_support.is_ignore:
@@ -673,8 +692,10 @@ class SchemaDiffer(PydanticModel):
         if self._is_compatible_type(current_type, new_type):
             if ignore_additive:
                 return []
+            resolved_kwarg = new_kwarg.copy()
+            resolved_kwarg.set("kind", new_type.copy())
             struct.expressions.pop(pos)
-            struct.expressions.insert(pos, new_kwarg)
+            struct.expressions.insert(pos, resolved_kwarg)
             return [
                 TableAlterChangeColumnTypeOperation(
                     target_table=exp.to_table(table_name),

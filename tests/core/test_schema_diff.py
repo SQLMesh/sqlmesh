@@ -2014,6 +2014,95 @@ def test_snowflake_string_synonyms_are_not_a_type_change(current_type: str, new_
     assert operations == []
 
 
+@pytest.mark.parametrize(
+    "current_type, new_type, expected_sql",
+    [
+        (
+            "VARCHAR(10)",
+            "STRING",
+            ["ALTER TABLE apply_to_table ALTER COLUMN name SET DATA TYPE VARCHAR"],
+        ),
+        (
+            "VARCHAR(10)",
+            "TEXT",
+            ["ALTER TABLE apply_to_table ALTER COLUMN name SET DATA TYPE VARCHAR"],
+        ),
+        ("TEXT(10)", "VARCHAR(10)", []),
+        ("STRING(10)", "VARCHAR(10)", []),
+        ("NVARCHAR(10)", "VARCHAR(10)", []),
+        (
+            "TEXT(10)",
+            "VARCHAR(20)",
+            ["ALTER TABLE apply_to_table ALTER COLUMN name SET DATA TYPE VARCHAR(20)"],
+        ),
+        (
+            "TEXT(20)",
+            "VARCHAR(10)",
+            [
+                "ALTER TABLE apply_to_table DROP COLUMN name",
+                "ALTER TABLE apply_to_table ADD name VARCHAR(10)",
+            ],
+        ),
+    ],
+)
+def test_snowflake_parameterized_string_synonyms(
+    current_type: str, new_type: str, expected_sql: t.List[str]
+):
+    differ = get_schema_differ("snowflake")
+    operations = differ.compare_columns(
+        "apply_to_table",
+        {"name": exp.DataType.build(current_type, dialect="snowflake")},
+        {"name": exp.DataType.build(new_type, dialect="snowflake")},
+    )
+    assert [op.expression.sql(dialect="snowflake") for op in operations] == expected_sql
+
+
+@pytest.mark.parametrize(
+    "current_type, new_type, expected_sql",
+    [
+        (
+            "INT",
+            "NUMBER(38, 2)",
+            [
+                "ALTER TABLE apply_to_table DROP COLUMN id",
+                "ALTER TABLE apply_to_table ADD id DECIMAL(38, 2)",
+            ],
+        ),
+        (
+            "NUMBER(38, 0)",
+            "NUMBER(38, 2)",
+            [
+                "ALTER TABLE apply_to_table DROP COLUMN id",
+                "ALTER TABLE apply_to_table ADD id DECIMAL(38, 2)",
+            ],
+        ),
+        (
+            "NUMBER(38, 2)",
+            "NUMBER(38, 0)",
+            [
+                "ALTER TABLE apply_to_table DROP COLUMN id",
+                "ALTER TABLE apply_to_table ADD id DECIMAL(38, 0)",
+            ],
+        ),
+        (
+            "NUMBER(28, 12)",
+            "NUMBER(32, 12)",
+            ["ALTER TABLE apply_to_table ALTER COLUMN id SET DATA TYPE DECIMAL(32, 12)"],
+        ),
+    ],
+)
+def test_snowflake_number_scale_changes(
+    current_type: str, new_type: str, expected_sql: t.List[str]
+):
+    differ = get_schema_differ("snowflake")
+    operations = differ.compare_columns(
+        "apply_to_table",
+        {"id": exp.DataType.build(current_type, dialect="snowflake")},
+        {"id": exp.DataType.build(new_type, dialect="snowflake")},
+    )
+    assert [op.expression.sql(dialect="snowflake") for op in operations] == expected_sql
+
+
 def test_ignore_destructive_edge_cases():
     """Test edge cases for ignore_destructive behavior."""
     schema_differ = SchemaDiffer(support_positional_add=True)
