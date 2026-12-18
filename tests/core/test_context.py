@@ -6,6 +6,7 @@ import typing as t
 import re
 from datetime import date, timedelta, datetime
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import ANY, PropertyMock, call, patch
 
 import time_machine
@@ -61,6 +62,7 @@ from sqlmesh.utils.date import (
     yesterday_ds,
 )
 from sqlmesh.utils.errors import (
+    CircuitBreakerError,
     ConfigError,
     SQLMeshError,
     LinterError,
@@ -491,6 +493,29 @@ def test_diff(sushi_context: Context, mocker: MockerFixture):
     assert mock_console.show_environment_difference_summary.called
     assert mock_console.show_model_difference_summary.called
     assert success
+
+
+def test_run_exit_on_environment_update_does_not_raise_unbound_local_error(
+    mocker: MockerFixture,
+):
+    context = Context(config=Config(), load=False, load_state=False)
+    snapshot_evaluator = mocker.Mock()
+    snapshot_evaluator.adapter.dialect = "duckdb"
+    snapshot_evaluator.set_correlation_id.return_value = snapshot_evaluator
+    context._snapshot_evaluator = snapshot_evaluator
+    context._state_sync = mocker.Mock()
+    context._state_sync.state_type.return_value = "state"
+    context._state_sync.get_environment.return_value = SimpleNamespace(
+        finalized_ts=True, plan_id="plan"
+    )
+    context._load_materializations = mocker.Mock()
+    context._run = mocker.Mock(side_effect=CircuitBreakerError)
+
+    with pytest.raises(SystemExit) as exc_info:
+        context.run("dev", exit_on_env_update=7)
+
+    assert exc_info.value.code == 7
+    context._run.assert_called_once()
 
 
 @pytest.mark.slow

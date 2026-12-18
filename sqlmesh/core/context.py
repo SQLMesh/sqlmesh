@@ -1005,7 +1005,10 @@ class GenericContext(BaseContext, t.Generic[C]):
                 )
                 raise e
 
-        if completion_status.is_success or interrupted:
+        # `interrupted` is checked first so the short-circuit avoids reading
+        # `completion_status`, which is left unset when the first iteration is
+        # interrupted by an environment update before `_run` can assign it.
+        if interrupted or completion_status.is_success:
             self.notification_target_manager.notify(
                 NotificationEvent.RUN_END, environment=environment
             )
