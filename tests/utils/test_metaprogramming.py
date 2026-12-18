@@ -654,3 +654,45 @@ def test_resolve_import_module():
         __module__ = "some.deep.internal.module"
 
     assert _resolve_import_module(_Local, "_Local") == "some.deep.internal.module"
+
+
+def test_serialize_env_builtin_and_aliased_imports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlmesh.utils.metaprogramming import import_python_file
+
+    monkeypatch.syspath_prepend(str(tmp_path))
+    module_path = tmp_path / "builtin_and_aliased_imports.py"
+    module_path.write_text(
+        """from datetime import datetime as dt
+from json import dumps as to_json
+from math import factorial as fact
+from math import sqrt
+
+APPEND = [].append
+
+
+def func():
+    return sqrt(16), fact(4), to_json([1]), dt(2024, 1, 2).year
+"""
+    )
+    module = import_python_file(module_path, tmp_path)
+
+    env: t.Dict[str, t.Tuple[t.Any, t.Optional[bool]]] = {}
+    build_env(module.func, env=env, name="func", path=tmp_path)
+    serialized_env = serialize_env(env, path=tmp_path)
+
+    # Functions implemented in C are imported like any other library function,
+    # and aliased imports keep the name the code refers to them by
+    assert {k: v.payload for k, v in serialized_env.items() if v.is_import} == {
+        "sqrt": "from math import sqrt",
+        "fact": "from math import factorial as fact",
+        "to_json": "from json import dumps as to_json",
+        "dt": "from datetime import datetime as dt",
+    }
+    assert eval("func()", prepare_env(serialized_env)) == (4.0, 24, "[1]", 2024)
+
+    # Bound methods of builtin objects can't be imported, so they're still left out
+    env = {}
+    build_env(module.APPEND, env=env, name="APPEND", path=tmp_path)
+    assert env == {}
