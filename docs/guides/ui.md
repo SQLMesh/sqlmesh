@@ -2,7 +2,7 @@
 
 !!! warning
 
-    Browser UI is deprecated. Please use the [VSCode extension](vscode.md) instead.
+    Browser UI is deprecated and will be removed in a future version.
 
 
 SQLMesh's free, open-source browser user interface (UI) makes it easy to understand, explore, and modify your SQLMesh project.
