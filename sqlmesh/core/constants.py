@@ -49,6 +49,10 @@ else:
 
 EPOCH = datetime.date(1970, 1, 1)
 
+# Internal render kwarg carrying the environment start to audits. It is consumed by the renderer to
+# build the env_start_* variables and is kept separate from user defined audit arguments.
+ENVIRONMENT_START_KWARG = "__sqlmesh_environment_start"
+
 DEFAULT_MAX_LIMIT = 1000
 """The default maximum row limit that is used when evaluating a model."""
 

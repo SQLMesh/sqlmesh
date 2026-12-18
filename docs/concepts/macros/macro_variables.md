@@ -159,3 +159,12 @@ The following variables are also available in [`before_all` and `after_all` stat
 * @this_env - A string value containing the name of the current [environment](../environments.md).
 * @schemas - A list of the schema names of the [virtual layer](../../concepts/glossary.md#virtual-layer) of the current environment.
 * @views - A list of the view names of the [virtual layer](../../concepts/glossary.md#virtual-layer) of the current environment.
+
+#### Audit variables
+
+The following variables are available in [audits](../audits.md), which makes it possible to write audits that are aware of the environment they run in, e.g., a completeness audit that only compares the data since the start of a partially backfilled development environment.
+
+* @this_env - A string value containing the name of the current [environment](../environments.md).
+* `@env_start_<suffix>` - The start of the current environment, available with the same suffixes as the [temporal variables](#temporal-variables), e.g., `@env_start_ds` or `@env_start_millis`. It is the environment's `start_at`: the start date provided to the plan or, if none was provided, the earliest interval start of the environment's models. Later plans can change it (e.g., a plan without `--start` resets it).
+
+Outside of a plan or run, such as when the project is loaded or when using `Context.audit()` / `sqlmesh audit`, `@this_env` is `prod` and `@env_start_*` is the epoch (`1970-01-01`). In Python macros they are available as `evaluator.this_env` and `evaluator.env_start_dt` (a `datetime`, audits only). These variables are provided at runtime, so using them does not change a model's fingerprint.

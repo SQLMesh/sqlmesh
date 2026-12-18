@@ -19,7 +19,7 @@ import pandas as pd  # noqa: TID253
 import pytest
 from pytest_mock.plugin import MockerFixture
 from sqlglot import exp, maybe_parse, parse_one
-from sqlglot.dialects.dialect import DialectType
+from sqlglot.dialects.dialect import Dialect, DialectType
 from sqlglot.helper import ensure_list
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 
@@ -238,9 +238,21 @@ def rescope_global_macros(request):
 
 @pytest.fixture(scope="module", autouse=True)
 def rescope_global_models(request):
-    existing_registry = model.get_registry().copy()
+    # get_registry() already returns a UniqueKeyDict copy; .copy() would degrade it to a plain dict
+    existing_registry = model.get_registry()
     yield
     model.set_registry(existing_registry)
+
+
+@pytest.fixture(scope="function", autouse=True)
+def restore_dialect_normalization_strategies():
+    # Contexts created with e.g. `dialect="duckdb,normalization_strategy=lowercase"` mutate the
+    # dialect class globally, which would leak into whichever test runs next on the same worker
+    original = {cls: cls.NORMALIZATION_STRATEGY for cls in Dialect.classes.values()}
+    yield
+    for cls, strategy in original.items():
+        if cls.NORMALIZATION_STRATEGY != strategy:
+            cls.NORMALIZATION_STRATEGY = strategy
 
 
 @pytest.fixture(scope="function", autouse=True)

@@ -24,6 +24,7 @@ from sqlmesh.core.model import (
     create_sql_model,
     load_sql_based_model,
 )
+from sqlmesh.core.model.definition import SqlModel
 from sqlmesh.utils.errors import AuditConfigError
 from sqlmesh.utils.jinja import JinjaMacroRegistry, MacroExtractor
 from sqlmesh.utils.metaprogramming import Executable
@@ -1613,3 +1614,78 @@ def test_load_standalone_audit_with_quoted_jinja_macro_arg():
     audit = load_audit(expressions, path="/path/to/audit", dialect="duckdb")
     assert isinstance(audit, StandaloneAudit)
     assert audit.name == "my_quoted_jinja_audit"
+
+
+@pytest.mark.parametrize("uses_env_variables", [False, True])
+@pytest.mark.parametrize("standalone", [False, True])
+def test_audit_default_named_environment_start_is_preserved(standalone, uses_env_variables):
+    extra = " AND @this_env <> 'x' AND @env_start_ds <> 'y'" if uses_env_variables else ""
+    audit = load_audit(
+        parse(
+            f"""
+            AUDIT (
+                name my_audit,
+                {"standalone true," if standalone else ""}
+                defaults (environment_start = '2024-01-01')
+            );
+
+            SELECT * FROM {"db.tbl" if standalone else "@this_model"}
+            WHERE ds >= @environment_start{extra}
+            """
+        ),
+        path="/path/to/audit",
+        dialect="duckdb",
+    )
+    model = SqlModel(
+        name="db.tbl",
+        query=parse_one("SELECT 1 AS id, '2024-01-01' AS ds"),
+        audit_definitions={} if standalone else {audit.name: audit},
+    )
+
+    queries = [audit.render_audit_query()] if standalone else [model.render_audit_query(audit)]
+    # An argument supplied at the use site (a render kwarg) overrides the default, as before
+    queries.append(
+        audit.render_audit_query(environment_start=exp.Literal.string("2025-02-02"))
+        if standalone
+        else model.render_audit_query(audit, environment_start=exp.Literal.string("2025-02-02"))
+    )
+    assert "\"ds\" >= '2024-01-01'" in queries[0].sql("duckdb")
+    assert "\"ds\" >= '2025-02-02'" in queries[1].sql("duckdb")
+    if uses_env_variables:
+        assert "'prod' <> 'x'" in queries[0].sql("duckdb")
+        assert "'1970-01-01' <> 'y'" in queries[0].sql("duckdb")
+
+
+@pytest.mark.parametrize("standalone", [False, True])
+def test_audit_default_named_this_env_is_not_overwritten_by_fallback(standalone):
+    audit = load_audit(
+        parse(
+            f"""
+            AUDIT (
+                name my_audit,
+                {"standalone true," if standalone else ""}
+                defaults (this_env = 'mine')
+            );
+
+            SELECT * FROM {"db.tbl" if standalone else "@this_model"} WHERE @this_env = 'never'
+            """
+        ),
+        path="/path/to/audit",
+        dialect="duckdb",
+    )
+    model = SqlModel(
+        name="db.tbl",
+        query=parse_one("SELECT 1 AS id"),
+        audit_definitions={} if standalone else {audit.name: audit},
+    )
+
+    query = audit.render_audit_query() if standalone else model.render_audit_query(audit)
+    assert "'mine' = 'never'" in query.sql("duckdb")
+
+    # The value provided by the scheduler still wins over the default
+    query = (
+        audit.render_audit_query(this_env="dev_x")
+        if standalone
+        else model.render_audit_query(audit, this_env="dev_x")
+    )
+    assert "'dev_x' = 'never'" in query.sql("duckdb")
