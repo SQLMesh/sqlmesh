@@ -262,11 +262,3 @@
 
 ??? question "How do I run an append only model in SQLMesh?"
     SQLMesh does not support append-only models as implemented in dbt. You can achieve a similar outcome by defining a time column and using an [incremental by time range](../concepts/models/model_kinds.md#incremental_by_time_range) model or specifying a unique key and using an [incremental by unique key](../concepts/models/model_kinds.md#incremental_by_unique_key) model.
-
-## Company
-
-??? question "How does Tobiko Data make money?"
-
-    - Enterprise Github Actions CI/CD App (in development)
-        - Advanced version of [open source CI/CD bot](../integrations/github.md)
-    - Providing hands-on support for companies' SQLMesh projects
