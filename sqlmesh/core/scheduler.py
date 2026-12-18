@@ -185,6 +185,7 @@ class Scheduler:
             ignore_cron=ignore_cron,
             end_bounded=end_bounded,
         )
+
         # Filtering snapshots after computing missing intervals because we need all snapshots in order
         # to correctly infer start dates.
         if selected_snapshots is not None:
@@ -851,16 +852,17 @@ class Scheduler:
         else:
             environment_naming_info = environment
 
+        self.state_sync.refresh_snapshot_intervals(self.snapshots.values())
+
         deployability_index = deployability_index or (
             DeployabilityIndex.create(self.snapshots.values(), start=start)
             if environment_naming_info.name != c.PROD
             else DeployabilityIndex.all_deployable()
         )
-        execution_time = execution_time or now_timestamp()
 
-        self.state_sync.refresh_snapshot_intervals(self.snapshots.values())
         for s_id, interval in (remove_intervals or {}).items():
             self.snapshots[s_id].remove_interval(interval)
+        execution_time = execution_time or now_timestamp()
 
         all_auto_restatement_triggers: t.Dict[SnapshotId, t.List[SnapshotId]] = {}
         if auto_restatement_enabled:
@@ -1083,7 +1085,9 @@ def merged_missing_intervals(
     restatements = restatements or {}
     validate_date_range(start, end)
 
-    return compute_interval_params(
+    deployability_index = deployability_index or DeployabilityIndex.all_deployable()
+
+    snapshots_to_intervals = compute_interval_params(
         snapshots,
         start=start or earliest_start_date(snapshots),
         end=end or now_timestamp(),
@@ -1095,6 +1099,15 @@ def merged_missing_intervals(
         ignore_cron=ignore_cron,
         end_bounded=end_bounded,
     )
+
+    if snapshots:
+        snapshots_to_intervals = {
+            snapshot: interval
+            for snapshot, interval in snapshots_to_intervals.items()
+            if deployability_index.is_eligible_for_physical_layer(snapshot)
+        }
+
+    return snapshots_to_intervals
 
 
 def compute_interval_params(

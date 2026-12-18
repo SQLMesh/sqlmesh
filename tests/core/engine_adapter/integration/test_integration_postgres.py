@@ -1210,7 +1210,7 @@ def test_grants_plan_scd_type_2_with_vde_dev_only(
         assert roles["etl_user"]["username"] in prod_grants.get("INSERT", [])
 
         # Dev
-        context.plan("dev", auto_apply=True, no_prompts=True, include_unmodified=True)
+        dev_plan = context.plan("dev", auto_apply=True, no_prompts=True, include_unmodified=True)
         dev_view = f"test_schema__dev.{model_name}"
         dev_grants = engine_adapter._get_current_grants_config(
             exp.to_table(dev_view, dialect=engine_adapter.dialect)
@@ -1220,10 +1220,14 @@ def test_grants_plan_scd_type_2_with_vde_dev_only(
 
         snapshot = context.get_snapshot(f"test_schema.{model_name}")
         assert snapshot
-        fingerprint_version = snapshot.fingerprint.to_version()
-        dev_physical_table_name = (
-            f"sqlmesh__test_schema.test_schema__{model_name}__{fingerprint_version}__dev"
-        )
+
+        if dev_plan.deployability_index.is_eligible_for_physical_layer(snapshot):
+            fingerprint_version = snapshot.fingerprint.to_version()
+            dev_physical_table_name = (
+                f"sqlmesh__test_schema.test_schema__{model_name}__{fingerprint_version}__dev"
+            )
+        else:
+            dev_physical_table_name = prod_table
 
         dev_physical_grants = engine_adapter._get_current_grants_config(
             exp.to_table(dev_physical_table_name, dialect=engine_adapter.dialect)
