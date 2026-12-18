@@ -359,6 +359,9 @@ class SchemaDiffer(PydanticModel):
             concludes the change is compatible and won't result in data loss. If this flag is set to True, it will
             flag these data type changes as destructive. This was added for dbt adapter support and likely shouldn't
             be set outside of that context.
+        precision_increase_requires_same_scale: Whether precision increases must keep the scale unchanged.
+            For example, Snowflake allows increasing NUMBER precision but does not allow changing its scale.
+            Defaults to False so other engines keep their existing behavior.
     """
 
     support_positional_add: bool = False
@@ -369,6 +372,7 @@ class SchemaDiffer(PydanticModel):
         default_factory=dict, alias="coerceable_types"
     )
     precision_increase_allowed_types: t.Optional[t.Set[exp.DType]] = None
+    precision_increase_requires_same_scale: bool = False
     support_coercing_compatible_types: bool = False
     drop_cascade: bool = False
     parameterized_type_defaults: t.Dict[exp.DType, t.List[t.Tuple[t.Union[int, float], ...]]] = {}
@@ -459,6 +463,13 @@ class SchemaDiffer(PydanticModel):
             new_params = self.get_type_parameters(new_type)
 
             if len(current_params) != len(new_params):
+                return False
+
+            if (
+                self.precision_increase_requires_same_scale
+                and len(current_params) > 1
+                and new_params[1:] != current_params[1:]
+            ):
                 return False
 
             return all(new >= current for current, new in zip(current_params, new_params))

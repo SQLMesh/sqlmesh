@@ -83,6 +83,8 @@ class SnowflakeEngineAdapter(
             exp.DataType.build("TIMESTAMP_NTZ", dialect=DIALECT).this: [(9,)],
             exp.DataType.build("TIMESTAMP_TZ", dialect=DIALECT).this: [(9,)],
         },
+        # Snowflake allows increasing NUMBER precision but does not allow changing its scale
+        "precision_increase_requires_same_scale": True,
         # INT, INTEGER, BIGINT, SMALLINT, TINYINT and BYTEINT are all NUMBER(38, 0) in Snowflake (INTEGER and BYTEINT
         # parse to INT): https://docs.snowflake.com/en/sql-reference/data-types-numeric#int-integer-bigint-smallint-tinyint-byteint
         "type_synonyms": {
