@@ -39,6 +39,7 @@ from sqlmesh.core.snapshot.definition import (
     Interval,
     expand_range,
     parent_snapshots_by_name,
+    start_date,
 )
 from sqlmesh.core.state_sync import StateSync
 from sqlmesh.utils import CompletionStatus
@@ -47,6 +48,7 @@ from sqlmesh.utils.dag import DAG
 from sqlmesh.utils.date import (
     TimeLike,
     now_timestamp,
+    to_timestamp,
     validate_date_range,
 )
 from sqlmesh.utils.errors import (
@@ -343,6 +345,7 @@ class Scheduler:
         environment_naming_info: EnvironmentNamingInfo,
         dag: t.Optional[DAG[SnapshotId]] = None,
         is_restatement: bool = False,
+        first_cron_pending: t.Optional[t.Dict[SnapshotId, Intervals]] = None,
     ) -> t.Dict[Snapshot, Intervals]:
         dag = dag or snapshots_to_dag(merged_intervals)
 
@@ -358,12 +361,18 @@ class Scheduler:
             for snapshot, intervals in merged_intervals.items()
         }
         snapshot_batches: t.Dict[Snapshot, Intervals] = {}
-        all_unready_intervals: t.Dict[str, set[Interval]] = {}
+        all_unready_intervals: t.Dict[SnapshotId, set[Interval]] = {}
+        first_cron_pending = first_cron_pending or {}
+        parents_by_snapshot_id = dag.graph
         for snapshot_id in dag:
+            unready = set(first_cron_pending.get(snapshot_id, []))
+            for parent_id in parents_by_snapshot_id[snapshot_id]:
+                unready.update(all_unready_intervals.get(parent_id, set()))
             if snapshot_id not in snapshot_intervals:
+                all_unready_intervals[snapshot_id] = unready
                 continue
             snapshot, intervals = snapshot_intervals[snapshot_id]
-            unready = set(intervals)
+            pending_signal_intervals = set(intervals)
 
             from sqlmesh.core.context import ExecutionContext
 
@@ -393,13 +402,8 @@ class Scheduler:
                 context,
                 environment_naming_info,
             )
-            unready -= set(intervals)
-
-            for parent in snapshot.parents:
-                if parent.name in all_unready_intervals:
-                    unready.update(all_unready_intervals[parent.name])
-
-            all_unready_intervals[snapshot.name] = unready
+            unready.update(pending_signal_intervals - set(intervals))
+            all_unready_intervals[snapshot_id] = unready
 
             batches = []
             batch_size = snapshot.node.batch_size
@@ -423,6 +427,55 @@ class Scheduler:
 
         return snapshot_batches
 
+    def _first_cron_pending_intervals(
+        self,
+        dag: DAG[SnapshotId],
+        merged_intervals: SnapshotToIntervals,
+        deployability_index: DeployabilityIndex,
+        execution_time: TimeLike,
+    ) -> t.Dict[SnapshotId, Intervals]:
+        batch_bounds = [intervals for intervals in merged_intervals.values() if intervals]
+        if not batch_bounds:
+            return {}
+
+        start = min(intervals[0][0] for intervals in batch_bounds)
+        end = max(intervals[-1][1] for intervals in batch_bounds)
+        starts: t.Dict[str, datetime] = {}
+        pending = {}
+        for snapshot_id in dag:
+            snapshot = self.snapshots.get(snapshot_id)
+            if snapshot is None or not snapshot.evaluatable or not snapshot.is_materialized:
+                continue
+            stored_intervals = (
+                snapshot.intervals
+                if deployability_index.is_representative(snapshot)
+                else snapshot.dev_intervals
+            )
+            if stored_intervals or snapshot in merged_intervals:
+                continue
+            cutoff = snapshot.node.cron_floor(execution_time)
+            if not snapshot.allow_partials:
+                cutoff = snapshot.node.interval_unit.cron_floor(cutoff)
+            cron_cutoff = to_timestamp(cutoff)
+            if cron_cutoff >= end:
+                continue
+            first_start = to_timestamp(
+                start_date(snapshot, self.snapshots, cache=starts, relative_to=end)
+            )
+            pending_start = max(start, first_start, cron_cutoff)
+            if pending_start < end:
+                intervals = snapshot.missing_intervals(
+                    pending_start,
+                    end,
+                    execution_time=execution_time,
+                    deployability_index=deployability_index,
+                    ignore_cron=True,
+                    end_bounded=True,
+                )
+                if intervals:
+                    pending[snapshot_id] = intervals
+        return pending
+
     def run_merged_intervals(
         self,
         *,
@@ -441,6 +494,7 @@ class Scheduler:
         audit_only: bool = False,
         auto_restatement_triggers: t.Dict[SnapshotId, t.List[SnapshotId]] = {},
         is_restatement: bool = False,
+        ignore_cron: bool = False,
     ) -> t.Tuple[t.List[NodeExecutionFailedError[SchedulingUnit]], t.List[SchedulingUnit]]:
         """Runs precomputed batches of missing intervals.
 
@@ -474,12 +528,22 @@ class Scheduler:
             selected_snapshot_ids_set = {s.snapshot_id for s in selected_snapshots}
             snapshot_dag = full_dag.subdag(*selected_snapshot_ids_set)
 
+            # Table creation can run before a model's first cron tick, but its downstream
+            # intervals must wait for the data, including across promotion phases.
+            first_cron_pending = (
+                self._first_cron_pending_intervals(
+                    snapshot_dag, merged_intervals, deployability_index, execution_time
+                )
+                if not audit_only and not ignore_cron
+                else None
+            )
             batched_intervals = self.batch_intervals(
                 merged_intervals,
                 deployability_index,
                 environment_naming_info,
                 dag=snapshot_dag,
                 is_restatement=is_restatement,
+                first_cron_pending=first_cron_pending,
             )
             self.console.start_evaluation_progress(
                 batched_intervals,
@@ -505,12 +569,14 @@ class Scheduler:
                     selected_models=selected_models,
                 )
 
-            # We only need to create physical tables if the snapshot is not representative or if it
-            # needs backfill
+            # A deployable snapshot that has never run can need a table even if its first
+            # interval isn't ready. The evaluator checks whether the table already exists.
             snapshots_to_create_candidates = [
                 s
                 for s in selected_snapshots
-                if not deployability_index.is_representative(s) or s in batched_intervals
+                if not deployability_index.is_representative(s)
+                or s in batched_intervals
+                or (not s.intervals and deployability_index.is_deployable(s))
             ]
             snapshots_to_create = {
                 s.snapshot_id
@@ -905,6 +971,7 @@ class Scheduler:
             end=end,
             run_environment_statements=run_environment_statements,
             audit_only=audit_only,
+            ignore_cron=ignore_cron,
             auto_restatement_triggers=auto_restatement_triggers,
             selected_models={
                 s.node.dbt_unique_id for s in merged_intervals if s.node.dbt_unique_id
