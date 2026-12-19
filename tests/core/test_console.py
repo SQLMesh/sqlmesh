@@ -364,12 +364,23 @@ def test_markdown_console_error_block():
     assert console.consume_captured_errors() == ""
 
 
-def _make_evaluation_console(width: int = 200, force_terminal: bool = True) -> tuple:
-    """Return (buf, TerminalConsole) backed by a no-color in-memory console."""
+def _make_evaluation_console(
+    width: int = 200, force_terminal: bool = True, force_jupyter: bool = False
+) -> tuple:
+    """Return (buf, TerminalConsole) backed by a no-color in-memory console.
+
+    Rich does not write to buf in Jupyter mode, so a Jupyter console records its output instead.
+    """
     buf = io.StringIO()
     # Rich otherwise ignores width for TERM=dumb when height is unspecified.
     rich = RichConsole(
-        file=buf, force_terminal=force_terminal, no_color=True, width=width, height=25
+        file=buf,
+        force_terminal=force_terminal,
+        force_jupyter=force_jupyter,
+        record=force_jupyter,
+        no_color=True,
+        width=width,
+        height=25,
     )
     return buf, TerminalConsole(console=rich)
 
@@ -379,10 +390,23 @@ def _readable_lines(buf: io.StringIO) -> list:
     return [line for line in strip_ansi_codes(buf.getvalue()).splitlines() if line.strip()]
 
 
-@pytest.mark.parametrize("force_terminal", [True, False])
-def test_snapshot_evaluation_running_row(make_snapshot, monkeypatch, force_terminal: bool):
-    """Interactive terminals show live progress, while captured logs get a running row."""
+@pytest.mark.parametrize(
+    "force_terminal, force_jupyter",
+    [
+        pytest.param(True, False, id="terminal"),
+        pytest.param(False, True, id="jupyter"),
+        pytest.param(False, False, id="captured"),
+    ],
+)
+def test_snapshot_evaluation_running_row(
+    make_snapshot, monkeypatch, force_terminal: bool, force_jupyter: bool
+):
+    """Terminals and Jupyter show live progress, while captured logs get a running row."""
     monkeypatch.setenv("TERM", "xterm")
+    if force_jupyter:
+        # Outside a kernel, IPython's display() falls back to print(), which recurses into
+        # Live's stdout proxy. The recorded output is still captured before display() runs.
+        monkeypatch.setattr("rich.jupyter.display", lambda segments, text: None)
     model = SqlModel(
         name="silver.model4",
         kind=IncrementalByTimeRangeKind(time_column=TimeColumn(column="ts")),
@@ -397,7 +421,13 @@ def test_snapshot_evaluation_running_row(make_snapshot, monkeypatch, force_termi
     env_info = EnvironmentNamingInfo()
     batched_intervals = {snapshot: [interval]}
 
-    buf, tc = _make_evaluation_console(force_terminal=force_terminal)
+    buf, tc = _make_evaluation_console(force_terminal=force_terminal, force_jupyter=force_jupyter)
+    has_live_progress = force_terminal or force_jupyter
+
+    def output_lines() -> list:
+        text = tc.console.export_text(clear=False) if force_jupyter else buf.getvalue()
+        return [line for line in strip_ansi_codes(text).splitlines() if line.strip()]
+
     tc.start_evaluation_progress(batched_intervals, env_info, default_catalog=None)
 
     tc.start_snapshot_evaluation_progress(snapshot)
@@ -405,16 +435,16 @@ def test_snapshot_evaluation_running_row(make_snapshot, monkeypatch, force_termi
 
     assert tc.evaluation_progress_live is not None
     tc.evaluation_progress_live.refresh()
-    active_lines = _readable_lines(buf)
+    active_lines = output_lines()
 
     # Completion row with fixed 1234 ms => "1.23s"
     tc.update_snapshot_evaluation_progress(snapshot, interval, 0, 1234, 0, 0)
     tc.stop_evaluation_progress(success=False)
 
-    lines = _readable_lines(buf)
+    lines = output_lines()
 
     running_lines = [ln for ln in lines if ln.rstrip().endswith("Running")]
-    assert len(running_lines) == (0 if force_terminal else 1)
+    assert len(running_lines) == (0 if has_live_progress else 1)
     if force_terminal:
         assert any("silver.model4" in line for line in active_lines)
 

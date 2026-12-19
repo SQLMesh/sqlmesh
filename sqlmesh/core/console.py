@@ -1183,8 +1183,11 @@ class TerminalConsole(Console):
     def start_snapshot_evaluation_batch(
         self, snapshot: Snapshot, interval: Interval, batch_idx: int
     ) -> None:
-        """Print a durable running row for non-terminal output."""
-        if not self.console.is_terminal:
+        """Print a durable running row when no live progress bars are shown.
+
+        Rich draws live progress bars in terminals and in Jupyter, so the row is skipped there.
+        """
+        if not (self.console.is_terminal or self.console.is_jupyter):
             self._print_evaluation_row(snapshot, interval, batch_idx, "Running", soft_wrap=True)
 
     def update_snapshot_evaluation_progress(
