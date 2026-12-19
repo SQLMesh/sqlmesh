@@ -175,7 +175,7 @@ MODEL (
 SELECT
   user_id,
   event_date,
-  SUM(amount) AS total_amount
+  SUM(event_count) AS total_events
 FROM analytics.daily_events
 GROUP BY user_id, event_date;
 ```
