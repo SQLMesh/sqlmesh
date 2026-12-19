@@ -50,6 +50,7 @@ _MV_REFRESH_RE = re.compile(
 )
 _MV_BUILD_MODES = {"IMMEDIATE", "DEFERRED"}
 _MV_REFRESH_MODES = {"AUTO", "COMPLETE"}
+_MV_REFRESH_SCHEDULE_UNITS = {"SECOND", "MINUTE", "HOUR", "DAY", "WEEK", "MONTH", "YEAR"}
 _TABLE_ONLY_KEY_PROPERTIES = ("unique_key", "duplicate_key", "primary_key", "aggregate_key")
 
 # sqlglot's Doris tokenizer does not recognize these UDTs inside nested types
@@ -1075,6 +1076,11 @@ class DorisEngineAdapter(MySQLEngineAdapter):
                 f"Invalid Doris materialized view refresh schedule interval {every_num}; must be positive."
             )
         unit = match.group(4).upper()
+        if unit not in _MV_REFRESH_SCHEDULE_UNITS:
+            raise SQLMeshError(
+                f"Unsupported Doris materialized view refresh schedule unit: {unit!r}. "
+                f"Expected one of {sorted(_MV_REFRESH_SCHEDULE_UNITS)}."
+            )
         starts = match.group(5)
         return exp.RefreshTriggerProperty(
             method=exp.var(method),
@@ -1094,12 +1100,26 @@ class DorisEngineAdapter(MySQLEngineAdapter):
                 )
             value = value.expressions[0]
         if isinstance(value, exp.Literal) and value.is_string:
-            return parse_one(value.this, dialect=self.dialect)
-        if isinstance(value, str):
-            return parse_one(value, dialect=self.dialect)
-        if isinstance(value, exp.Expr):
-            return value
-        raise SQLMeshError(f"Unsupported Doris materialized view `partition_by` value: {value!r}.")
+            parsed: exp.Expr = parse_one(value.this, dialect=self.dialect)
+        elif isinstance(value, str):
+            parsed = parse_one(value, dialect=self.dialect)
+        elif isinstance(value, exp.Expr):
+            parsed = value
+        else:
+            raise SQLMeshError(
+                f"Unsupported Doris materialized view `partition_by` value: {value!r}."
+            )
+        while isinstance(parsed, exp.Paren):
+            parsed = parsed.this
+        if isinstance(parsed, (exp.Column, exp.TimestampTrunc, exp.DateTrunc)) or (
+            isinstance(parsed, exp.Anonymous) and parsed.name.upper() == "DATE_TRUNC"
+        ):
+            return parsed
+        raise SQLMeshError(
+            f"Unsupported Doris materialized view `partition_by` expression: "
+            f"{parsed.sql(dialect=self.dialect)}. "
+            "Expected a single column or `date_trunc(...)` expression."
+        )
 
     @staticmethod
     def _extract_mv_property_text(value: t.Any, prop_name: str) -> str:
@@ -1154,9 +1174,13 @@ class DorisEngineAdapter(MySQLEngineAdapter):
         )
         db_literal = exp.Literal.string(self._resolve_mv_database(table)).sql(dialect=self.dialect)
         mv_literal = exp.Literal.string(table.name).sql(dialect=self.dialect)
+        where_clause = f"WHERE MvDatabaseName = {db_literal} AND MvName = {mv_literal}"
+        if previous_task_id is not None:
+            prev_literal = exp.Literal.string(previous_task_id).sql(dialect=self.dialect)
+            where_clause += f" AND TaskId != {prev_literal}"
         status_sql = (
             f'SELECT TaskId, Status, ErrorMsg FROM tasks("type"="mv") '
-            f"WHERE MvDatabaseName = {db_literal} AND MvName = {mv_literal} "
+            f"{where_clause} "
             "ORDER BY CreateTime DESC LIMIT 1"
         )
         deadline = time.monotonic() + timeout

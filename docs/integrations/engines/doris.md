@@ -146,7 +146,7 @@ Configure asynchronous materialized view options in `physical_properties` (and o
 
 - **Deferred builds and manual refreshes:** Use `build = 'DEFERRED'` if you want DDL creation without waiting for initial population, then run `REFRESH MATERIALIZED VIEW <mv> AUTO|COMPLETE` or `adapter.refresh_materialized_view(...)`. Note that models with `audits` generally expect `build = 'IMMEDIATE'` so audit queries evaluate against populated rows.
 - **Internal catalog requirement:** Apache Doris only allows creating asynchronous materialized views in the `internal` catalog (their `SELECT` queries may still reference external catalogs).
-- **Non-destructive runs:** Routine `sqlmesh run` evaluations do not drop or recreate existing Doris materialized views (`RECREATE_MATERIALIZED_VIEW_ON_EVALUATION = False`); recreation only happens when a model version changes or a rebuild is explicitly forced.
+- **Non-destructive runs:** Routine `sqlmesh run` evaluations do not drop, recreate, or trigger `REFRESH MATERIALIZED VIEW` on existing Doris materialized views (`RECREATE_MATERIALIZED_VIEW_ON_EVALUATION = False`, matching StarRocks); recreation only happens when a model version changes or a rebuild is explicitly forced. Models needing automatic freshness should configure `refresh = 'AUTO ON COMMIT'` (internal OLAP base tables) or `refresh = 'AUTO ON SCHEDULE EVERY <n> <unit>'`. With the default `AUTO ON MANUAL`, run an explicit `REFRESH MATERIALIZED VIEW <mv> AUTO|COMPLETE` (or `adapter.refresh_materialized_view(...)`) when upstream data changes.
 
 ### Example: Materialized View Model
 

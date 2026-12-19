@@ -1169,6 +1169,32 @@ def test_create_materialized_view_validation_before_drop(
             view_properties={"partition_by": exp.column("ds")},
         )
 
+    with pytest.raises(SQLMeshError, match="refresh schedule unit"):
+        adapter.create_view(
+            "db.bad_mv",
+            query,
+            materialized=True,
+            replace=True,
+            view_properties={"refresh": exp.Literal.string("AUTO ON SCHEDULE EVERY 1 BANANA")},
+        )
+
+    for bad_partition_kwargs in (
+        {"view_properties": {"partition_by": parse_one("ABS(ds)")}},
+        {"view_properties": {"partition_by": exp.Literal.string("ABS(ds)")}},
+        {"materialized_properties": {"partitioned_by": [parse_one("ABS(ds)")]}},
+    ):
+        with pytest.raises(
+            SQLMeshError,
+            match="Unsupported Doris materialized view `partition_by` expression",
+        ):
+            adapter.create_view(
+                "db.bad_mv",
+                query,
+                materialized=True,
+                replace=True,
+                **bad_partition_kwargs,
+            )
+
     get_obj_mock.assert_not_called()
     assert to_sql_calls(adapter) == []
 
@@ -1185,7 +1211,7 @@ def test_drop_and_refresh_materialized_view_and_task_polling(
 
     adapter.cursor.fetchone.side_effect = [
         ("task-old",),
-        ("task-old", "SUCCESS", ""),
+        None,
         ("task-new", "PENDING", ""),
         ("task-new", "RUNNING", ""),
         ("task-new", "SUCCESS", ""),
@@ -1197,10 +1223,10 @@ def test_drop_and_refresh_materialized_view_and_task_polling(
         "REFRESH MATERIALIZED VIEW `db`.`my_mv` COMPLETE",
         "SELECT TaskId FROM tasks(\"type\"=\"mv\") WHERE MvDatabaseName = 'db' AND MvName = 'my_mv' ORDER BY CreateTime DESC LIMIT 1",
         "REFRESH MATERIALIZED VIEW `db`.`my_mv` AUTO",
-        "SELECT TaskId, Status, ErrorMsg FROM tasks(\"type\"=\"mv\") WHERE MvDatabaseName = 'db' AND MvName = 'my_mv' ORDER BY CreateTime DESC LIMIT 1",
-        "SELECT TaskId, Status, ErrorMsg FROM tasks(\"type\"=\"mv\") WHERE MvDatabaseName = 'db' AND MvName = 'my_mv' ORDER BY CreateTime DESC LIMIT 1",
-        "SELECT TaskId, Status, ErrorMsg FROM tasks(\"type\"=\"mv\") WHERE MvDatabaseName = 'db' AND MvName = 'my_mv' ORDER BY CreateTime DESC LIMIT 1",
-        "SELECT TaskId, Status, ErrorMsg FROM tasks(\"type\"=\"mv\") WHERE MvDatabaseName = 'db' AND MvName = 'my_mv' ORDER BY CreateTime DESC LIMIT 1",
+        "SELECT TaskId, Status, ErrorMsg FROM tasks(\"type\"=\"mv\") WHERE MvDatabaseName = 'db' AND MvName = 'my_mv' AND TaskId != 'task-old' ORDER BY CreateTime DESC LIMIT 1",
+        "SELECT TaskId, Status, ErrorMsg FROM tasks(\"type\"=\"mv\") WHERE MvDatabaseName = 'db' AND MvName = 'my_mv' AND TaskId != 'task-old' ORDER BY CreateTime DESC LIMIT 1",
+        "SELECT TaskId, Status, ErrorMsg FROM tasks(\"type\"=\"mv\") WHERE MvDatabaseName = 'db' AND MvName = 'my_mv' AND TaskId != 'task-old' ORDER BY CreateTime DESC LIMIT 1",
+        "SELECT TaskId, Status, ErrorMsg FROM tasks(\"type\"=\"mv\") WHERE MvDatabaseName = 'db' AND MvName = 'my_mv' AND TaskId != 'task-old' ORDER BY CreateTime DESC LIMIT 1",
     ]
 
     with pytest.raises(SQLMeshError, match="refresh mode"):
