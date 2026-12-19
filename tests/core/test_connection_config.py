@@ -2846,6 +2846,44 @@ def test_doris_extended_connection_and_session_options(make_config):
             check_import=False,
         )
 
+    for missing_ca_kwargs in (
+        {"ssl_verify_identity": True},
+        {"ssl_verify_identity": True, "ssl_verify_cert": True},
+        {"ssl_verify_identity": True, "ssl_ca": ""},
+        {"ssl_verify_identity": True, "ssl_ca": "   "},
+    ):
+        with pytest.raises(ConfigError, match=r"ssl_verify_identity=True.*ssl_ca"):
+            make_config(
+                type="doris",
+                host="doris-fe",
+                user="admin",
+                check_import=False,
+                **missing_ca_kwargs,
+            )
+
+    with pytest.raises(ConfigError, match="ssl_verify_cert=False"):
+        make_config(
+            type="doris",
+            host="doris-fe",
+            user="admin",
+            ssl_ca="/etc/ssl/ca.pem",
+            ssl_verify_identity=True,
+            ssl_verify_cert=False,
+            check_import=False,
+        )
+
+    verify_identity_cfg = make_config(
+        type="doris",
+        host="doris-fe",
+        user="admin",
+        ssl_ca="/etc/ssl/ca.pem",
+        ssl_verify_identity=True,
+        check_import=False,
+    )
+    verify_identity_kwargs = verify_identity_cfg._connection_factory_with_kwargs.keywords
+    assert verify_identity_kwargs["ssl_ca"] == "/etc/ssl/ca.pem"
+    assert verify_identity_kwargs["ssl_verify_identity"] is True
+
     for bad_timeout in (
         {"connect_timeout": 0},
         {"read_timeout": -1},
@@ -2876,3 +2914,98 @@ def test_doris_extended_connection_and_session_options(make_config):
                 session_variables={"exec_mem_limit": non_finite},
                 check_import=False,
             )
+
+
+def test_doris_tls_hostname_verification_driver_level(make_config, tmp_path):
+    """Test PyMySQL enforces hostname and certificate verification when ssl_ca and ssl_verify_identity=True."""
+    import datetime
+    import socket
+    import ssl
+    import threading
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    pymysql = pytest.importorskip("pymysql")
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "expected-doris.local")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(issuer)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=5))
+        .not_valid_after(now + datetime.timedelta(days=1))
+        .add_extension(
+            x509.SubjectAlternativeName([x509.DNSName("expected-doris.local")]),
+            critical=False,
+        )
+        .sign(key, hashes.SHA256())
+    )
+
+    cert_path = tmp_path / "cert.pem"
+    key_path = tmp_path / "key.pem"
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(
+        key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.TraditionalOpenSSL,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+    )
+
+    cfg = make_config(
+        type="doris",
+        host="mismatched-doris.local",
+        user="admin",
+        ssl_ca=str(cert_path),
+        ssl_verify_identity=True,
+    )
+    conn = pymysql.connections.Connection(
+        defer_connect=True, **cfg._connection_factory_with_kwargs.keywords
+    )
+    assert conn.ssl is True
+    assert conn._ssl_required is True
+    assert conn.ctx.verify_mode == ssl.CERT_REQUIRED
+    assert conn.ctx.check_hostname is True
+
+    server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server_sock:
+        server_sock.bind(("127.0.0.1", 0))
+        server_sock.listen(2)
+        port = server_sock.getsockname()[1]
+
+        def serve() -> None:
+            for _ in range(2):
+                try:
+                    raw_conn, _ = server_sock.accept()
+                except OSError:
+                    return
+                with raw_conn:
+                    try:
+                        with server_ctx.wrap_socket(raw_conn, server_side=True):
+                            pass
+                    except ssl.SSLError:
+                        pass
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as raw_client:
+                with pytest.raises(ssl.SSLCertVerificationError):
+                    with conn.ctx.wrap_socket(raw_client, server_hostname="mismatched-doris.local"):
+                        pass
+
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as raw_client:
+                with conn.ctx.wrap_socket(raw_client, server_hostname="expected-doris.local"):
+                    pass
+        finally:
+            thread.join(timeout=5)

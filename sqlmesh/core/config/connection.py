@@ -2683,7 +2683,7 @@ class DorisConnectionConfig(ConnectionConfig):
         ssl_key: Path to client private key file for mutual TLS.
         ssl_key_password: Passphrase for an encrypted `ssl_key`.
         ssl_verify_cert: Whether to verify the server certificate.
-        ssl_verify_identity: Whether to verify the server hostname matches the certificate.
+        ssl_verify_identity: Whether to verify the server hostname matches the certificate (requires `ssl_ca`).
         connect_timeout: Connection timeout in seconds. Default is 10.
         read_timeout: Socket read timeout in seconds.
         write_timeout: Socket write timeout in seconds.
@@ -2762,6 +2762,14 @@ class DorisConnectionConfig(ConnectionConfig):
 
         if self.ssl_key_password is not None and not self.ssl_key:
             raise ConfigError("`ssl_key_password` requires `ssl_key` to be set.")
+
+        if self.ssl_verify_identity is True and not (self.ssl_ca and self.ssl_ca.strip()):
+            raise ConfigError("`ssl_verify_identity=True` requires `ssl_ca` to be set.")
+
+        if self.ssl_verify_identity is True and self.ssl_verify_cert is False:
+            raise ConfigError(
+                "Cannot combine `ssl_verify_identity=True` with `ssl_verify_cert=False`."
+            )
 
         if self.session_variables:
             for var_name, value in self.session_variables.items():
