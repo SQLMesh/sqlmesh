@@ -11,7 +11,11 @@ from dataclasses import replace
 
 from sqlglot import Dialect, TokenType, exp, parse_one
 
-from sqlmesh.core.engine_adapter.base import EngineAdapter, _decoded_str
+from sqlmesh.core.engine_adapter.base import (
+    EngineAdapter,
+    _decoded_str,
+    get_source_columns_to_types,
+)
 from sqlmesh.core.engine_adapter.mysql import MySQLEngineAdapter
 from sqlmesh.core.engine_adapter.shared import (
     CatalogSupport,
@@ -39,6 +43,15 @@ logger = logging.getLogger(__name__)
 _BUCKETS_RE = re.compile(r"^(.+?)(?:\s+BUCKETS\s+(\d+|AUTO))?$", re.IGNORECASE)
 _HASH_RE = re.compile(r"^HASH\s*\((.+)\)$", re.IGNORECASE)
 _PARTITION_FUNC_RE = re.compile(r"^(RANGE|LIST)\s*\((.+)\)$", re.IGNORECASE)
+_MV_REFRESH_RE = re.compile(
+    r"^(?:REFRESH\s+)?(AUTO|COMPLETE|INCREMENTAL|PARTITIONS)\s+ON\s+"
+    r"(?:(MANUAL|COMMIT)|SCHEDULE\s+EVERY\s+(\d+)\s+([A-Za-z]+)(?:\s+STARTS\s+['\"]([^'\"]+)['\"])?)$",
+    re.IGNORECASE,
+)
+_MV_BUILD_MODES = {"IMMEDIATE", "DEFERRED"}
+_MV_REFRESH_MODES = {"AUTO", "COMPLETE"}
+_MV_REFRESH_SCHEDULE_UNITS = {"SECOND", "MINUTE", "HOUR", "DAY", "WEEK", "MONTH", "YEAR"}
+_TABLE_ONLY_KEY_PROPERTIES = ("unique_key", "duplicate_key", "primary_key", "aggregate_key")
 
 # sqlglot's Doris tokenizer does not recognize these UDTs inside nested types
 # (ARRAY<...>, MAP<...>, STRUCT<...>) and drops them unless mapped via placeholders.
@@ -146,6 +159,9 @@ class DorisEngineAdapter(MySQLEngineAdapter):
     SUPPORTS_TRANSACTIONS = False
     SUPPORTS_INDEXES = False
     SUPPORTS_TUPLE_IN = False
+    SUPPORTS_MATERIALIZED_VIEWS = True
+    SUPPORTS_MATERIALIZED_VIEW_SCHEMA = True
+    RECREATE_MATERIALIZED_VIEW_ON_EVALUATION = False
     COMMENT_CREATION_VIEW = CommentCreationView.IN_SCHEMA_DEF_NO_COMMANDS
     SCHEMA_DIFFER_KWARGS = _build_doris_schema_differ_kwargs(DIALECT)
 
@@ -453,7 +469,7 @@ class DorisEngineAdapter(MySQLEngineAdapter):
         if object_names:
             query = query.where(exp.column("table_name").isin(*object_names))
         df = self.fetchdf(query)
-        return [
+        objects = [
             DataObject(
                 catalog=catalog,
                 schema=str(row.schema_name),
@@ -462,6 +478,39 @@ class DorisEngineAdapter(MySQLEngineAdapter):
             )
             for row in df.itertuples()
         ]
+        if catalog is None or catalog.lower() == "internal":
+            table_names = {obj.name for obj in objects if obj.type == DataObjectType.TABLE}
+            if table_names:
+                mv_names = self._get_materialized_view_names(
+                    schema_exp.db, object_names=table_names
+                )
+                if mv_names:
+                    objects = [
+                        DataObject(
+                            catalog=obj.catalog,
+                            schema=obj.schema_name,
+                            name=obj.name,
+                            type=DataObjectType.MATERIALIZED_VIEW,
+                            clustering_key=obj.clustering_key,
+                        )
+                        if obj.type == DataObjectType.TABLE and obj.name in mv_names
+                        else obj
+                        for obj in objects
+                    ]
+        return objects
+
+    def _get_materialized_view_names(
+        self, db_name: str, object_names: t.Optional[t.Set[str]] = None
+    ) -> t.Set[str]:
+        db_literal = exp.Literal.string(db_name).sql(dialect=self.dialect)
+        sql = f'SELECT Name FROM mv_infos("database"={db_literal})'
+        if object_names:
+            names_sql = ", ".join(
+                exp.Literal.string(name).sql(dialect=self.dialect) for name in sorted(object_names)
+            )
+            sql += f" WHERE Name IN ({names_sql})"
+        rows = self.fetchall(sql)
+        return {_decoded_str(row[0]) for row in rows if row and row[0] is not None}
 
     # Override: No capability flag converts unconditional DELETE ... WHERE TRUE
     # (emitted by replace_query / SCD_TYPE_2 when SUPPORTS_REPLACE_TABLE = False) to
@@ -740,6 +789,426 @@ class DorisEngineAdapter(MySQLEngineAdapter):
             )
 
         return exp.Properties(expressions=properties) if properties else None
+
+    # Override: Doris supports asynchronous materialized views via CREATE MATERIALIZED VIEW
+    # with BUILD/REFRESH clauses, column comments without data types, and no CREATE OR REPLACE
+    # syntax; base EngineAdapter.create_view has no capability flag for these clauses or async
+    # initial build polling.
+    def create_view(
+        self,
+        view_name: TableName,
+        query_or_df: QueryOrDF,
+        target_columns_to_types: t.Optional[t.Dict[str, exp.DataType]] = None,
+        replace: bool = True,
+        materialized: bool = False,
+        materialized_properties: t.Optional[t.Dict[str, t.Any]] = None,
+        table_description: t.Optional[str] = None,
+        column_descriptions: t.Optional[t.Dict[str, str]] = None,
+        view_properties: t.Optional[t.Dict[str, exp.Expr]] = None,
+        source_columns: t.Optional[t.List[str]] = None,
+        **create_kwargs: t.Any,
+    ) -> None:
+        if not materialized:
+            return super().create_view(
+                view_name=view_name,
+                query_or_df=query_or_df,
+                target_columns_to_types=target_columns_to_types,
+                replace=replace,
+                materialized=False,
+                materialized_properties=materialized_properties,
+                table_description=table_description,
+                column_descriptions=column_descriptions,
+                view_properties=view_properties,
+                source_columns=source_columns,
+                **create_kwargs,
+            )
+
+        import pandas as pd
+
+        query_or_df = self._native_df_to_pandas_df(query_or_df)
+        if isinstance(query_or_df, pd.DataFrame):
+            values: t.List[t.Tuple[t.Any, ...]] = list(
+                query_or_df.itertuples(index=False, name=None)
+            )
+            target_columns_to_types, source_columns = self._columns_to_types(
+                query_or_df, target_columns_to_types, source_columns
+            )
+            if not target_columns_to_types:
+                raise SQLMeshError("columns_to_types must be provided for dataframes")
+            source_columns_to_types = get_source_columns_to_types(
+                target_columns_to_types, source_columns
+            )
+            query_or_df = self._values_to_sql(
+                values,
+                source_columns_to_types,
+                batch_start=0,
+                batch_end=len(values),
+            )
+
+        source_queries, target_columns_to_types = self._get_source_queries_and_columns_to_types(
+            query_or_df,
+            target_columns_to_types,
+            batch_size=0,
+            target_table=view_name,
+            source_columns=source_columns,
+        )
+        if len(source_queries) != 1:
+            raise SQLMeshError("Only one source query is supported for creating views")
+
+        create_kwargs.pop("properties", None)
+        create_kwargs.pop("physical_cluster", None)
+
+        properties_exp, build_mode = self._build_mv_properties_exp(
+            view_properties=view_properties,
+            partitioned_by=(materialized_properties or {}).get("partitioned_by"),
+            table_description=table_description,
+        )
+
+        target_table = exp.to_table(view_name)
+        previous_task_id = (
+            self._get_latest_mv_task_id(target_table)
+            if build_mode == "IMMEDIATE" and replace
+            else None
+        )
+
+        if replace:
+            self.drop_data_object_on_type_mismatch(
+                self.get_data_object(view_name), DataObjectType.MATERIALIZED_VIEW
+            )
+            self.drop_view(view_name, ignore_if_not_exists=True, materialized=True)
+
+        schema = self._build_mv_schema_exp(
+            target_table,
+            target_columns_to_types=target_columns_to_types,
+            column_descriptions=column_descriptions if self.comments_enabled else None,
+        )
+
+        with source_queries[0] as query:
+            self.execute(
+                exp.Create(
+                    this=schema,
+                    kind="VIEW",
+                    replace=False,
+                    expression=query,
+                    properties=properties_exp,
+                    **create_kwargs,
+                ),
+                quote_identifiers=self.QUOTE_IDENTIFIERS_IN_VIEWS,
+            )
+
+        self._clear_data_object_cache(view_name)
+
+        if build_mode == "IMMEDIATE":
+            self._wait_for_mv_refresh(target_table, previous_task_id=previous_task_id)
+
+    def refresh_materialized_view(
+        self, view_name: TableName, mode: str = "AUTO", wait: bool = True
+    ) -> None:
+        """Trigger a refresh on an asynchronous Doris materialized view.
+
+        Args:
+            view_name: Name of the materialized view to refresh.
+            mode: Doris refresh mode (`AUTO` or `COMPLETE`).
+            wait: Whether to block until the async refresh task finishes.
+        """
+        mode_upper = mode.strip().upper()
+        if mode_upper not in _MV_REFRESH_MODES:
+            raise SQLMeshError(
+                f"Unsupported Doris materialized view refresh mode: {mode!r}. "
+                f"Expected one of {sorted(_MV_REFRESH_MODES)}."
+            )
+
+        target_table = exp.to_table(view_name)
+        previous_task_id = self._get_latest_mv_task_id(target_table) if wait else None
+        mv_sql = target_table.sql(dialect=self.dialect, identify=True)
+        self.execute(f"REFRESH MATERIALIZED VIEW {mv_sql} {mode_upper}")
+
+        if wait:
+            self._wait_for_mv_refresh(target_table, previous_task_id=previous_task_id)
+
+    def _build_mv_schema_exp(
+        self,
+        table: exp.Table,
+        *,
+        target_columns_to_types: t.Optional[t.Dict[str, exp.DataType]] = None,
+        column_descriptions: t.Optional[t.Dict[str, str]] = None,
+    ) -> t.Union[exp.Table, exp.Schema]:
+        if not target_columns_to_types:
+            return table
+
+        columns = list(target_columns_to_types)
+        column_descriptions = column_descriptions or {}
+        expressions: t.List[exp.ColumnDef] = []
+        for col in columns:
+            constraints: t.List[exp.ColumnConstraint] = []
+            comment = column_descriptions.get(col)
+            if comment:
+                constraints.append(
+                    exp.ColumnConstraint(
+                        kind=exp.CommentColumnConstraint(
+                            this=exp.Literal.string(self._truncate_column_comment(comment))
+                        )
+                    )
+                )
+            expressions.append(
+                exp.ColumnDef(
+                    this=exp.to_identifier(col),
+                    constraints=constraints,
+                )
+            )
+        return exp.Schema(this=table, expressions=expressions)
+
+    def _build_mv_properties_exp(
+        self,
+        *,
+        view_properties: t.Optional[t.Dict[str, t.Any]] = None,
+        partitioned_by: t.Optional[t.List[exp.Expr]] = None,
+        table_description: t.Optional[str] = None,
+    ) -> t.Tuple[exp.Properties, str]:
+        props: t.Dict[str, t.Any] = dict(view_properties) if view_properties else {}
+        for invalid_key in _TABLE_ONLY_KEY_PROPERTIES:
+            if invalid_key in props:
+                raise SQLMeshError(
+                    f"Property `{invalid_key}` is not supported on Doris materialized views. "
+                    "Use `'key' = (...)` in `physical_properties` instead."
+                )
+
+        build_mode = self._parse_mv_build(props.pop("build", "IMMEDIATE"))
+        refresh_prop = self._parse_mv_refresh(props.pop("refresh", "AUTO ON MANUAL"))
+
+        key_prop: t.Optional[exp.UniqueKeyProperty] = None
+        if "key" in props:
+            key_cols = self._parse_column_list(props.pop("key"), "key")
+            key_prop = exp.UniqueKeyProperty(expressions=[exp.to_column(c) for c in key_cols])
+
+        partition_by = props.pop("partition_by", None)
+        if partition_by is not None and partitioned_by:
+            raise SQLMeshError(
+                "Cannot specify both model-level `partitioned_by` and `physical_properties (partition_by = ...)` "
+                "on a Doris materialized view."
+            )
+
+        partition_prop: t.Optional[exp.PartitionedByProperty] = None
+        if partition_by is not None:
+            partition_prop = exp.PartitionedByProperty(this=self._parse_mv_partition(partition_by))
+        elif partitioned_by:
+            if len(partitioned_by) != 1:
+                rendered = ", ".join(e.sql(dialect=self.dialect) for e in partitioned_by)
+                raise SQLMeshError(
+                    f"Doris materialized views support a single partition column or `date_trunc(...)` expression; "
+                    f"got ({rendered})."
+                )
+            partition_prop = exp.PartitionedByProperty(
+                this=self._parse_mv_partition(partitioned_by[0])
+            )
+
+        distributed_by = props.pop("distributed_by", None)
+        distributed_prop = (
+            self._parse_distributed_by(distributed_by)
+            if distributed_by is not None
+            else exp.DistributedByProperty(
+                kind=exp.var("RANDOM"), expressions=[], buckets=exp.var("AUTO")
+            )
+        )
+
+        properties: t.List[exp.Expr] = [
+            exp.MaterializedProperty(),
+            exp.BuildProperty(this=exp.var(build_mode)),
+            refresh_prop,
+        ]
+        if key_prop is not None:
+            properties.append(key_prop)
+        if table_description and self.comments_enabled:
+            properties.append(
+                exp.SchemaCommentProperty(
+                    this=exp.Literal.string(self._truncate_table_comment(table_description))
+                )
+            )
+        if partition_prop is not None:
+            properties.append(partition_prop)
+        properties.append(distributed_prop)
+
+        creatable_type = self._pop_creatable_type_from_properties(props)
+        if creatable_type:
+            properties.append(creatable_type)
+
+        for key, value in props.items():
+            properties.append(
+                exp.Property(
+                    this=exp.to_identifier(key),
+                    value=self._to_property_string_literal(value),
+                )
+            )
+
+        return exp.Properties(expressions=properties), build_mode
+
+    def _parse_mv_build(self, value: t.Any) -> str:
+        text = self._extract_mv_property_text(value, "build").upper()
+        if text not in _MV_BUILD_MODES:
+            raise SQLMeshError(
+                f"Unsupported Doris materialized view `build` mode: {value!r}. "
+                f"Expected one of {sorted(_MV_BUILD_MODES)}."
+            )
+        return text
+
+    def _parse_mv_refresh(self, value: t.Any) -> exp.RefreshTriggerProperty:
+        if isinstance(value, exp.RefreshTriggerProperty):
+            return value
+        text = self._extract_mv_property_text(value, "refresh")
+        match = _MV_REFRESH_RE.match(text)
+        if not match:
+            raise SQLMeshError(
+                f"Unsupported Doris materialized view `refresh` clause: {text!r}. "
+                "Expected `<AUTO|COMPLETE|INCREMENTAL|PARTITIONS> ON <MANUAL|COMMIT|SCHEDULE EVERY <n> <unit> [STARTS '<timestamp>']>`."
+            )
+
+        method = match.group(1).upper()
+        trigger_kind = match.group(2)
+        if trigger_kind is not None:
+            return exp.RefreshTriggerProperty(
+                method=exp.var(method),
+                kind=exp.var(trigger_kind.upper()),
+            )
+
+        every_num = int(match.group(3))
+        if every_num <= 0:
+            raise SQLMeshError(
+                f"Invalid Doris materialized view refresh schedule interval {every_num}; must be positive."
+            )
+        unit = match.group(4).upper()
+        if unit not in _MV_REFRESH_SCHEDULE_UNITS:
+            raise SQLMeshError(
+                f"Unsupported Doris materialized view refresh schedule unit: {unit!r}. "
+                f"Expected one of {sorted(_MV_REFRESH_SCHEDULE_UNITS)}."
+            )
+        starts = match.group(5)
+        return exp.RefreshTriggerProperty(
+            method=exp.var(method),
+            kind=exp.var("SCHEDULE"),
+            every=exp.Literal.number(every_num),
+            unit=exp.var(unit),
+            starts=exp.Literal.string(starts) if starts else None,
+        )
+
+    def _parse_mv_partition(self, value: t.Any) -> exp.Expr:
+        while isinstance(value, exp.Paren):
+            value = value.this
+        if isinstance(value, exp.Tuple):
+            if len(value.expressions) != 1:
+                raise SQLMeshError(
+                    "Doris materialized view partitioning expects a single column or `date_trunc(...)` expression."
+                )
+            value = value.expressions[0]
+        if isinstance(value, exp.Literal) and value.is_string:
+            parsed: exp.Expr = parse_one(value.this, dialect=self.dialect)
+        elif isinstance(value, str):
+            parsed = parse_one(value, dialect=self.dialect)
+        elif isinstance(value, exp.Expr):
+            parsed = value
+        else:
+            raise SQLMeshError(
+                f"Unsupported Doris materialized view `partition_by` value: {value!r}."
+            )
+        while isinstance(parsed, exp.Paren):
+            parsed = parsed.this
+        if isinstance(parsed, (exp.Column, exp.TimestampTrunc, exp.DateTrunc)) or (
+            isinstance(parsed, exp.Anonymous) and parsed.name.upper() == "DATE_TRUNC"
+        ):
+            return parsed
+        raise SQLMeshError(
+            f"Unsupported Doris materialized view `partition_by` expression: "
+            f"{parsed.sql(dialect=self.dialect)}. "
+            "Expected a single column or `date_trunc(...)` expression."
+        )
+
+    @staticmethod
+    def _extract_mv_property_text(value: t.Any, prop_name: str) -> str:
+        while isinstance(value, exp.Paren):
+            value = value.this
+        if isinstance(value, exp.Literal) and value.is_string:
+            return value.this.strip()
+        if isinstance(value, (exp.Var, exp.Identifier, exp.Column)):
+            return value.name.strip()
+        if isinstance(value, str):
+            return value.strip()
+        raise SQLMeshError(f"Unsupported Doris `{prop_name}` value: {value!r}.")
+
+    def _resolve_mv_database(self, table: exp.Table) -> str:
+        if table.db:
+            return table.db
+        self.execute("SELECT DATABASE()")
+        row = self.cursor.fetchone()
+        db_name = _decoded_str(row[0]).strip() if row and row[0] is not None else ""
+        if not db_name:
+            raise SQLMeshError(
+                f"Cannot determine database for Doris materialized view '{table.sql(dialect=self.dialect)}'; "
+                "qualify the materialized view name with a database or set a default database."
+            )
+        return db_name
+
+    def _get_latest_mv_task_id(self, table: exp.Table) -> t.Optional[str]:
+        db_literal = exp.Literal.string(self._resolve_mv_database(table)).sql(dialect=self.dialect)
+        mv_literal = exp.Literal.string(table.name).sql(dialect=self.dialect)
+        self.execute(
+            f'SELECT TaskId FROM tasks("type"="mv") '
+            f"WHERE MvDatabaseName = {db_literal} AND MvName = {mv_literal} "
+            "ORDER BY CreateTime DESC LIMIT 1"
+        )
+        row = self.cursor.fetchone()
+        if row and row[0] is not None:
+            return _decoded_str(row[0])
+        return None
+
+    def _wait_for_mv_refresh(
+        self,
+        table: exp.Table,
+        *,
+        previous_task_id: t.Optional[str] = None,
+        timeout_seconds: t.Optional[float] = None,
+        poll_interval: float = 0.25,
+    ) -> None:
+        timeout = (
+            timeout_seconds
+            if timeout_seconds is not None
+            else float(self._extra_config.get("schema_change_timeout", 60.0))
+        )
+        db_literal = exp.Literal.string(self._resolve_mv_database(table)).sql(dialect=self.dialect)
+        mv_literal = exp.Literal.string(table.name).sql(dialect=self.dialect)
+        where_clause = f"WHERE MvDatabaseName = {db_literal} AND MvName = {mv_literal}"
+        if previous_task_id is not None:
+            prev_literal = exp.Literal.string(previous_task_id).sql(dialect=self.dialect)
+            where_clause += f" AND TaskId != {prev_literal}"
+        status_sql = (
+            f'SELECT TaskId, Status, ErrorMsg FROM tasks("type"="mv") '
+            f"{where_clause} "
+            "ORDER BY CreateTime DESC LIMIT 1"
+        )
+        deadline = time.monotonic() + timeout
+        last_status = "UNKNOWN"
+
+        while True:
+            self.execute(status_sql)
+            row = self.cursor.fetchone()
+            if row and len(row) >= 2:
+                task_id = _decoded_str(row[0]) if row[0] is not None else ""
+                if previous_task_id is None or task_id != previous_task_id:
+                    last_status = _decoded_str(row[1]).strip().upper()
+                    if last_status == "SUCCESS":
+                        return
+                    if last_status in ("FAILED", "CANCELED", "CANCELLED"):
+                        err_msg = (
+                            _decoded_str(row[2]) if len(row) > 2 and row[2] is not None else ""
+                        )
+                        raise SQLMeshError(
+                            f"Doris materialized view refresh on '{table.sql(dialect=self.dialect)}' "
+                            f"ended with status {last_status}: {err_msg}"
+                        )
+            if time.monotonic() >= deadline:
+                raise SQLMeshError(
+                    f"Timed out waiting for Doris materialized view refresh on "
+                    f"'{table.sql(dialect=self.dialect)}' (last status: {last_status})."
+                )
+            time.sleep(poll_interval)
 
     # Override: MySQLEngineAdapter emits 'ALTER TABLE t COMMENT = ...', which Doris rejects;
     # Doris requires 'ALTER TABLE t MODIFY COMMENT ...'. No capability flag controls comment ALTER syntax.
