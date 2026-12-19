@@ -2881,7 +2881,9 @@ def test_doris_extended_connection_and_session_options(make_config):
         check_import=False,
     )
     verify_identity_kwargs = verify_identity_cfg._connection_factory_with_kwargs.keywords
+    assert verify_identity_cfg.ssl_verify_cert is True
     assert verify_identity_kwargs["ssl_ca"] == "/etc/ssl/ca.pem"
+    assert verify_identity_kwargs["ssl_verify_cert"] is True
     assert verify_identity_kwargs["ssl_verify_identity"] is True
 
     for bad_timeout in (
@@ -2966,6 +2968,8 @@ def test_doris_tls_hostname_verification_driver_level(make_config, tmp_path):
         ssl_ca=str(cert_path),
         ssl_verify_identity=True,
     )
+    assert cfg.ssl_verify_cert is True
+    assert cfg._connection_factory_with_kwargs.keywords["ssl_verify_cert"] is True
     conn = pymysql.connections.Connection(
         defer_connect=True, **cfg._connection_factory_with_kwargs.keywords
     )
