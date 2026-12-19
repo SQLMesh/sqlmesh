@@ -72,7 +72,7 @@ model_defaults:
 | `ssl_key`               | Path to client private key file (for mutual TLS)                              | string | `None`  |    N     |
 | `ssl_key_password`      | Passphrase for an encrypted `ssl_key`                                         | string | `None`  |    N     |
 | `ssl_verify_cert`       | Whether to verify the server certificate                                      |  bool  | `None`  |    N     |
-| `ssl_verify_identity`   | Whether to verify the server hostname matches the certificate                 |  bool  | `None`  |    N     |
+| `ssl_verify_identity`   | Whether to verify the server hostname matches the certificate (requires `ssl_ca`) |  bool  | `None`  |    N     |
 | `connect_timeout`       | Connection timeout in seconds                                                 |  int   | `10`    |    N     |
 | `read_timeout`          | Socket read timeout in seconds                                                | float  | `None`  |    N     |
 | `write_timeout`         | Socket write timeout in seconds                                               | float  | `None`  |    N     |
