@@ -2763,13 +2763,15 @@ class DorisConnectionConfig(ConnectionConfig):
         if self.ssl_key_password is not None and not self.ssl_key:
             raise ConfigError("`ssl_key_password` requires `ssl_key` to be set.")
 
-        if self.ssl_verify_identity is True and not (self.ssl_ca and self.ssl_ca.strip()):
-            raise ConfigError("`ssl_verify_identity=True` requires `ssl_ca` to be set.")
-
-        if self.ssl_verify_identity is True and self.ssl_verify_cert is False:
-            raise ConfigError(
-                "Cannot combine `ssl_verify_identity=True` with `ssl_verify_cert=False`."
-            )
+        if self.ssl_verify_identity is True:
+            if not (self.ssl_ca and self.ssl_ca.strip()):
+                raise ConfigError("`ssl_verify_identity=True` requires `ssl_ca` to be set.")
+            if self.ssl_verify_cert is False:
+                raise ConfigError(
+                    "Cannot combine `ssl_verify_identity=True` with `ssl_verify_cert=False`."
+                )
+            if self.ssl_verify_cert is None:
+                self.ssl_verify_cert = True
 
         if self.session_variables:
             for var_name, value in self.session_variables.items():
