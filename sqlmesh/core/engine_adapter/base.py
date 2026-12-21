@@ -2567,6 +2567,15 @@ class EngineAdapter:
         """
         raise NotImplementedError(f"Engine does not support WAP: {type(self)}")
 
+    def wap_discard(self, table_name: TableName, wap_id: str) -> None:
+        """Discards changes with the given WAP ID without publishing them to the target table.
+
+        Args:
+            table_name: The name of the target table.
+            wap_id: The WAP ID to discard.
+        """
+        raise NotImplementedError(f"Engine does not support WAP: {type(self)}")
+
     def sync_grants_config(
         self,
         table: exp.Table,
