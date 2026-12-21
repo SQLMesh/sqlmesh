@@ -530,9 +530,19 @@ class PlanBuilder:
                 if not is_explicit:
                     continue
             elif is_full_refresh:
+                full_refresh_range = (
+                    (
+                        min(aligned_extension[0], existing_intervals[0][0]),
+                        max(aligned_extension[1], existing_intervals[-1][1]),
+                    )
+                    if existing_intervals
+                    else aligned_extension
+                )
                 if is_explicit:
                     if extension_ranges:
-                        start_extension_flow[s_id] = aligned_extension
+                        start_extension_flow[s_id] = (
+                            aligned_extension if is_preview else full_refresh_range
+                        )
                 else:
                     execution_ts = to_timestamp(self.execution_time)
                     upper_bound_ts = (
@@ -568,10 +578,10 @@ class PlanBuilder:
                         continue
                     if not can_backfill_in_plan:
                         outside_backfill_scope.append(snapshot)
-                        stale_ranges[s_id] = aligned_extension
+                        stale_ranges[s_id] = full_refresh_range
                         continue
                     if extension_ranges:
-                        start_extension_flow[s_id] = aligned_extension
+                        start_extension_flow[s_id] = full_refresh_range
                     if self._is_dev and (
                         not snapshot.is_paused or deployability_index.is_deployable(snapshot)
                     ):
@@ -597,13 +607,22 @@ class PlanBuilder:
                             retained_before_start.append(snapshot)
                         continue
 
+                    if floored_snapshot_start > aligned_extension[0] and _has_intervals_in_range(
+                        snapshot,
+                        aligned_extension[0],
+                        floored_snapshot_start,
+                        deployability_index,
+                    ):
+                        retained_before_start.append(snapshot)
+
+                    effective_ext_start = max(aligned_extension[0], floored_snapshot_start)
                     if self._is_dev and (
                         not snapshot.is_paused or deployability_index.is_deployable(snapshot)
                     ):
                         # The physical table of this version is the one used in production.
                         if _has_intervals_in_range(
                             snapshot,
-                            aligned_extension[0],
+                            effective_ext_start,
                             aligned_extension[1],
                             deployability_index,
                         ):
@@ -613,7 +632,7 @@ class PlanBuilder:
                     # Only existing intervals can be stale. Anything else is backfilled as usual.
                     if not _has_intervals_in_range(
                         snapshot,
-                        aligned_extension[0],
+                        effective_ext_start,
                         aligned_extension[1],
                         deployability_index,
                     ):
@@ -688,7 +707,7 @@ class PlanBuilder:
                 possible_intervals.add(ext_removal)
                 if snapshot.is_incremental:
                     start_extension_flow[s_id] = _align_to_interval_unit(snapshot, *ext_removal)
-                elif is_full_refresh and existing_intervals:
+                elif is_full_refresh and existing_intervals and not (is_explicit and is_preview):
                     # A full refresh can change previously materialized output for any date.
                     start_extension_flow[s_id] = (
                         min(aligned_extension[0], existing_intervals[0][0]),
@@ -759,6 +778,13 @@ class PlanBuilder:
             )
             start_ts = to_timestamp(interval_unit.cron_floor(new_start))
             end_ts = to_timestamp(interval_unit.cron_floor(old_start))
+            execution_bound = to_timestamp(self.execution_time)
+            if not new.allow_partials:
+                execution_bound = to_timestamp(interval_unit.cron_floor(execution_bound))
+            end_ts = min(end_ts, execution_bound)
+            if new.node.end:
+                node_end_ts = new.inclusive_exclusive(new.node.end, new.node.end, strict=False)[1]
+                end_ts = min(end_ts, node_end_ts)
             if plan_start is not None and start_ts < min(plan_start, end_ts):
                 cut[new.snapshot_id] = (start_ts, min(plan_start, end_ts))
             if plan_start is not None:

@@ -2638,3 +2638,61 @@ def test_start_extension_recovers_unfinalized_prod_without_conflict(
     day = (to_timestamp("2023-01-01"), to_timestamp("2023-01-02"))
     state_dev_b = context.state_sync.get_snapshots([dev_b.snapshot_id])[dev_b.snapshot_id]
     assert not any(start <= day[0] and day[1] <= end for start, end in state_dev_b.intervals)
+
+
+@time_machine.travel(_EXTENSION_NOW, tick=False)
+def test_start_extension_from_future_start_applies_cleanly(tmp_path: Path):
+    project = _ExtensionProject(tmp_path, _chain("2023-01-03", c_start="2020-01-01"))
+    context = project.context
+    context.plan("prod", auto_apply=True, no_prompts=True)
+    assert project.ds("s.a") == ["2023-01-03"]
+
+    # Move a's start into the future (after _EXTENSION_NOW), then move it back earlier.
+    project.update({"a": _extension_model("a", "s.src", "2023-01-10")})
+    context.plan("prod", auto_apply=True, no_prompts=True)
+
+    project.update({"a": _extension_model("a", "s.src", "2023-01-01")})
+    plan = context.plan("prod", auto_apply=True, no_prompts=True)
+    assert plan.start_extensions['"memory"."s"."a"'] == (
+        to_timestamp("2023-01-01"),
+        to_timestamp("2023-01-04"),
+    )
+    assert project.ds("s.a") == ["2023-01-01", "2023-01-02", "2023-01-03"]
+    assert project.ds("s.b") == ["2023-01-01", "2023-01-02", "2023-01-03"]
+    assert project.ds("s.c") == ["2023-01-01", "2023-01-02", "2023-01-03"]
+
+
+@time_machine.travel(_EXTENSION_NOW, tick=False)
+def test_start_extension_partial_retained_pre_start_applies_cleanly(tmp_path: Path):
+    project = _ExtensionProject(
+        tmp_path, _chain("2023-01-03", b_start="2023-01-01", c_start="2020-01-01")
+    )
+    context = project.context
+    context.plan("prod", auto_apply=True, no_prompts=True)
+    assert project.ds("s.b") == ["2023-01-03"]
+
+    # Move b's start later so b retains pre-start interval [2023-01-01, 2023-01-02).
+    project.update({"b": _extension_model("b", "s.a", "2023-01-02")})
+    context.plan("prod", auto_apply=True, no_prompts=True)
+
+    # Extend a's start from 2023-01-03 to 2023-01-01: b must restate [2023-01-02, 2023-01-03)
+    # without failing on its retained pre-start interval [2023-01-01, 2023-01-02).
+    project.update({"a": _extension_model("a", "s.src", "2023-01-01")})
+    context.plan("prod", auto_apply=True, no_prompts=True)
+    assert project.ds("s.a") == ["2023-01-01", "2023-01-02", "2023-01-03"]
+    assert project.ds("s.b") == ["2023-01-02", "2023-01-03"]
+
+
+@time_machine.travel(_EXTENSION_NOW, tick=False)
+def test_start_extension_forward_only_prod_plan_applies_cleanly(tmp_path: Path):
+    project = _ExtensionProject(tmp_path, _chain("2023-01-02", c_start="2020-01-01"))
+    context = project.context
+    context.plan("prod", auto_apply=True, no_prompts=True)
+    assert project.ds("s.c") == ["2023-01-02", "2023-01-03"]
+
+    project.update({"a": _extension_model("a", "s.src", "2023-01-01", extra_columns=", 1 AS flag")})
+    plan = context.plan("prod", forward_only=True, auto_apply=True, no_prompts=True)
+    assert plan.restatements
+    assert project.ds("s.a") == ["2023-01-01", "2023-01-02", "2023-01-03"]
+    assert project.ds("s.b") == ["2023-01-01", "2023-01-02", "2023-01-03"]
+    assert project.ds("s.c") == ["2023-01-01", "2023-01-02", "2023-01-03"]

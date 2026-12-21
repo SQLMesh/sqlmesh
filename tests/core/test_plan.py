@@ -5935,3 +5935,78 @@ def test_is_start_resolvable_memoization_diamond_dag(make_snapshot):
     assert _is_start_resolvable(leaf, snapshots, cache=cache)
     assert root.snapshot_id in cache
     assert leaf.snapshot_id in cache
+
+
+@time_machine.travel(_EXECUTION_TIME)
+def test_start_extension_caps_future_old_start_to_execution_time(make_snapshot):
+    specs = _chain_specs(a_old="2023-01-10", a_new="2023-01-01")
+    specs[0]["intervals"] = []
+    context_diff, snaps, _ = _start_extension_context_diff(make_snapshot, specs)
+    plan = PlanBuilder(context_diff).build()
+
+    assert plan.start_extensions[snaps["a"].name] == (_ts("2023-01-01"), _ts("2023-01-04"))
+
+
+@time_machine.travel(_EXECUTION_TIME)
+def test_start_extension_full_model_skip_backfill_warns_with_full_materialized_range(
+    make_snapshot, mocker: MockerFixture
+):
+    specs: t.List[t.Dict[str, t.Any]] = [
+        {
+            "name": "a",
+            "old": {"start": "2023-01-02"},
+            "new": {"start": "2023-01-01"},
+            "intervals": [("2023-01-02", "2023-01-04")],
+        },
+        {
+            "name": "b",
+            "parent": "a",
+            "kind": FullKind(),
+            "start": "2023-01-02",
+            "intervals": [("2023-01-02", "2023-01-04")],
+        },
+        {
+            "name": "c",
+            "parent": "b",
+            "start": "2023-01-01",
+            "intervals": [("2023-01-01", "2023-01-04")],
+        },
+    ]
+    context_diff, snaps, _ = _start_extension_context_diff(make_snapshot, specs)
+    console = mocker.Mock()
+    plan = PlanBuilder(context_diff, skip_backfill=True, console=console).build()
+
+    assert not plan.restatements
+    console.log_warning.assert_called_once()
+    message = console.log_warning.call_args[0][0]
+    assert snaps["b"].name in message and snaps["c"].name in message
+    assert "--start 2023-01-01 --end 2023-01-04" in message
+
+
+@time_machine.travel(_EXECUTION_TIME)
+def test_start_extension_partial_retained_pre_start_warns_and_restates_active_portion(
+    make_snapshot, mocker: MockerFixture
+):
+    specs: t.List[t.Dict[str, t.Any]] = [
+        {
+            "name": "a",
+            "old": {"start": "2023-01-03"},
+            "new": {"start": "2023-01-01"},
+            "intervals": [("2023-01-03", "2023-01-05")],
+        },
+        {
+            "name": "b",
+            "parent": "a",
+            "start": "2023-01-02",
+            "intervals": [("2023-01-01", "2023-01-05")],
+        },
+    ]
+    context_diff, snaps, _ = _start_extension_context_diff(make_snapshot, specs)
+    console = mocker.Mock()
+    plan = PlanBuilder(context_diff, console=console).build()
+
+    assert snaps["b"].snapshot_id in plan.restatements
+    console.log_warning.assert_called_once()
+    message = console.log_warning.call_args[0][0]
+    assert snaps["b"].name in message
+    assert "Move those starts earlier" in message
