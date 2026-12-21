@@ -10,6 +10,7 @@ from sqlmesh.core.plan.common import SnapshotIntervalClearRequest
 from sqlmesh.core.plan.definition import EvaluatablePlan
 from sqlmesh.core.plan.stages import (
     build_plan_stages,
+    PlanStagesBuilder,
     AfterAllStage,
     AuditOnlyRunStage,
     PhysicalLayerUpdateStage,
@@ -2179,6 +2180,53 @@ def test_adjust_intervals_restatement_removal(
     (snapshot, intervals) = next(iter(backfill_stages[0].snapshot_to_intervals.items()))
     assert snapshot.intervals == [(to_timestamp("2023-01-02"), to_timestamp("2023-01-04"))]
     assert intervals == [(to_timestamp("2023-01-01"), to_timestamp("2023-01-02"))]
+
+
+@pytest.mark.parametrize("environment_name", ["prod", "dev"])
+def test_adjust_intervals_dev_only_kind_change_uses_prod_baseline(
+    make_snapshot, mocker: MockerFixture, environment_name: str
+) -> None:
+    old_snapshot = make_snapshot(
+        SqlModel(
+            name="test_model",
+            query=parse_one("SELECT 1 AS id"),
+            kind=dict(name=ModelKindName.INCREMENTAL_UNMANAGED),
+            virtual_environment_mode=VirtualEnvironmentMode.DEV_ONLY,
+        )
+    )
+    new_snapshot = make_snapshot(
+        SqlModel(
+            name="test_model",
+            query=parse_one("SELECT 1 AS id"),
+            kind=dict(name=ModelKindName.INCREMENTAL_BY_UNIQUE_KEY, unique_key="id"),
+            virtual_environment_mode=VirtualEnvironmentMode.DEV_ONLY,
+        )
+    )
+    old_snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    new_snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    intervals = [(to_timestamp("2023-01-01"), to_timestamp("2023-01-02"))]
+
+    def restore_intervals(snapshots: t.Iterable[Snapshot]) -> None:
+        for snapshot in snapshots:
+            snapshot.intervals = intervals.copy()
+
+    state_reader = mocker.Mock(spec=StateReader)
+    state_reader.refresh_snapshot_intervals.side_effect = restore_intervals
+    state_reader.get_environment.return_value = None
+    state_reader.get_snapshots.return_value = {old_snapshot.snapshot_id: old_snapshot}
+    existing_environment = Environment(
+        name=environment_name,
+        snapshots=[old_snapshot.table_info],
+        start_at="2023-01-01",
+        plan_id="previous_plan",
+    )
+    plan = mocker.Mock(spec=EvaluatablePlan, new_snapshots=[], restatements={})
+
+    PlanStagesBuilder(state_reader, None)._adjust_intervals(
+        {new_snapshot.name: new_snapshot}, plan, existing_environment
+    )
+
+    assert new_snapshot.intervals == ([] if environment_name == "prod" else intervals)
 
 
 def test_adjust_intervals_should_force_rebuild(make_snapshot, mocker: MockerFixture) -> None:
