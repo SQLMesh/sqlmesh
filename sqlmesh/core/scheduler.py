@@ -1,5 +1,7 @@
 from __future__ import annotations
+from contextlib import ExitStack
 from dataclasses import dataclass
+from sqlmesh.core.state_sync.checkpoint import RefreshRun
 import abc
 import logging
 import typing as t
@@ -231,30 +233,42 @@ class Scheduler:
 
         is_deployable = deployability_index.is_deployable(snapshot)
 
-        wap_id = self.snapshot_evaluator.evaluate(
-            snapshot,
-            start=start,
-            end=end,
-            execution_time=execution_time,
-            snapshots=snapshots,
-            allow_destructive_snapshots=allow_destructive_snapshots,
-            allow_additive_snapshots=allow_additive_snapshots,
-            deployability_index=deployability_index,
-            batch_index=batch_index,
-            target_table_exists=target_table_exists,
-            **kwargs,
-        )
-        audit_results = self._audit_snapshot(
-            snapshot=snapshot,
-            environment_naming_info=environment_naming_info,
-            start=start,
-            end=end,
-            execution_time=execution_time,
-            snapshots=snapshots,
-            deployability_index=deployability_index,
-            wap_id=wap_id,
-            **kwargs,
-        )
+        with ExitStack() as stack:
+            evaluation_kwargs = kwargs
+            if snapshot.is_dynamic_table:
+                evaluation_kwargs = dict(
+                    kwargs,
+                    refresh_run=RefreshRun(
+                        self.state_sync,
+                        environment_naming_info.name if environment_naming_info else c.PROD,
+                        stack,
+                        self.console.log_status_update,
+                    ),
+                )
+            wap_id = self.snapshot_evaluator.evaluate(
+                snapshot,
+                start=start,
+                end=end,
+                execution_time=execution_time,
+                snapshots=snapshots,
+                allow_destructive_snapshots=allow_destructive_snapshots,
+                allow_additive_snapshots=allow_additive_snapshots,
+                deployability_index=deployability_index,
+                batch_index=batch_index,
+                target_table_exists=target_table_exists,
+                **evaluation_kwargs,
+            )
+            audit_results = self._audit_snapshot(
+                snapshot=snapshot,
+                environment_naming_info=environment_naming_info,
+                start=start,
+                end=end,
+                execution_time=execution_time,
+                snapshots=snapshots,
+                deployability_index=deployability_index,
+                wap_id=wap_id,
+                **kwargs,
+            )
 
         self.state_sync.add_interval(
             snapshot, start, end, is_dev=not is_deployable, last_altered_ts=now_timestamp()
