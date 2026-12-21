@@ -262,6 +262,7 @@ class BuiltInPlanEvaluator(PlanEvaluator):
             selected_snapshot_ids=stage.selected_snapshot_ids,
             selected_models=plan.selected_models,
             is_restatement=bool(plan.restatements),
+            ignore_cron=plan.ignore_cron,
         )
         if errors:
             raise PlanError("Plan application failed.")
