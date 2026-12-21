@@ -1194,6 +1194,84 @@ def test_audit_only_after_all_failure_does_not_mask(mocker: MockerFixture, make_
     assert "after_all" in console.log_error.call_args[0][0]
 
 
+def test_after_all_failure_escapes_rich_markup_on_terminal_console(
+    mocker: MockerFixture, make_snapshot
+):
+    """Dynamic AFTER_ALL error text containing Rich-like markup must not raise MarkupError."""
+    import io
+    from rich.console import Console as RichConsole
+    from sqlmesh.core.console import TerminalConsole
+
+    def _after_all_markup_error(*, runtime_stage, **kwargs):
+        if runtime_stage == RuntimeStage.AFTER_ALL:
+            raise SQLMeshError("Conversion Error: Could not convert string '[/oops]' to INT32")
+
+    mocker.patch(
+        "sqlmesh.core.scheduler.execute_environment_statements",
+        side_effect=_after_all_markup_error,
+    )
+
+    # Case 1: workload returns node errors
+    scheduler, state_sync, _, snapshot = _make_after_all_scheduler(
+        mocker, make_snapshot, evaluate_side_effect=RuntimeError("blocking audit failed")
+    )
+    buf = io.StringIO()
+    scheduler.console = TerminalConsole(
+        console=RichConsole(file=buf, force_terminal=False, color_system=None)
+    )
+
+    errors, _ = _run_after_all_scheduler(scheduler, snapshot)
+
+    assert len(errors) == 1
+    state_sync.recycle.assert_called_once()
+    output = buf.getvalue()
+    assert "The after_all statements also failed:" in output
+    assert "[/oops]" in output
+
+    # Case 2: pending CircuitBreakerError must still propagate
+    scheduler_cb, state_sync_cb, _, snapshot_cb = _make_after_all_scheduler(
+        mocker, make_snapshot, evaluate_side_effect=RuntimeError("node failed")
+    )
+    buf_cb = io.StringIO()
+    scheduler_cb.console = TerminalConsole(
+        console=RichConsole(file=buf_cb, force_terminal=False, color_system=None)
+    )
+
+    with pytest.raises(CircuitBreakerError):
+        scheduler_cb.run_merged_intervals(
+            merged_intervals={
+                snapshot_cb: [(to_timestamp("2023-01-01"), to_timestamp("2023-01-02"))]
+            },
+            deployability_index=DeployabilityIndex.create([snapshot_cb]),
+            environment_naming_info=EnvironmentNamingInfo(name="test_env"),
+            run_environment_statements=True,
+            circuit_breaker=lambda: True,
+        )
+
+    state_sync_cb.recycle.assert_called_once()
+    output_cb = buf_cb.getvalue()
+    assert "The after_all statements also failed:" in output_cb
+    assert "[/oops]" in output_cb
+
+
+def test_after_all_console_error_does_not_mask_primary_failure(
+    mocker: MockerFixture, make_snapshot
+):
+    """Even if console.log_error itself fails, the workload error and recycle still complete."""
+    scheduler, state_sync, console, snapshot = _make_after_all_scheduler(
+        mocker, make_snapshot, evaluate_side_effect=RuntimeError("blocking audit failed")
+    )
+    console.log_error.side_effect = RuntimeError("console broken")
+    mocker.patch(
+        "sqlmesh.core.scheduler.execute_environment_statements", side_effect=_after_all_fails
+    )
+
+    errors, _ = _run_after_all_scheduler(scheduler, snapshot)
+
+    assert len(errors) == 1
+    state_sync.recycle.assert_called_once()
+
+
 def test_dag_transitive_deps(mocker: MockerFixture, make_snapshot):
     # Create a simple dependency chain: A <- B <- C
     snapshot_a = make_snapshot(SqlModel(name="a", query=parse_one("SELECT 1 as id")))

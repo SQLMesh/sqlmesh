@@ -5,6 +5,7 @@ import logging
 import typing as t
 import time
 from datetime import datetime
+from rich.markup import escape as escape_markup
 from sqlglot import exp
 from sqlmesh.core import constants as c
 from sqlmesh.core.console import Console, get_console
@@ -721,7 +722,12 @@ class Scheduler:
                 "The after_all statements failed after the run had already failed",
                 exc_info=after_all_exc,
             )
-            self.console.log_error(f"The after_all statements also failed:\n{after_all_exc}")
+            try:
+                self.console.log_error(
+                    f"The after_all statements also failed:\n{escape_markup(str(after_all_exc))}"
+                )
+            except Exception:
+                logger.exception("Failed to log after_all failure to console")
             if primary_exc is not None and hasattr(primary_exc, "add_note"):
                 # Python >= 3.11
                 primary_exc.add_note(f"after_all statements also failed: {after_all_exc}")

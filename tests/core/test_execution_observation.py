@@ -476,7 +476,7 @@ def test_standalone_scheduler_restores_observer_scope_after_environment_query_er
     assert query_events[-1][0] == "finish"
     assert query_events[-1][2] is not None
     getter.assert_called_once_with()
-    state_sync.recycle.assert_not_called()
+    state_sync.recycle.assert_called_once()
 
     with action("query", "outside") as facts:
         assert facts is None
