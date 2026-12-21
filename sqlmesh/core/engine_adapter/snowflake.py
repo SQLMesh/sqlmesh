@@ -98,6 +98,14 @@ class SnowflakeEngineAdapter(
             exp.DataType.build("TINYINT", dialect=DIALECT).this: exp.DataType.build(
                 "NUMBER(38, 0)", dialect=DIALECT
             ),
+            # STRING, TEXT, NVARCHAR and NVARCHAR2 are all VARCHAR in Snowflake (STRING parses to TEXT and NVARCHAR2 to
+            # NVARCHAR): https://docs.snowflake.com/en/sql-reference/data-types-text#varchar
+            exp.DataType.build("TEXT", dialect=DIALECT).this: exp.DataType.build(
+                "VARCHAR", dialect=DIALECT
+            ),
+            exp.DataType.build("NVARCHAR", dialect=DIALECT).this: exp.DataType.build(
+                "VARCHAR", dialect=DIALECT
+            ),
         },
     }
     MANAGED_TABLE_KIND = "DYNAMIC TABLE"
