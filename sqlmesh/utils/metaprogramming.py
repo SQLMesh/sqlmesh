@@ -12,6 +12,7 @@ import sys
 import textwrap
 import types
 import typing as t
+from abc import ABCMeta
 from dataclasses import dataclass
 from enum import Enum
 from numbers import Number
@@ -246,6 +247,39 @@ def decorator_vars(func: t.Callable, root_node: t.Optional[ast.Module] = None) -
     return unique(finder.dependencies)
 
 
+def _class_body_vars(cls: type) -> t.List[str]:
+    """Returns the global names referenced by the assignments in the body of a class."""
+    try:
+        root_node = parse_source(cls)
+    except (OSError, TypeError, SyntaxError):
+        return []
+
+    class_node = next((n for n in root_node.body if isinstance(n, ast.ClassDef)), None)
+    if not class_node:
+        return []
+
+    class_vars: t.Set[str] = set()
+    referenced: t.List[str] = []
+
+    for statement in class_node.body:
+        if not isinstance(statement, (ast.Assign, ast.AnnAssign)) or not statement.value:
+            continue
+
+        # A name which was assigned earlier in the class body refers to that class attribute
+        referenced.extend(
+            n.id
+            for n in ast.walk(statement.value)
+            if isinstance(n, ast.Name) and n.id not in class_vars
+        )
+
+        targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+        class_vars.update(
+            n.id for target in targets for n in ast.walk(target) if isinstance(n, ast.Name)
+        )
+
+    return unique(referenced)
+
+
 def normalize_source(obj: t.Any) -> str:
     """Rewrites an object's source with formatting and doc strings removed by using Python ast.
 
@@ -354,9 +388,36 @@ def build_env(
                 for base in obj.__bases__:
                     walk(base, base.__qualname__, is_metadata)
 
+                # An enum without members could always be serialized, so it's walked like any other class
+                is_enum = issubclass(obj, Enum) and bool(obj.__members__)
+                is_abc = isinstance(obj, ABCMeta)
+
+                if is_enum:
+                    # Enum members can't be walked like other class attributes (see below), so we
+                    # walk the globals which are referenced in order to define them, e.g. `auto`
+                    for var in _class_body_vars(obj):
+                        if obj_module and var in obj_module.__dict__:
+                            walk(obj_module.__dict__[var], var, is_metadata)
+
                 for k, v in obj.__dict__.items():
                     # skip dunder methods bar __init__ as it might contain user defined logic with cross class references
                     if k.startswith("__") and k != "__init__":
+                        continue
+
+                    # skip what the enum and abc machinery adds to a class when it's defined, i.e. the enum
+                    # members, the data stored under the names reserved by enum (e.g. _member_map_) and the
+                    # abc caches (_abc_impl). They are created again when the class is hydrated. Methods with
+                    # a reserved name, e.g. _missing_, are user defined hooks so they still have to be walked
+                    if is_enum and (
+                        isinstance(v, obj)
+                        or (
+                            k.startswith("_")
+                            and k.endswith("_")
+                            and not isinstance(v, (types.FunctionType, classmethod, staticmethod))
+                        )
+                    ):
+                        continue
+                    if is_abc and k.startswith("_abc_"):
                         continue
 
                     # Traverse methods in a class to find global references
