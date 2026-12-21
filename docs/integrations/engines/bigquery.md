@@ -165,6 +165,27 @@ pip install "sqlmesh[bigquery]"
 | `job_retry_deadline_seconds`    | The time, in seconds, after which no more retries set by `job_retries` start. It does not stop an attempt in progress.                                            |  int   |    N     |
 | `priority`                      | The priority of the underlying job. (Default: `INTERACTIVE`)                                                                                                      | string |    N     |
 | `maximum_bytes_billed`          | The maximum number of bytes to be billed for the underlying job.                                                                                                  |  int   |    N     |
+| `reservation`                   | The reservation to run query and load jobs in, e.g. `projects/<project>/locations/<location>/reservations/<name>`. Overrides the project-level assignment. See [Reservations](#reservations). | string |    N     |
+
+### Reservations
+
+BigQuery normally picks a reservation based on the assignment of the job's project. SQLMesh can target a specific reservation at two levels:
+
+- **Gateway level**: set `reservation` in the connection config. SQLMesh submits its query and dataframe load jobs with that reservation. Jobs submitted by BigFrames are not covered.
+- **Model level**: set `reservation` in the model's [`session_properties`](../../concepts/models/overview.md#session_properties). It applies to jobs that run in the model's session during `sqlmesh plan` and `sqlmesh run`, and takes precedence over the gateway's `reservation`. Audits, `sqlmesh evaluate`, and pre/post-statements that run outside the model's transaction don't use the model's session, so they use the gateway's `reservation`.
+
+```sql linenums="1"
+MODEL (
+  name my_schema.heavy_model,
+  session_properties (
+    reservation = 'projects/my-admin-project/locations/us-central1/reservations/heavy-jobs'
+  )
+);
+```
+
+Changing a literal `reservation` value is a metadata-only change, so it does not trigger a backfill. If the value comes from a variable or macro, changing that variable or macro is treated as a data change, as with other session properties.
+
+The reservation must be in the same location as the job, and the credentials SQLMesh uses need the `bigquery.reservations.use` permission on the reservation or its administration project.
 
 ## Authentication Methods
 - [oauth](https://google-auth.readthedocs.io/en/master/reference/google.auth.html#google.auth.default) (default)
