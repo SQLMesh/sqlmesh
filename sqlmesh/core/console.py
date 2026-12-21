@@ -14,6 +14,7 @@ from pathlib import Path
 from hyperscript import h
 from rich.console import Console as RichConsole
 from rich.live import Live
+from rich.markup import escape
 from rich.progress import (
     BarColumn,
     Progress,
@@ -2623,6 +2624,13 @@ class TerminalConsole(Console):
             )
         self.console.print("\n", tree)
 
+        # The match figures only cover the compared columns, so always say which ones were left out
+        not_compared = escape(", ".join(row_diff.type_mismatch_columns))
+        if not_compared:
+            self.console.print(
+                f"[magenta]Not compared because the data types differ:[/magenta] {not_compared}"
+            )
+
         self.console.print("\n[b][blue]COMMON ROWS[/blue] column comparison stats:[/b]")
         if row_diff.column_stats.shape[0] > 0:
             self.console.print(row_diff.column_stats.to_string(index=True), end="\n\n")
@@ -2702,6 +2710,10 @@ class TerminalConsole(Console):
                         end="\n",
                     )
 
+            elif not_compared:
+                self.console.print(
+                    f"  All joined rows match on the compared columns (not compared: {not_compared})"
+                )
             else:
                 self.console.print("  All joined rows match")
 
