@@ -230,6 +230,16 @@ Learn more about these properties and their default values in the [model configu
 ### cron
 :   Cron is used to schedule when your model processes or refreshes data. It accepts a [cron expression](https://en.wikipedia.org/wiki/Cron) or any of `@hourly`, `@daily`, `@weekly`, or `@monthly`. All times are assumed to be UTC timezone by default.
 
+    !!! note
+        Planning and running cost grows with the number of data intervals between a model's
+        `start` and now, since SQLMesh works out which intervals are missing on every plan and
+        every run. An early `start` combined with a very frequent `cron` (for example `start
+        '1970-01-01'` with `*/5 * * * *`) can mean millions of intervals per model. SQLMesh warns
+        in the console when a model's interval count passes a threshold (100,000 by default,
+        tunable with the `SQLMESH_INTERVAL_WARNING_THRESHOLD` environment variable; `0` disables
+        the warning). If you see this warning, consider a later `start`, a coarser `cron`/
+        [`interval_unit`](#interval_unit), or a narrower `--start` on the command invoking it.
+
 ### cron_tz
 :   Cron timezone is used to specify the timezone of the cron. This is only used for scheduling and does not affect the intervals processed in an incremental model. For example, if a model is `@daily` with cron_tz `America/Los_Angeles`, it will run every day 12AM pacific time, however the `start` and `end` variables passed to the incremental model will represent the UTC date boundaries.
 
@@ -320,6 +330,10 @@ Learn more about these properties and their default values in the [model configu
 
 ### start
 :   Start is used to determine the earliest time needed to process the model. It can be an absolute date/time (`2022-01-01`), or a relative one (`1 year ago`).
+
+    !!! note
+        See the note under [`cron`](#cron): a very early `start` combined with a very frequent
+        `cron` can produce a very large number of data intervals, which SQLMesh will warn about.
 
 ### end
 :   End is used to determine the latest time needed to process the model. It can be an absolute date/time (`2022-01-01`), or a relative one (`1 year ago`).
