@@ -2174,11 +2174,13 @@ def _warn_on_large_interval_ranges(
     if len(_WARNED_INTERVAL_KEYS) > _WARNED_INTERVAL_KEYS_MAXSIZE:
         _WARNED_INTERVAL_KEYS.popitem(last=False)
 
+    from rich.markup import escape as escape_markup
     from sqlmesh.core.console import get_console
 
     offenders.sort(key=lambda o: -o[3])
     lines = [
-        f"  - {name}: ~{estimate:,} intervals (interval_unit={unit.value}, start={to_ds(start_ts)})"
+        f"  - {escape_markup(name)}: ~{estimate:,} intervals "
+        f"(interval_unit={unit.value}, start={to_ds(start_ts)})"
         for name, unit, start_ts, estimate in offenders[:10]
     ]
     if len(offenders) > 10:
@@ -2186,10 +2188,10 @@ def _warn_on_large_interval_ranges(
 
     get_console().log_warning(
         f"{len(offenders)} model(s) span an unusually large number of data intervals; "
-        "planning may be slow and memory-heavy.",
-        "\n".join(lines)
+        "planning may be slow and memory-heavy:\n"
+        + "\n".join(lines)
         + "\nConsider a later model `start`, a coarser `cron`/`interval_unit`, or a narrower "
-        "`--start`.",
+        "`--start`."
     )
 
 

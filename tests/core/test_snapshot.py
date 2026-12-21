@@ -3005,7 +3005,8 @@ def test_missing_intervals_node_start_end(make_snapshot):
 
 
 @pytest.fixture(autouse=True)
-def _interval_warning_cache_fixture():
+def _interval_warning_cache_fixture(monkeypatch: MonkeyPatch):
+    monkeypatch.setattr(c, "INTERVAL_COUNT_WARNING_THRESHOLD", 100_000)
     _reset_interval_warning_cache()
     yield
     _reset_interval_warning_cache()
@@ -3058,12 +3059,14 @@ def test_warn_on_large_interval_ranges_dedup(make_snapshot, mocker):
     for _ in range(3):
         _warn_on_large_interval_ranges(ranges)
     assert mock_console.log_warning.call_count == 1
-    assert snapshot_a.name in mock_console.log_warning.call_args[0][1]
+    assert len(mock_console.log_warning.call_args[0]) == 1
+    assert snapshot_a.name in mock_console.log_warning.call_args[0][0]
 
     # A different offender set (a new model) warns again.
     _warn_on_large_interval_ranges([(snapshot_b, start_ts, far_future_ts)])
     assert mock_console.log_warning.call_count == 2
-    assert snapshot_b.name in mock_console.log_warning.call_args[0][1]
+    assert len(mock_console.log_warning.call_args[0]) == 1
+    assert snapshot_b.name in mock_console.log_warning.call_args[0][0]
 
 
 def test_warn_on_large_interval_ranges_threshold_boundary(make_snapshot, mocker):
@@ -3155,7 +3158,49 @@ def test_missing_intervals_warns_via_module_function(make_snapshot, mocker):
 
     assert snapshot in result
     mock_console.log_warning.assert_called_once()
-    assert "exploding_model" in mock_console.log_warning.call_args[0][1]
+    assert len(mock_console.log_warning.call_args[0]) == 1
+    warning_msg = mock_console.log_warning.call_args[0][0]
+    assert "exploding_model" in warning_msg
+    assert "Consider a later model `start`" in warning_msg
+
+
+def test_warn_on_large_interval_ranges_terminal_console_and_truncation(make_snapshot, mocker):
+    """TerminalConsole must print the bounded offender list (top 10) and mitigation directly."""
+    import io
+    from rich.console import Console as RichConsole
+    from sqlmesh.core.console import TerminalConsole
+
+    buf = io.StringIO()
+    terminal_console = TerminalConsole(
+        console=RichConsole(file=buf, force_terminal=False, color_system=None)
+    )
+    mocker.patch("sqlmesh.core.console.get_console", return_value=terminal_console)
+
+    start_ts = to_timestamp("1970-01-01")
+    ranges = []
+    for i in range(12):
+        snap = make_snapshot(
+            SqlModel(
+                name=f"db.model_{i:02d}",
+                kind=IncrementalByTimeRangeKind(time_column=TimeColumn(column="ds")),
+                cron="*/5 * * * *",
+                query=parse_one("SELECT 1, ds FROM name"),
+            )
+        )
+        end_ts = start_ts + (110_000 + i * 1_000) * IntervalUnit.FIVE_MINUTE.milliseconds
+        ranges.append((snap, start_ts, end_ts))
+
+    _warn_on_large_interval_ranges(ranges)
+
+    output = buf.getvalue()
+    assert "12 model(s) span an unusually large number of data intervals" in output
+    # Highest-count offenders appear first; the 2 smallest are truncated.
+    assert "model_11" in output
+    assert "model_02" in output
+    assert "model_00" not in output
+    assert "model_01" not in output
+    assert "... and 2 more" in output
+    assert "Consider a later model `start`" in output
 
 
 def test_missing_intervals_no_warning_for_normal_model(make_snapshot, mocker):

@@ -3209,11 +3209,13 @@ def test_plan_warns_on_large_interval_ranges(tmp_path: pathlib.Path, mocker: Moc
     from sqlmesh.core.snapshot.definition import _reset_interval_warning_cache
 
     _reset_interval_warning_cache()
+    mocker.patch.object(c, "INTERVAL_COUNT_WARNING_THRESHOLD", 100_000)
 
-    models_dir = pathlib.Path("models")
-    config = Config(model_defaults=ModelDefaultsConfig(dialect="duckdb"))
+    try:
+        models_dir = pathlib.Path("models")
+        config = Config(model_defaults=ModelDefaultsConfig(dialect="duckdb"))
 
-    exploding_model = """
+        exploding_model = """
 MODEL (
   name db.exploding_model,
   kind INCREMENTAL_BY_TIME_RANGE (
@@ -3225,7 +3227,7 @@ MODEL (
 
 SELECT @start_ds::DATE AS ds, 1 AS v
 """
-    normal_model = """
+        normal_model = """
 MODEL (
   name db.normal_model,
   kind INCREMENTAL_BY_TIME_RANGE (
@@ -3237,31 +3239,33 @@ MODEL (
 
 SELECT @start_ds::DATE AS ds, 1 AS v
 """
-    create_temp_file(tmp_path, pathlib.Path(models_dir, "exploding_model.sql"), exploding_model)
-    create_temp_file(tmp_path, pathlib.Path(models_dir, "normal_model.sql"), normal_model)
+        create_temp_file(tmp_path, pathlib.Path(models_dir, "exploding_model.sql"), exploding_model)
+        create_temp_file(tmp_path, pathlib.Path(models_dir, "normal_model.sql"), normal_model)
 
-    context = Context(paths=tmp_path, config=config)
-    mock_console = mocker.MagicMock()
-    mocker.patch("sqlmesh.core.console.get_console", return_value=mock_console)
+        context = Context(paths=tmp_path, config=config)
+        mock_console = mocker.MagicMock()
+        mocker.patch("sqlmesh.core.console.get_console", return_value=mock_console)
 
-    # Bound `end` (allowed for a non-prod plan) so the test exercises the real plan-building
-    # pipeline without paying the cost of actually expanding ~56 years of 5-minute intervals:
-    # ~115k five-minute intervals is already comfortably over the 100k default threshold.
-    start_ts = to_timestamp("1970-01-01")
-    end_ts = start_ts + 115_000 * IntervalUnit.FIVE_MINUTE.milliseconds
+        # Bound `end` (allowed for a non-prod plan) so the test exercises the real plan-building
+        # pipeline without paying the cost of actually expanding ~56 years of 5-minute intervals:
+        # ~115k five-minute intervals is already comfortably over the 100k default threshold.
+        start_ts = to_timestamp("1970-01-01")
+        end_ts = start_ts + 115_000 * IntervalUnit.FIVE_MINUTE.milliseconds
 
-    plan = context.plan_builder("dev", end=end_ts, skip_tests=True).build()
-    # A real console prints the plan diff, which is what actually triggers evaluation of the
-    # lazy `Plan.missing_intervals` property (and therefore our warning). Force that here, the
-    # same way `TerminalConsole.plan()` would, instead of mocking the console deeper than needed.
-    assert plan.requires_backfill
+        plan = context.plan_builder("dev", end=end_ts, skip_tests=True).build()
+        # A real console prints the plan diff, which is what actually triggers evaluation of the
+        # lazy `Plan.missing_intervals` property (and therefore our warning). Force that here, the
+        # same way `TerminalConsole.plan()` would, instead of mocking the console deeper than needed.
+        assert plan.requires_backfill
 
-    assert mock_console.log_warning.call_count == 1
-    long_message = mock_console.log_warning.call_args[0][1]
-    assert "exploding_model" in long_message
-    assert "normal_model" not in long_message
-
-    _reset_interval_warning_cache()
+        assert mock_console.log_warning.call_count == 1
+        assert len(mock_console.log_warning.call_args[0]) == 1
+        warning_message = mock_console.log_warning.call_args[0][0]
+        assert "exploding_model" in warning_message
+        assert "normal_model" not in warning_message
+        assert "Consider a later model `start`" in warning_message
+    finally:
+        _reset_interval_warning_cache()
 
 
 def test_plan_environment_statements(tmp_path: pathlib.Path):
