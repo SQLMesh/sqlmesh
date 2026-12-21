@@ -761,8 +761,8 @@ class TestContext:
         self._catalogs.append(catalog_name)
 
     def drop_catalog(self, catalog_name: str):
-        if self.dialect == "bigquery":
-            return  # bigquery cannot create/drop catalogs
+        if self.dialect in ("bigquery", "doris"):
+            return  # bigquery and doris cannot drop their built-in catalogs
         if self.dialect == "databricks":
             self.engine_adapter.execute(f"DROP CATALOG IF EXISTS {catalog_name} CASCADE")
         elif self.dialect == "fabric":
