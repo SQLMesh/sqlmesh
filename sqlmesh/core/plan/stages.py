@@ -589,7 +589,13 @@ class PlanStagesBuilder:
     ) -> SnapshotToIntervals:
         return merged_missing_intervals(
             snapshots=snapshots_by_name.values(),
-            start=plan.start,
+            # The displayed start can be rounded to an interval boundary. Initial plans
+            # need the same unrounded start that the preview used to infer model starts.
+            start=(
+                plan.initial_backfill_start
+                if plan.initial_backfill_start is not None
+                else plan.start
+            ),
             end=plan.end,
             execution_time=plan.execution_time,
             restatements={
@@ -601,6 +607,7 @@ class PlanStagesBuilder:
             ignore_cron=plan.ignore_cron,
             start_override_per_model=plan.start_override_per_model,
             end_override_per_model=plan.end_override_per_model,
+            is_initial_plan=plan.is_initial_plan,
         )
 
     def _get_audit_only_snapshots(
