@@ -666,7 +666,23 @@ class SnapshotEvaluator:
                     observation["audit_result"] = audit_result
             results.append(audit_result)
 
-        if wap_id is not None:
+        if wap_id is not None and any(result.blocking and result.count for result in results):
+            logger.info(
+                "Discarding evaluation results for snapshot %s, WAP ID '%s' because a blocking audit failed",
+                snapshot.snapshot_id,
+                wap_id,
+            )
+            try:
+                self.wap_discard_snapshot(snapshot, wap_id, deployability_index)
+            except Exception:
+                # Don't let a cleanup failure mask the blocking audit failure the scheduler raises next.
+                logger.warning(
+                    "Failed to discard WAP ID '%s' for snapshot %s",
+                    wap_id,
+                    snapshot.snapshot_id,
+                    exc_info=True,
+                )
+        elif wap_id is not None:
             logger.info(
                 "Publishing evaluation results for snapshot %s, WAP ID '%s'",
                 snapshot.snapshot_id,
@@ -980,6 +996,17 @@ class SnapshotEvaluator:
         table_name = snapshot.table_name(is_deployable=deployability_index.is_deployable(snapshot))
         adapter = self.get_adapter(snapshot.model_gateway)
         adapter.wap_publish(table_name, wap_id)
+
+    def wap_discard_snapshot(
+        self,
+        snapshot: Snapshot,
+        wap_id: str,
+        deployability_index: t.Optional[DeployabilityIndex],
+    ) -> None:
+        deployability_index = deployability_index or DeployabilityIndex.all_deployable()
+        table_name = snapshot.table_name(is_deployable=deployability_index.is_deployable(snapshot))
+        adapter = self.get_adapter(snapshot.model_gateway)
+        adapter.wap_discard(table_name, wap_id)
 
     def _render_and_insert_snapshot(
         self,
