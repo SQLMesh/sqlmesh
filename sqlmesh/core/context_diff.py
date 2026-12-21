@@ -539,7 +539,11 @@ def _get_stored_parent_forward_only(
                 if version_id == previous_parent_id:
                     version_ids.update(parent_version_ids)
                     break
-                parent_version_ids.append(version_id)
+                # Current versions persist their forward-only provenance in the data version.
+                # Fetch only legacy entries that predate that field, and always test the history
+                # boundary first so it is never mistaken for a missing intermediate entry.
+                if version.forward_only is None:
+                    parent_version_ids.append(version_id)
 
     if not version_ids:
         return {}
