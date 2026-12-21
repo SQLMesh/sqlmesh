@@ -744,10 +744,10 @@ class DorisEngineAdapter(MySQLEngineAdapter):
     # Override: MySQLEngineAdapter emits 'ALTER TABLE t COMMENT = ...', which Doris rejects;
     # Doris requires 'ALTER TABLE t MODIFY COMMENT ...'. No capability flag controls comment ALTER syntax.
     def _build_create_comment_table_exp(
-        self, table: exp.Table, table_comment: str, table_kind: str = "TABLE"
+        self, table: exp.Table, table_comment: t.Optional[str], table_kind: str = "TABLE"
     ) -> str:
         table_sql = table.sql(dialect=self.dialect, identify=True)
-        comment_sql = exp.Literal.string(self._truncate_table_comment(table_comment)).sql(
+        comment_sql = exp.Literal.string(self._truncate_table_comment(table_comment or "")).sql(
             dialect=self.dialect
         )
         return f"ALTER TABLE {table_sql} MODIFY COMMENT {comment_sql}"

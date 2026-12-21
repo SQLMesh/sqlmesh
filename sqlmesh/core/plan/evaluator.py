@@ -382,6 +382,8 @@ class BuiltInPlanEvaluator(PlanEvaluator):
                 allow_destructive_snapshots=plan.allow_destructive_models,
                 allow_additive_snapshots=plan.allow_additive_models,
                 deployability_index=stage.deployability_index,
+                metadata_only_snapshot_ids=stage.metadata_only_snapshot_ids,
+                previous_snapshots=stage.previous_snapshots,
             )
         except NodeExecutionFailedError as ex:
             raise PlanError(str(ex.__cause__) if ex.__cause__ else str(ex))
@@ -409,6 +411,8 @@ class BuiltInPlanEvaluator(PlanEvaluator):
                 deployability_index=stage.deployability_index,
                 on_complete=lambda s: self.console.update_promotion_progress(s, True),
                 snapshots=stage.all_snapshots,
+                previous_snapshots=stage.previous_snapshots,
+                virtual_grants_only=stage.virtual_grants_only,
             )
             if stage.demoted_environment_naming_info:
                 self._demote_snapshots(
@@ -436,6 +440,8 @@ class BuiltInPlanEvaluator(PlanEvaluator):
         snapshots: t.Dict[SnapshotId, Snapshot],
         deployability_index: t.Optional[DeployabilityIndex] = None,
         on_complete: t.Optional[t.Callable[[SnapshotInfoLike], None]] = None,
+        previous_snapshots: t.Optional[t.Dict[SnapshotId, Snapshot]] = None,
+        virtual_grants_only: t.Optional[t.Set[SnapshotId]] = None,
     ) -> None:
         self.snapshot_evaluator.promote(
             target_snapshots,
@@ -452,6 +458,8 @@ class BuiltInPlanEvaluator(PlanEvaluator):
             environment_naming_info=environment_naming_info,
             deployability_index=deployability_index,
             on_complete=on_complete,
+            previous_snapshots=previous_snapshots,
+            virtual_grants_only=virtual_grants_only,
         )
 
     def _demote_snapshots(
