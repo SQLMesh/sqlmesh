@@ -1,6 +1,7 @@
+from datetime import datetime
 import typing as t
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from sqlmesh.core import constants as c
 from sqlmesh.core.environment import EnvironmentStatements, EnvironmentNamingInfo, Environment
 from sqlmesh.core.plan.common import should_force_rebuild
@@ -9,12 +10,17 @@ from sqlmesh.core.state_sync import StateReader
 from sqlmesh.core.scheduler import merged_missing_intervals, SnapshotToIntervals
 from sqlmesh.core.snapshot.definition import (
     DeployabilityIndex,
+    Interval,
     Snapshot,
     SnapshotTableInfo,
     SnapshotId,
+    remove_interval,
     snapshots_to_dag,
+    start_date,
 )
-from sqlmesh.utils.errors import PlanError
+from sqlmesh.utils.dag import DAG
+from sqlmesh.utils.date import now, to_timestamp
+from sqlmesh.utils.errors import ConflictingPlanError, PlanError
 
 
 @dataclass
@@ -110,9 +116,13 @@ class RestatementStage:
     Args:
         all_snapshots: All snapshots in the plan by name. Note that this does not include the snapshots from other environments that will get their
             intervals cleared, it's included here as an optimization to prevent having to re-fetch the current plan's snapshots
+        expected_previous_snapshots: The baseline snapshots by name in the target environment when the plan was created.
+        shared_start_extensions: Backfilled upstream ranges that invalidate descendants using the same prod table.
     """
 
     all_snapshots: t.Dict[str, Snapshot]
+    expected_previous_snapshots: t.Optional[t.Dict[str, SnapshotTableInfo]] = None
+    shared_start_extensions: t.Dict[str, Interval] = field(default_factory=dict)
 
 
 @dataclass
@@ -126,6 +136,7 @@ class BackfillStage:
         all_snapshots: All snapshots in the plan by name.
         deployability_index: Deployability index for this stage.
         before_promote: Whether this stage is before the promotion stage.
+        required_intervals: Intervals needed for an earlier start that must be ready before executing the stage.
     """
 
     snapshot_to_intervals: SnapshotToIntervals
@@ -133,6 +144,7 @@ class BackfillStage:
     all_snapshots: t.Dict[str, Snapshot]
     deployability_index: DeployabilityIndex
     before_promote: bool = True
+    required_intervals: SnapshotToIntervals = field(default_factory=dict)
 
 
 @dataclass
@@ -313,6 +325,24 @@ class PlanStagesBuilder:
                 elif snapshot.snapshot_id in after_promote_snapshots:
                     missing_intervals_after_promote[snapshot] = intervals
 
+        start_extensions = {
+            name: interval
+            for name, interval in plan.start_extensions.items()
+            if not (plan.skip_backfill or plan.empty_backfill)
+            and plan.is_selected_for_backfill(name)
+        }
+        required_before_promote, required_after_promote = self._required_start_extension_backfills(
+            plan,
+            snapshots_by_name,
+            deployability_index,
+            start_extensions,
+            before_promote_snapshots,
+            after_promote_snapshots,
+            missing_intervals_before_promote,
+            missing_intervals_after_promote,
+            dag,
+        )
+
         promoted_snapshots, demoted_snapshots, demoted_environment_naming_info = (
             self._get_promoted_demoted_snapshots(plan, existing_environment)
         )
@@ -359,6 +389,7 @@ class PlanStagesBuilder:
                     },
                     all_snapshots=snapshots_by_name,
                     deployability_index=deployability_index,
+                    required_intervals=required_before_promote,
                 )
             )
         elif not needs_backfill:
@@ -377,7 +408,14 @@ class PlanStagesBuilder:
         # in addition, when we update intervals in state, we only clear intervals from dev snapshots to force dev models to be backfilled based on the new prod data.
         # we can leave prod intervals alone because by the time this plan finishes, the intervals in state have not actually changed, since restatement replaces
         # data for existing intervals and does not produce new ones
-        restatement_stage = self._get_restatement_stage(plan, snapshots_by_name)
+        shared_extensions = {
+            name: interval
+            for name, interval in start_extensions.items()
+            if not plan.is_dev and snapshots_by_name[name].virtual_environment_mode.is_full
+        }
+        restatement_stage = self._get_restatement_stage(
+            plan, snapshots_by_name, existing_environment, shared_extensions
+        )
         if restatement_stage:
             stages.append(restatement_stage)
 
@@ -413,6 +451,7 @@ class PlanStagesBuilder:
                     },
                     all_snapshots=snapshots_by_name,
                     deployability_index=deployability_index,
+                    required_intervals=required_after_promote,
                 )
             )
 
@@ -473,20 +512,176 @@ class PlanStagesBuilder:
         )
 
     def _get_restatement_stage(
-        self, plan: EvaluatablePlan, snapshots_by_name: t.Dict[str, Snapshot]
+        self,
+        plan: EvaluatablePlan,
+        snapshots_by_name: t.Dict[str, Snapshot],
+        existing_environment: t.Optional[Environment] = None,
+        shared_start_extensions: t.Optional[t.Dict[str, Interval]] = None,
     ) -> t.Optional[RestatementStage]:
-        if plan.restate_all_snapshots:
+        if plan.restate_all_snapshots or shared_start_extensions:
             if plan.is_dev:
                 raise PlanError(
                     "Clearing intervals from state across dev model versions is only valid for prod plans"
                 )
 
-            if plan.restatements:
+            if plan.restatements or shared_start_extensions:
+                expected_previous_snapshots: t.Optional[t.Dict[str, SnapshotTableInfo]] = None
+                previous_env_snapshots = getattr(plan, "previous_environment_snapshots", None)
+                if isinstance(previous_env_snapshots, dict):
+                    expected_previous_snapshots = previous_env_snapshots
+                else:
+                    ensure_finalized = getattr(plan, "ensure_finalized_snapshots", False) is True
+                    if existing_environment is None:
+                        existing_environment = self.state_reader.get_environment(
+                            plan.environment.name
+                        )
+                    if (
+                        isinstance(existing_environment, Environment)
+                        and not existing_environment.expired
+                        and existing_environment.plan_id
+                        not in (plan.environment.previous_plan_id, plan.environment.plan_id)
+                        and (
+                            not ensure_finalized
+                            or plan.environment.previous_finalized_snapshots is None
+                        )
+                    ):
+                        raise ConflictingPlanError(
+                            "Another plan updated the target environment before the restatement. "
+                            "Build a new plan and try again."
+                        )
+                    if isinstance(existing_environment, Environment) and (
+                        plan.environment.previous_finalized_snapshots is None
+                        or existing_environment.plan_id == plan.environment.previous_plan_id
+                    ):
+                        if existing_environment.expired:
+                            expected_previous_snapshots = {}
+                        else:
+                            baseline = (
+                                existing_environment.finalized_or_current_snapshots
+                                if ensure_finalized
+                                else existing_environment.snapshots
+                            )
+                            expected_previous_snapshots = {s.name: s.table_info for s in baseline}
+                    elif plan.environment.previous_finalized_snapshots is not None:
+                        expected_previous_snapshots = {
+                            s.name: s.table_info
+                            for s in plan.environment.previous_finalized_snapshots
+                        }
+                    elif existing_environment is None:
+                        expected_previous_snapshots = {}
+
                 return RestatementStage(
                     all_snapshots=snapshots_by_name,
+                    expected_previous_snapshots=expected_previous_snapshots,
+                    shared_start_extensions=shared_start_extensions or {},
                 )
 
         return None
+
+    @staticmethod
+    def _required_start_extension_backfills(
+        plan: EvaluatablePlan,
+        snapshots_by_name: t.Dict[str, Snapshot],
+        deployability_index: DeployabilityIndex,
+        start_extensions: t.Dict[str, Interval],
+        before_promote_snapshots: t.Set[SnapshotId],
+        after_promote_snapshots: t.Set[SnapshotId],
+        before_promote: SnapshotToIntervals,
+        after_promote: SnapshotToIntervals,
+        dag: DAG[SnapshotId],
+    ) -> t.Tuple[SnapshotToIntervals, SnapshotToIntervals]:
+        if not start_extensions or (plan.is_dev and not plan.start_extension_restatements):
+            return {}, {}
+
+        snapshots_by_id = {s.snapshot_id: s for s in snapshots_by_name.values()}
+        start_cache: t.Dict[str, datetime] = {}
+        relative_to = plan.execution_time or now()
+
+        requirements: SnapshotToIntervals = {}
+        for name, interval in start_extensions.items():
+            snapshot = snapshots_by_name[name]
+            remaining = [interval]
+            existing = (
+                snapshot.intervals
+                if deployability_index.is_representative(snapshot)
+                else snapshot.dev_intervals
+            )
+            for start, end in existing:
+                remaining = remove_interval(remaining, start, end)
+            if remaining:
+                requirements[snapshot] = remaining
+        for name in plan.start_extension_restatements:
+            snapshot = snapshots_by_name[name]
+            start, end = plan.restatements[name]
+            snapshot_start_ts = to_timestamp(
+                snapshot.node.interval_unit.cron_floor(
+                    start_date(snapshot, snapshots_by_id, start_cache, relative_to=relative_to)
+                )
+            )
+            effective_start = max(start, snapshot_start_ts)
+            effective_end = end
+            if snapshot.node.end:
+                effective_end = min(
+                    effective_end,
+                    snapshot.inclusive_exclusive(
+                        snapshot.node.end, snapshot.node.end, strict=False
+                    )[1],
+                )
+            if effective_start >= effective_end:
+                continue
+            existing = (
+                snapshot.intervals
+                if deployability_index.is_representative(snapshot)
+                else snapshot.dev_intervals
+            )
+            stale = [
+                (max(effective_start, low), min(effective_end, high))
+                for low, high in existing
+                if low < effective_end and effective_start < high
+            ]
+            if stale:
+                requirements.setdefault(snapshot, []).extend(stale)
+
+        for name in start_extensions:
+            upstream = snapshots_by_name[name]
+            if upstream not in requirements or upstream.snapshot_id not in after_promote_snapshots:
+                continue
+            for downstream_id in dag.downstream(upstream.snapshot_id):
+                if (
+                    downstream_id.name in plan.start_extension_restatements
+                    and downstream_id in before_promote_snapshots
+                ):
+                    raise PlanError(
+                        f"Model '{upstream.name}' cannot backfill all intervals needed for an earlier start "
+                        "before promotion. Apply the plan when the full range can be backfilled."
+                    )
+
+        required_before_promote: SnapshotToIntervals = {}
+        required_after_promote: SnapshotToIntervals = {}
+        for snapshot, required in requirements.items():
+            if snapshot.snapshot_id in before_promote_snapshots:
+                stage_intervals = before_promote.get(snapshot, [])
+                target = required_before_promote
+            elif snapshot.snapshot_id in after_promote_snapshots:
+                stage_intervals = after_promote.get(snapshot, [])
+                target = required_after_promote
+            else:
+                stage_intervals = []
+                target = required_before_promote
+
+            remaining = required
+            # Ensure every required interval is actually scheduled for backfill so a downstream
+            # model can never complete against an upstream that cannot supply the extended range.
+            for start, end in stage_intervals:
+                remaining = remove_interval(remaining, start, end)
+            if remaining:
+                raise PlanError(
+                    f"Model '{snapshot.name}' cannot backfill all intervals needed for an earlier start "
+                    "before promotion. Apply the plan when the full range can be backfilled."
+                )
+            target[snapshot] = required
+
+        return required_before_promote, required_after_promote
 
     def _get_physical_layer_update_stage(
         self,
