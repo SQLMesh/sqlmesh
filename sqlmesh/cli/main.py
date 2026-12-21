@@ -1005,10 +1005,7 @@ def ui(ctx: click.Context, host: str, port: int, mode: str) -> None:
     """Start a browser-based SQLMesh UI."""
     from sqlmesh.core.console import get_console
 
-    get_console().log_warning(
-        "The UI is deprecated and will be removed in a future version. Please use the SQLMesh VSCode extension instead. "
-        "Learn more at https://sqlmesh.readthedocs.io/en/stable/guides/vscode/"
-    )
+    get_console().log_warning("The UI is deprecated and will be removed in a future version.")
 
     try:
         import uvicorn

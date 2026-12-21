@@ -1,4 +1,5 @@
 from pathlib import Path
+from lsprotocol import types
 
 from sqlmesh.core.context import Context
 from sqlmesh.lsp.context import LSPContext, ModelTarget
@@ -91,3 +92,17 @@ def test_context_get_or_load_from_no_context_via_workspace_folder():
     assert isinstance(lsp_context, LSPContext)
     assert isinstance(server.context_state, ContextLoaded)
     assert server.context_state.lsp_context is lsp_context
+
+
+def test_initialize_shows_deprecation_warning():
+    server = SQLMeshLanguageServer(context_class=Context)
+    messages = []
+    server.server.show_message = lambda message, msg_type: messages.append((message, msg_type))
+
+    initialize = server.server.lsp.fm.features[types.INITIALIZE]
+    initialize(types.InitializeParams(capabilities=types.ClientCapabilities()))
+
+    assert (
+        "The SQLMesh VSCode extension is deprecated and will be removed in a future version.",
+        types.MessageType.Warning,
+    ) in messages
