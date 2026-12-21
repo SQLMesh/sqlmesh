@@ -1169,6 +1169,14 @@ class Snapshot(PydanticModel, SnapshotInfoMixin):
         """Whether the snapshot has been categorized."""
         return self.change_category is not None and self.version is not None
 
+    @property
+    def reuses_previous_version(self) -> bool:
+        return bool(self.previous_version and self.previous_version.version == self.version)
+
+    @property
+    def reuses_pinned_version(self) -> bool:
+        return bool(self.is_model and self.model.physical_version and self.reuses_previous_version)
+
     def table_name(self, is_deployable: bool = True) -> str:
         """Full table name pointing to the materialized location of the snapshot.
 
@@ -1516,7 +1524,7 @@ class Snapshot(PydanticModel, SnapshotInfoMixin):
     def requires_schema_migration_in_prod(self) -> bool:
         """Returns whether or not this snapshot requires a schema migration when deployed to production."""
         return self.supports_schema_migration_in_prod and (
-            (self.previous_version and self.previous_version.version == self.version)
+            self.reuses_previous_version
             or self.model.forward_only
             or bool(self.model.physical_version)
             or not self.virtual_environment_mode.is_full
@@ -1713,6 +1721,7 @@ class DeployabilityIndex(PydanticModel, frozen=True):
                 if (
                     snapshot.is_forward_only
                     or snapshot.is_indirect_non_breaking
+                    or (snapshot.is_paused and snapshot.reuses_pinned_version)
                     or is_forward_only_model
                     or has_auto_restatement
                     or not is_valid_start
