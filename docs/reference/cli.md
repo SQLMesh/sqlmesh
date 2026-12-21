@@ -33,6 +33,7 @@ Commands:
   evaluate                Evaluate a model and return a dataframe with a...
   fetchdf                 Run a SQL query and display the results.
   format                  Format all SQL models and audits.
+  manifest                Export model lineage in dbt manifest v12 format.
   info                    Print information about a SQLMesh project.
   init                    Create a new SQLMesh repository.
   invalidate              Invalidate the target environment, forcing its...
@@ -250,6 +251,25 @@ Options:
                               actually format anything).
   --help                      Show this message and exit.
 ```
+
+## manifest
+
+Run `sqlmesh manifest` to write `target/manifest.json` under the project root.
+Use `sqlmesh manifest --output artifacts/manifest.json` to choose a path relative
+to the working directory. The command creates missing directories and replaces
+an existing file at the destination. Choose a separate output path if dbt also
+writes to this project.
+
+The export follows the [dbt manifest v12 schema](https://schemas.getdbt.com/dbt/manifest/v12.json).
+It uses the locally loaded project without loading SQLMesh state. Models and seeds
+appear in `nodes`. External models and undeclared upstream tables appear in
+`sources`. The `parent_map` and `child_map` fields describe direct dependencies.
+The package name defaults to the project directory name when `project` is unset.
+
+Use this artifact for metadata and lineage. SQL models include their SQLMesh
+query in `raw_code`. The export omits compiled SQL and Python source code.
+It leaves dbt-specific collections such as macros and exposures empty and
+does not translate audits into dbt tests.
 
 ## info
 

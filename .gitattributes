@@ -3,3 +3,6 @@
 # Ignore line endings for files already committed with CRLF
 tests/fixtures/dbt/jaffle_shop_duckdb/seeds/raw_orders.csv -text
 web/**/OFL.txt -text
+
+# Keep the upstream dbt schema out of language statistics and collapse its diff.
+tests/fixtures/dbt/manifest-v12.json linguist-vendored=true linguist-generated=true
