@@ -393,10 +393,12 @@ class DorisEngineAdapter(MySQLEngineAdapter):
         return None
 
     # Override: Base EngineAdapter raises NotImplementedError; Doris switches the active
-    # catalog with `SWITCH <catalog>`.
+    # catalog with `SWITCH <catalog>` and clears the data object cache so unqualified
+    # metadata misses from the prior catalog do not hide objects in the new catalog.
     def set_current_catalog(self, catalog: str) -> None:
         catalog_sql = exp.to_identifier(catalog, quoted=True).sql(dialect=self.dialect)
         self.execute(f"SWITCH {catalog_sql}")
+        self._clear_data_object_cache()
 
     # Override: PandasNativeFetchDFSupportMixin._fetch_native_df passes the raw pooled
     # connection to pandas without opening self.cursor, skipping _cursor_init

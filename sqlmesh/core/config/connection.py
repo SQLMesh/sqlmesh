@@ -1360,8 +1360,8 @@ class RedshiftConnectionConfig(ConnectionConfig):
         database: The name of the database instance to connect to.
         host: The hostname of the Amazon Redshift cluster.
         port: The port number of the Amazon Redshift cluster. Default value is 5439.
-        source_address: No description provided
-        unix_sock: No description provided
+        source_address: The source IP address that initiates the connection to the Amazon Redshift cluster.
+        unix_sock: The path to a Unix socket file to connect through instead of a TCP host and port.
         ssl: Is SSL enabled. Default value is ``True``. SSL must be enabled when authenticating using IAM.
         sslmode: The security of the connection to the Amazon Redshift cluster. 'verify-ca' and 'verify-full' are supported.
         timeout: The number of seconds before the connection to the server will timeout. By default there is no timeout.

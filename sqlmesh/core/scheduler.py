@@ -554,7 +554,11 @@ class Scheduler:
                 snapshot = self.snapshots_by_name[node.snapshot_name]
 
                 if isinstance(node, EvaluateNode):
-                    self.console.start_snapshot_evaluation_progress(snapshot)
+                    self.console.start_snapshot_evaluation_progress(snapshot, audit_only=audit_only)
+                    if not audit_only:
+                        self.console.start_snapshot_evaluation_batch(
+                            snapshot, node.interval, node.batch_index
+                        )
                     execution_start_ts = now_timestamp()
                     evaluation_duration_ms: t.Optional[int] = None
                     start, end = node.interval
@@ -616,6 +620,7 @@ class Scheduler:
                             evaluation_duration_ms,
                             num_audits - num_audits_failed,
                             num_audits_failed,
+                            audit_only=audit_only,
                             execution_stats=execution_stats,
                             auto_restatement_triggers=auto_restatement_triggers.get(
                                 snapshot.snapshot_id

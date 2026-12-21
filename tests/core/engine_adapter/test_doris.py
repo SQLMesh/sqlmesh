@@ -952,3 +952,36 @@ def test_alter_table_preserves_column_comments_with_catalog(make_mocked_engine_a
         "ALTER TABLE `iceberg`.`rv`.`cur` MODIFY COLUMN `x` VARCHAR(20)",
         "ALTER TABLE `iceberg`.`rv`.`cur` MODIFY COLUMN `x` COMMENT 'ext comment'",
     ]
+
+
+def test_set_current_catalog_clears_data_object_cache(
+    make_mocked_engine_adapter: t.Callable, mocker: MockerFixture
+):
+    adapter = make_mocked_engine_adapter(DorisEngineAdapter, patch_get_data_objects=False)
+    current_catalog_mock = mocker.patch.object(
+        adapter, "get_current_catalog", return_value="iceberg"
+    )
+    fetchdf_mock = mocker.patch.object(
+        adapter,
+        "fetchdf",
+        return_value=pd.DataFrame(columns=["name", "schema_name", "type"]),
+    )
+
+    assert adapter.get_data_objects("analytics", {"events"}, safe_to_cache=True) == []
+    assert adapter.table_exists("analytics.events") is False
+    assert to_sql_calls(adapter) == []
+
+    adapter.set_current_catalog("internal")
+    current_catalog_mock.return_value = "internal"
+    fetchdf_mock.return_value = pd.DataFrame(
+        [{"name": "events", "schema_name": "analytics", "type": "table"}]
+    )
+
+    assert adapter.get_data_objects("analytics", {"events"}, safe_to_cache=True) == [
+        DataObject(catalog="internal", schema="analytics", name="events", type=DataObjectType.TABLE)
+    ]
+    assert adapter.table_exists("analytics.events") is True
+    assert to_sql_calls(adapter) == [
+        "SWITCH `internal`",
+        "DESCRIBE `analytics`.`events`",
+    ]
