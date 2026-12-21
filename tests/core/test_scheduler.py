@@ -649,6 +649,60 @@ def test_audit_failure_notifications(
     assert notify_mock.call_count == 1
 
 
+def test_audit_failure_uses_model_gateway_dialect(
+    scheduler: Scheduler, waiter_names: Snapshot, mocker: MockerFixture
+):
+    mocker.patch("sqlmesh.core.scheduler.SnapshotEvaluator.evaluate", mocker.Mock())
+    evaluator_audit_mock = mocker.Mock()
+    mocker.patch("sqlmesh.core.scheduler.SnapshotEvaluator.audit", evaluator_audit_mock)
+    notify_mock = mocker.Mock()
+    mocker.patch("sqlmesh.core.notification_target.NotificationTargetManager.notify", notify_mock)
+    log_warning_mock = mocker.patch.object(scheduler.console, "log_warning")
+
+    # The audit query runs on the model's gateway, whose dialect differs from the default gateway's
+    default_dialect = scheduler.snapshot_evaluator.adapter.dialect
+    gateway_adapter = mocker.Mock()
+    gateway_adapter.dialect = "bigquery"
+    assert gateway_adapter.dialect != default_dialect
+    mocker.patch.dict(scheduler.snapshot_evaluator.adapters, {"other_gateway": gateway_adapter})
+    mocker.patch.object(
+        Snapshot, "model_gateway", new_callable=mocker.PropertyMock, return_value="other_gateway"
+    )
+
+    audit = first(waiter_names.model.audit_definitions.values())
+    query = waiter_names.model.render_query_or_raise()
+    assert query.sql("bigquery") != query.sql(default_dialect)
+
+    def _evaluate(blocking: bool) -> None:
+        evaluator_audit_mock.return_value = [
+            AuditResult(
+                audit=audit,
+                audit_args={},
+                model=waiter_names.model,
+                query=query,
+                count=1,
+                blocking=blocking,
+            )
+        ]
+        scheduler.evaluate(
+            waiter_names,
+            to_datetime("2022-01-01"),
+            to_datetime("2022-01-02"),
+            to_datetime("2022-01-03"),
+            DeployabilityIndex.all_deployable(),
+            0,
+            environment_naming_info=EnvironmentNamingInfo(),
+        )
+
+    _evaluate(blocking=False)
+    assert notify_mock.call_args[0][1].adapter_dialect == "bigquery"
+    assert log_warning_mock.call_args[0][1].endswith(query.sql("bigquery"))
+
+    with pytest.raises(NodeAuditsErrors) as ex:
+        _evaluate(blocking=True)
+    assert [error.adapter_dialect for error in ex.value.errors] == ["bigquery"]
+
+
 def test_interval_diff():
     assert interval_diff([(1, 2)], []) == [(1, 2)]
     assert interval_diff([(1, 2)], [(1, 2)]) == []
