@@ -114,7 +114,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ['3.9', '3.10', '3.11', '3.12', '3.13']
+        python-version: ['3.10', '3.11', '3.12', '3.13']
     env:
       PYTEST_XDIST_AUTO_NUM_WORKERS: 2
       UV: '1'
@@ -146,7 +146,6 @@ jobs:
           source .venv/bin/activate
           make py-style
       - name: Exercise the benchmarks
-        if: matrix.python-version != '3.9'
         run: |
           source .venv/bin/activate
           make benchmark-ci
