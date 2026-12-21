@@ -781,6 +781,11 @@ def _create_parser(expression_type: t.Type[exp.Expr], table_keys: t.List[str]) -
             elif key == "expression":
                 value = self._parse_conjunction()
             elif key == "partitioned_by":
+                # Consume an optional `=` up front: some dialects' `_parse_partitioned_by`
+                # (e.g. ClickHouse) don't accept it, and for the others it would end up in
+                # the SQL captured in `meta["sql"]` below, which can't be parsed back from state.
+                if self._match(TokenType.EQ):
+                    start = self._curr
                 partitioned_by = self._parse_partitioned_by()
                 if isinstance(partitioned_by.this, exp.Schema):
                     value = exp.tuple_(*partitioned_by.this.expressions)
