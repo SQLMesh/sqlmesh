@@ -2206,6 +2206,559 @@ def test_render_definition_with_grants():
     assert default_model.grants_target_layer == GrantsTargetLayer.VIRTUAL  # default value
 
 
+def test_model_defaults_grants_merge_matrix():
+    """Corner cases 1-13 from the #5602 plan: SQL model_defaults.grants merge behavior."""
+    from sqlmesh.core.model.definition import _create_model
+    from sqlmesh.core.model.meta import GrantsTargetLayer
+
+    defaults = {"grants": {"select": ["analyst_role"], "insert": ["writer_role"]}}
+
+    # 1. Defaults, and a model with no grants: the model gets the defaults.
+    m = load_sql_based_model(
+        d.parse("MODEL (name db.m1, kind FULL); SELECT 1 AS c"), defaults=defaults
+    )
+    assert m.grants == {"select": ["analyst_role"], "insert": ["writer_role"]}
+
+    # 2. A model overriding one privilege: its list replaces, others are kept.
+    m = load_sql_based_model(
+        d.parse("MODEL (name db.m2, kind FULL, grants ('select' = ['only_me'])); SELECT 1 AS c"),
+        defaults=defaults,
+    )
+    assert m.grants == {"select": ["only_me"], "insert": ["writer_role"]}
+
+    # 3. Case-insensitive match: SELECT in the model vs select in defaults is the same privilege,
+    # and the model's casing wins.
+    m = load_sql_based_model(
+        d.parse("MODEL (name db.m3, kind FULL, grants ('SELECT' = ['x'])); SELECT 1 AS c"),
+        defaults=defaults,
+    )
+    assert m.grants == {"SELECT": ["x"], "insert": ["writer_role"]}
+
+    # 4. The model drops one inherited privilege via NULL; the other remains.
+    m = load_sql_based_model(
+        d.parse("MODEL (name db.m4, kind FULL, grants ('select' = NULL)); SELECT 1 AS c"),
+        defaults=defaults,
+    )
+    assert m.grants == {"insert": ["writer_role"]}
+
+    # 4b. Dropping every privilege leaves nothing -> unmanaged (None), not {}.
+    single_default = {"grants": {"select": ["analyst_role"]}}
+    m = load_sql_based_model(
+        d.parse("MODEL (name db.m4b, kind FULL, grants ('select' = NULL)); SELECT 1 AS c"),
+        defaults=single_default,
+    )
+    assert m.grants is None
+
+    # 5. grants NULL -> None (unmanaged); grants () -> {} (managed, revoke-all).
+    m_null = load_sql_based_model(
+        d.parse("MODEL (name db.m5a, kind FULL, grants NULL); SELECT 1 AS c"),
+        defaults=defaults,
+    )
+    assert m_null.grants is None
+    m_empty = load_sql_based_model(
+        d.parse("MODEL (name db.m5b, kind FULL, grants ()); SELECT 1 AS c"),
+        defaults=defaults,
+    )
+    assert m_empty.grants == {}
+
+    # 6. A conditional macro that renders to NULL opts out, same as a literal NULL.
+    m_cond = load_sql_based_model(
+        d.parse(
+            "MODEL (name db.m6, kind FULL, grants @IF(TRUE, NULL, ('select' = ['x']))); "
+            "SELECT 1 AS c"
+        ),
+        defaults=defaults,
+    )
+    assert m_cond.grants is None
+
+    # 7. An EMBEDDED model with default grants: no error, grants is None, default layer kept.
+    m_embedded = load_sql_based_model(
+        d.parse("MODEL (name db.m7, kind EMBEDDED); SELECT 1 AS c"), defaults=defaults
+    )
+    assert m_embedded.grants is None
+    assert m_embedded.grants_target_layer == GrantsTargetLayer.VIRTUAL
+
+    # 8. An explicit grant on an EMBEDDED model still raises.
+    with pytest.raises(Exception, match="grants cannot be set for EMBEDDED models"):
+        load_sql_based_model(
+            d.parse("MODEL (name db.m8, kind EMBEDDED, grants ('select' = ['x'])); SELECT 1 AS c")
+        )
+
+    # 9. External models don't inherit default grants either (EXTERNAL doesn't support them).
+    external = create_external_model("db.m9", columns={"c": exp.DataType.build("int")})
+    m_external = _create_model(
+        type(external),
+        "db.m9",
+        columns={"c": exp.DataType.build("int")},
+        defaults=defaults,
+    )
+    assert m_external.grants is None  # type: ignore[union-attr]
+
+    # 12. A macro in a default grantee renders.
+    macro_defaults = {"grants": {"select": ["@VAR('bi_role')"]}}
+    m_macro = load_sql_based_model(
+        d.parse("MODEL (name db.m12, kind FULL); SELECT 1 AS c"),
+        defaults=macro_defaults,
+        variables={"bi_role": "resolved_role"},
+    )
+    assert m_macro.grants == {"select": ["resolved_role"]}
+
+    # 13. Validation errors raise ConfigError mentioning model_defaults.grants.
+    with pytest.raises(ConfigError, match="model_defaults.grants"):
+        ModelDefaultsConfig(dialect="duckdb", grants={"select": [None]})  # type: ignore[dict-item]
+
+
+def test_model_defaults_grants_python_model():
+    """Corner case 10: a Python model's own grants merge the same way as SQL models."""
+    from sqlmesh.core.model import model
+
+    @model(
+        "db.py_model",
+        is_sql=False,
+        columns={"c": "int"},
+        grants={"select": ["only_me"]},
+    )
+    def execute(context, **kwargs):  # pragma: no cover - not executed by this test
+        import pandas as pd
+
+        return pd.DataFrame({"c": [1]})
+
+    py_model = model.get_registry()["db.py_model"].model(
+        module_path=Path("."),
+        path=Path("."),
+        defaults={"grants": {"select": ["analyst_role"], "insert": ["writer_role"]}},
+    )
+    assert py_model.grants == {"select": ["only_me"], "insert": ["writer_role"]}
+
+
+def test_model_defaults_grants_target_layer_only_no_grants_no_hash_change():
+    """Corner case 15: grants_target_layer default alone, with no grants, changes nothing."""
+    from sqlmesh.core.model.meta import GrantsTargetLayer
+
+    without_default = load_sql_based_model(d.parse("MODEL (name db.m15, kind FULL); SELECT 1 AS c"))
+    with_default = load_sql_based_model(
+        d.parse("MODEL (name db.m15, kind FULL); SELECT 1 AS c"),
+        defaults={"grants_target_layer": "all"},
+    )
+    assert with_default.grants is None
+    assert with_default.grants_target_layer == GrantsTargetLayer.VIRTUAL  # unaffected
+    assert with_default.metadata_hash == without_default.metadata_hash
+
+
+def test_model_defaults_grants_hashing():
+    """Corner case 14: enabling default grants is a metadata-only change for non-seed kinds."""
+    base = load_sql_based_model(d.parse("MODEL (name db.m14, kind FULL); SELECT 1 AS c"))
+    with_grants = load_sql_based_model(
+        d.parse("MODEL (name db.m14, kind FULL); SELECT 1 AS c"),
+        defaults={"grants": {"select": ["analyst_role"]}},
+    )
+    assert base.grants is None
+    assert with_grants.grants == {"select": ["analyst_role"]}
+    assert base.data_hash == with_grants.data_hash
+    assert base.metadata_hash != with_grants.metadata_hash
+
+    # Adding one more default grantee is also a metadata-only change.
+    with_more_grants = load_sql_based_model(
+        d.parse("MODEL (name db.m14, kind FULL); SELECT 1 AS c"),
+        defaults={"grants": {"select": ["analyst_role", "bi_role"]}},
+    )
+    assert with_grants.data_hash == with_more_grants.data_hash
+    assert with_grants.metadata_hash != with_more_grants.metadata_hash
+
+    # EMBEDDED (doesn't support grants) keeps its hash unchanged when defaults are enabled.
+    embedded_base = load_sql_based_model(
+        d.parse("MODEL (name db.m14e, kind EMBEDDED); SELECT 1 AS c")
+    )
+    embedded_with_defaults = load_sql_based_model(
+        d.parse("MODEL (name db.m14e, kind EMBEDDED); SELECT 1 AS c"),
+        defaults={"grants": {"select": ["analyst_role"]}},
+    )
+    assert embedded_base.metadata_hash == embedded_with_defaults.metadata_hash
+    assert embedded_base.data_hash == embedded_with_defaults.data_hash
+
+
+def test_model_defaults_grants_seed_data_hash_change(tmp_path: Path):
+    """Corner case 14: enabling default grants changes a *seed*'s data hash (reload expected)."""
+    csv_path = tmp_path / "seed.csv"
+    csv_path.write_text("id\n1\n")
+
+    base = create_seed_model("db.seed_m", SeedKind(path=str(csv_path)))
+    with_grants = create_seed_model(
+        "db.seed_m",
+        SeedKind(path=str(csv_path)),
+        defaults={"grants": {"select": ["analyst_role"]}},
+    )
+    assert base.grants is None
+    assert with_grants.grants == {"select": ["analyst_role"]}
+    assert base.data_hash != with_grants.data_hash
+
+
+def test_model_defaults_grants_python_removal_markers():
+    """Python per-privilege None markers and whole-field macros rendering to NULL opt out."""
+    from sqlmesh.core.model import model
+
+    defaults = {
+        "grants": {
+            "select": ["analyst_role"],
+            "insert": ["writer_role"],
+            "update": ["ops_role"],
+        }
+    }
+
+    @model(
+        "db.py_grants_drop_one",
+        is_sql=False,
+        columns={"c": "int"},
+        grants={"select": None, "insert": ["custom"]},
+    )
+    def exec_drop_one(context, **kwargs):  # pragma: no cover
+        return []
+
+    py_drop_one = model.get_registry()["db.py_grants_drop_one"].model(
+        module_path=Path("."),
+        path=Path("."),
+        defaults=defaults,
+    )
+    assert py_drop_one.grants == {"insert": ["custom"], "update": ["ops_role"]}
+
+    # Without defaults, per-privilege None markers are cleanly dropped instead of raising.
+    py_drop_one_no_defaults = model.get_registry()["db.py_grants_drop_one"].model(
+        module_path=Path("."),
+        path=Path("."),
+    )
+    assert py_drop_one_no_defaults.grants == {"insert": ["custom"]}
+
+    @model(
+        "db.py_grants_drop_all",
+        is_sql=False,
+        columns={"c": "int"},
+        grants={"select": None},
+    )
+    def exec_drop_all(context, **kwargs):  # pragma: no cover
+        return []
+
+    py_drop_all = model.get_registry()["db.py_grants_drop_all"].model(
+        module_path=Path("."),
+        path=Path("."),
+        defaults={"grants": {"select": ["analyst_role"]}},
+    )
+    assert py_drop_all.grants is None
+    assert (
+        model.get_registry()["db.py_grants_drop_all"]
+        .model(module_path=Path("."), path=Path("."))
+        .grants
+        is None
+    )
+
+    @model(
+        "db.py_grants_macro_null_whole",
+        is_sql=False,
+        columns={"c": "int"},
+        grants="@IF(TRUE, NULL, ('select' = ['custom']))",
+    )
+    def exec_macro_null_whole(context, **kwargs):  # pragma: no cover
+        return []
+
+    py_macro_null_whole = model.get_registry()["db.py_grants_macro_null_whole"].model(
+        module_path=Path("."),
+        path=Path("."),
+        defaults=defaults,
+    )
+    assert py_macro_null_whole.grants is None
+
+    @model(
+        "db.py_grants_macro_null_priv",
+        is_sql=False,
+        columns={"c": "int"},
+        grants={"select": "@IF(TRUE, NULL, ['custom'])", "insert": ["custom"]},
+    )
+    def exec_macro_null_priv(context, **kwargs):  # pragma: no cover
+        return []
+
+    py_macro_null_priv = model.get_registry()["db.py_grants_macro_null_priv"].model(
+        module_path=Path("."),
+        path=Path("."),
+        defaults=defaults,
+    )
+    assert py_macro_null_priv.grants == {"insert": ["custom"], "update": ["ops_role"]}
+
+    @model(
+        "db.py_grants_literal_none",
+        is_sql=False,
+        columns={"c": "int"},
+        grants=None,
+    )
+    def exec_literal_none(context, **kwargs):  # pragma: no cover
+        return []
+
+    py_literal_none = model.get_registry()["db.py_grants_literal_none"].model(
+        module_path=Path("."),
+        path=Path("."),
+        defaults=defaults,
+    )
+    assert py_literal_none.grants is None
+
+
+def test_model_defaults_grants_empty_list_and_empty_dict_overrides():
+    """Explicit empty grantee lists and empty grants dicts are preserved as overrides."""
+    from sqlmesh.core.model import model
+    from sqlmesh.core.model.meta import GrantsTargetLayer
+
+    defaults = {
+        "grants": {"select": ["analyst_role"], "insert": ["writer_role"]},
+        "grants_target_layer": "all",
+    }
+
+    @model(
+        "db.py_grants_empty_list",
+        is_sql=False,
+        columns={"c": "int"},
+        grants={"select": []},
+    )
+    def exec_empty_list(context, **kwargs):  # pragma: no cover
+        return []
+
+    # Without defaults: remains managed with empty select grantees so sync can revoke SELECT.
+    py_no_defaults = model.get_registry()["db.py_grants_empty_list"].model(
+        module_path=Path("."),
+        path=Path("."),
+    )
+    assert py_no_defaults.grants == {"select": []}
+
+    # With defaults: select stays [] (does not inherit default select); insert is inherited.
+    py_with_defaults = model.get_registry()["db.py_grants_empty_list"].model(
+        module_path=Path("."),
+        path=Path("."),
+        defaults=defaults,
+    )
+    assert py_with_defaults.grants == {"select": [], "insert": ["writer_role"]}
+    assert py_with_defaults.grants_target_layer == GrantsTargetLayer.ALL
+
+    # SQL `grants ('select' = [])` with defaults behaves identically.
+    sql_empty_list = load_sql_based_model(
+        d.parse("MODEL (name db.sql_empty_list, kind FULL, grants ('select' = [])); SELECT 1 AS c"),
+        defaults=defaults,
+    )
+    assert sql_empty_list.grants == {"select": [], "insert": ["writer_role"]}
+
+    # Managed-empty `grants ()` / Python `grants={}` must NOT receive default grants_target_layer.
+    sql_empty = load_sql_based_model(
+        d.parse("MODEL (name db.sql_empty_grants, kind FULL, grants ()); SELECT 1 AS c"),
+        defaults=defaults,
+    )
+    assert sql_empty.grants == {}
+    assert sql_empty.grants_target_layer == GrantsTargetLayer.VIRTUAL
+
+    sql_empty_layer_only = load_sql_based_model(
+        d.parse("MODEL (name db.sql_empty_layer_only, kind FULL, grants ()); SELECT 1 AS c"),
+        defaults={"grants_target_layer": "all"},
+    )
+    assert sql_empty_layer_only.grants == {}
+    assert sql_empty_layer_only.grants_target_layer == GrantsTargetLayer.VIRTUAL
+
+    sql_empty_explicit_layer = load_sql_based_model(
+        d.parse(
+            "MODEL (name db.sql_empty_explicit_layer, kind FULL, grants (), "
+            "grants_target_layer physical); SELECT 1 AS c"
+        ),
+        defaults=defaults,
+    )
+    assert sql_empty_explicit_layer.grants == {}
+    assert sql_empty_explicit_layer.grants_target_layer == GrantsTargetLayer.PHYSICAL
+
+    @model(
+        "db.py_grants_empty_dict",
+        is_sql=False,
+        columns={"c": "int"},
+        grants={},
+    )
+    def exec_empty_dict(context, **kwargs):  # pragma: no cover
+        return []
+
+    py_empty_dict = model.get_registry()["db.py_grants_empty_dict"].model(
+        module_path=Path("."),
+        path=Path("."),
+        defaults=defaults,
+    )
+    assert py_empty_dict.grants == {}
+    assert py_empty_dict.grants_target_layer == GrantsTargetLayer.VIRTUAL
+
+
+def test_model_defaults_grants_email_grantees_remain_literal():
+    """Email grantees containing `@` must not be parsed as SQL macro expressions."""
+    from sqlmesh.core.model import model
+
+    @model(
+        "db.py_grants_emails",
+        is_sql=False,
+        columns={"c": "int"},
+        grants={
+            "roles/bigquery.dataViewer": [
+                "user:data_eng@mycompany.com",
+                "user@domain.com",
+            ],
+            "roles/bigquery.metadataViewer": "group:analysts@mycompany.com",
+        },
+    )
+    def exec_emails(context, **kwargs):  # pragma: no cover
+        return []
+
+    # Without defaults (must not regress existing model loading).
+    py_no_defaults = model.get_registry()["db.py_grants_emails"].model(
+        module_path=Path("."),
+        path=Path("."),
+    )
+    assert py_no_defaults.grants == {
+        "roles/bigquery.dataViewer": [
+            "user:data_eng@mycompany.com",
+            "user@domain.com",
+        ],
+        "roles/bigquery.metadataViewer": ["group:analysts@mycompany.com"],
+    }
+
+    # With defaults that mix literal email grantees and macro expressions.
+    shared_defaults = {
+        "grants": {
+            "select": ["user:default_eng@mycompany.com", "@VAR('bi_role')"],
+        }
+    }
+    py_with_defaults = model.get_registry()["db.py_grants_emails"].model(
+        module_path=Path("."),
+        path=Path("."),
+        defaults=shared_defaults,
+        variables={"bi_role": "resolved_bi_role"},
+    )
+    assert py_with_defaults.grants == {
+        "roles/bigquery.dataViewer": [
+            "user:data_eng@mycompany.com",
+            "user@domain.com",
+        ],
+        "roles/bigquery.metadataViewer": ["group:analysts@mycompany.com"],
+        "select": ["user:default_eng@mycompany.com", "resolved_bi_role"],
+    }
+
+    sql_with_email_default = load_sql_based_model(
+        d.parse("MODEL (name db.sql_email_defaults, kind FULL); SELECT 1 AS c"),
+        defaults=shared_defaults,
+        variables={"bi_role": "serviceAccount:sa@proj.iam.gserviceaccount.com"},
+    )
+    assert sql_with_email_default.grants == {
+        "select": [
+            "user:default_eng@mycompany.com",
+            "serviceAccount:sa@proj.iam.gserviceaccount.com",
+        ]
+    }
+
+
+def test_model_defaults_grants_fresh_defaults_per_model_and_gateway():
+    """Shared defaults dict must not be mutated when rendering macro grantees across models."""
+    from sqlmesh.core.model.definition import load_sql_based_models
+
+    shared_defaults = {"grants": {"select": ["@VAR('bi_role')"]}}
+    gateway_vars = {
+        "gw_a": {"bi_role": "role_a"},
+        "gw_b": {"bi_role": "role_b"},
+    }
+
+    models_a = load_sql_based_models(
+        d.parse("MODEL (name db.m_gw_a, kind FULL, gateway gw_a); SELECT 1 AS c"),
+        get_variables=lambda gw: gateway_vars[gw],  # type: ignore[index]
+        defaults=shared_defaults,
+    )
+    models_b = load_sql_based_models(
+        d.parse("MODEL (name db.m_gw_b, kind FULL, gateway gw_b); SELECT 1 AS c"),
+        get_variables=lambda gw: gateway_vars[gw],  # type: ignore[index]
+        defaults=shared_defaults,
+    )
+
+    assert models_a[0].grants == {"select": ["role_a"]}
+    assert models_b[0].grants == {"select": ["role_b"]}
+    assert shared_defaults == {"grants": {"select": ["@VAR('bi_role')"]}}
+
+
+def test_model_defaults_grants_normalizes_sql_string_and_array_inputs():
+    """SQL string and exp.Array grant representations merge properly instead of becoming empty."""
+    from sqlmesh.core.model.meta import GrantsTargetLayer
+
+    defaults = {
+        "grants": {"select": ["analyst_role"], "insert": ["writer_role"]},
+        "grants_target_layer": "all",
+    }
+
+    # SQL string representation (single pair -> exp.Paren)
+    m_str = create_sql_model(
+        "db.m_str",
+        parse_one("SELECT 1 AS c"),
+        kind="FULL",
+        grants="('select' = ['only_me'])",
+        defaults=defaults,
+    )
+    assert m_str.grants == {"select": ["only_me"], "insert": ["writer_role"]}
+    assert m_str.grants_target_layer == GrantsTargetLayer.ALL
+
+    # SQL string representation (multiple pairs -> exp.Tuple)
+    m_str_multi = create_sql_model(
+        "db.m_str_multi",
+        parse_one("SELECT 1 AS c"),
+        kind="FULL",
+        grants="('select' = ['only_me'], 'update' = ['ops_role'])",
+        defaults=defaults,
+    )
+    assert m_str_multi.grants == {
+        "select": ["only_me"],
+        "update": ["ops_role"],
+        "insert": ["writer_role"],
+    }
+
+    # SQL string empty tuple -> managed-empty, no defaults, no default grants_target_layer
+    m_str_empty = create_sql_model(
+        "db.m_str_empty",
+        parse_one("SELECT 1 AS c"),
+        kind="FULL",
+        grants="()",
+        defaults=defaults,
+    )
+    assert m_str_empty.grants == {}
+    assert m_str_empty.grants_target_layer == GrantsTargetLayer.VIRTUAL
+
+    # exp.Array representation
+    arr_grants = exp.Array(
+        expressions=[
+            exp.Literal.string("select").eq(exp.Array(expressions=[exp.Literal.string("only_me")]))
+        ]
+    )
+    m_arr = create_sql_model(
+        "db.m_arr",
+        parse_one("SELECT 1 AS c"),
+        kind="FULL",
+        grants=arr_grants,
+        defaults=defaults,
+    )
+    assert m_arr.grants == {"select": ["only_me"], "insert": ["writer_role"]}
+    assert m_arr.grants_target_layer == GrantsTargetLayer.ALL
+
+    # Empty exp.Array -> managed-empty, no defaults, no default grants_target_layer
+    m_arr_empty = create_sql_model(
+        "db.m_arr_empty",
+        parse_one("SELECT 1 AS c"),
+        kind="FULL",
+        grants=exp.Array(expressions=[]),
+        defaults=defaults,
+    )
+    assert m_arr_empty.grants == {}
+    assert m_arr_empty.grants_target_layer == GrantsTargetLayer.VIRTUAL
+
+    # Invalid grant type must raise instead of silently converting to managed-empty `{}`
+    with pytest.raises(SQLMeshError, match="Unexpected properties"):
+        create_sql_model(
+            "db.m_invalid",
+            parse_one("SELECT 1 AS c"),
+            kind="FULL",
+            grants=123,
+            defaults=defaults,
+        )
+
+
 def test_render_definition_partitioned_by():
     # no parenthesis in definition, no parenthesis when rendered
     model = load_sql_based_model(

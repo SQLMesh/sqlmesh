@@ -10,6 +10,7 @@ from pathlib import Path
 
 from pydantic import Field
 from sqlglot import exp
+from sqlglot.errors import ParseError
 from sqlglot.helper import seq_get
 from sqlglot.optimizer.qualify_columns import quote_identifiers
 from sqlglot.optimizer.simplify import gen
@@ -2693,6 +2694,51 @@ def _create_model(
     if default_audits := defaults.pop("audits", None):
         kwargs["audits"] = default_audits + d.extract_function_calls(kwargs.pop("audits", []))
 
+    # Merge model_defaults.grants (and grants_target_layer) with the model's own grants, one
+    # privilege at a time. See https://github.com/SQLMesh/sqlmesh/issues/5602.
+    default_grants = defaults.pop("grants", None)
+    default_grants_target_layer = defaults.pop("grants_target_layer", None)
+    grants_explicitly_set = "grants" in kwargs
+    provided_grants = kwargs.get("grants")
+
+    if grants_explicitly_set and _is_null_grants_value(provided_grants):
+        # `grants NULL` (or a Python `grants=None`, or a conditional macro rendered to NULL):
+        # opt out of managed grants entirely, regardless of any default.
+        kwargs["grants"] = None
+    elif default_grants:
+        effective_kind = _effective_model_kind(klass, dialect, defaults, kwargs)
+        if effective_kind is not None and effective_kind.supports_grants:
+            kwargs["grants"] = _resolve_grants(default_grants, provided_grants, dialect=dialect)
+        elif isinstance(provided_grants, dict) and any(
+            _is_null_grants_value(v) for v in provided_grants.values()
+        ):
+            # Preserve per-privilege None cleanup for Python models on unsupported kinds so an
+            # explicit non-None privilege still triggers the unsupported-kind error while an
+            # all-None dict opts out cleanly.
+            kwargs["grants"] = {
+                k: v for k, v in provided_grants.items() if not _is_null_grants_value(v)
+            } or None
+        # else: an unsupported kind silently drops the default; an *explicit* model-level grant
+        # is left untouched so the existing "grants cannot be set for <KIND> models" check fires.
+    elif isinstance(provided_grants, dict) and any(
+        _is_null_grants_value(v) for v in provided_grants.values()
+    ):
+        # Python `grants={'select': None, ...}` without defaults configured: consume the None
+        # removal markers that `render_meta_fields` preserved for default merging.
+        kwargs["grants"] = {
+            k: v for k, v in provided_grants.items() if not _is_null_grants_value(v)
+        } or None
+
+    if (
+        default_grants_target_layer is not None
+        and "grants_target_layer" not in kwargs
+        and _has_non_empty_grants(kwargs.get("grants"), dialect=dialect)
+    ):
+        kwargs["grants_target_layer"] = default_grants_target_layer
+    # else: no non-empty merged grants (including unmanaged `None` and managed-empty `grants ()`)
+    # -> never touch grants_target_layer, so a project setting model_defaults.grants_target_layer
+    # doesn't re-fingerprint models without grants or widen managed-empty revocation to other layers.
+
     model = klass(
         name=name,
         **{
@@ -2894,6 +2940,149 @@ def _resolve_properties(
     return None
 
 
+def _is_null_grants_value(v: t.Any) -> bool:
+    """Whether a raw (not-yet-validated) `grants` kwarg value means "opt out of managed grants".
+
+    Covers a bare `NULL` in a SQL MODEL block (`exp.Null`), `None` from a Python model
+    (`@model(grants=None)`), and a conditional macro that rendered down to `NULL`/`None`
+    (already normalized to Python `None` by `render_meta_fields`).
+    """
+    if v is None or isinstance(v, exp.Null):
+        return True
+    if isinstance(v, str) and v.strip().lower() in {"none", "null"}:
+        return True
+    return False
+
+
+def _effective_model_kind(
+    klass: t.Type[_Model],
+    dialect: t.Optional[str],
+    defaults: t.Dict[str, t.Any],
+    kwargs: t.Dict[str, t.Any],
+) -> t.Optional[ModelKind]:
+    """Best-effort resolution of the kind a model will end up with, for default-grants purposes.
+
+    By this point `kwargs["kind"]` has already been resolved by `create_model_kind` if the model
+    set one explicitly. Otherwise fall back to `model_defaults.kind`, and finally to the class's
+    own field default (e.g. ViewKind for SQL models, SeedKind for seed models, EXTERNAL for
+    external models).
+    """
+    explicit_kind = kwargs.get("kind")
+    if explicit_kind is not None:
+        return t.cast(ModelKind, explicit_kind)
+
+    default_kind = defaults.get("kind")
+    if default_kind is not None:
+        return create_model_kind(default_kind, dialect or "", defaults)
+
+    default_field = klass.all_field_infos().get("kind")
+    return default_field.default if default_field is not None else None
+
+
+def _normalize_grants_expressions(
+    provided: t.Any,
+    dialect: t.Optional[str] = None,
+) -> t.Optional[t.List[exp.EQ]]:
+    """Normalizes grant representations accepted by `parse_properties` into `exp.EQ` pairs.
+
+    Returns `None` when `provided` is `None`/`exp.Null`, an empty list `[]` for an explicitly
+    empty configuration (`grants ()`, `grants []`, `grants={}`, `grants="()"`), or a list of
+    `exp.EQ` expressions. Raises `ConfigError`/`SQLMeshError` on invalid shapes just like
+    `parse_properties`.
+    """
+    if provided is None or isinstance(provided, exp.Null):
+        return None
+
+    value = d.parse_one(provided, dialect=dialect) if isinstance(provided, str) else provided
+    if isinstance(value, exp.Null):
+        return None
+
+    if isinstance(value, (exp.Array, exp.Paren, exp.Tuple)):
+        raw_exprs: t.List[exp.Expr] = (
+            [value.unnest()] if isinstance(value, exp.Paren) else list(value.expressions)
+        )
+        eq_exprs: t.List[exp.EQ] = []
+        for eq_expr in raw_exprs:
+            if not isinstance(eq_expr, exp.EQ):
+                raise ConfigError(
+                    f"Invalid property '{eq_expr.sql(dialect=dialect)}'. "
+                    "Properties must be specified as key-value pairs <key> = <value>. "
+                )
+            eq_exprs.append(eq_expr)
+        return eq_exprs
+
+    if isinstance(value, dict):
+        return [exp.Literal.string(k).eq(exp.convert(v)) for k, v in value.items()]
+
+    raise SQLMeshError(f"Unexpected properties '{provided}'")
+
+
+def _has_non_empty_grants(grants: t.Any, dialect: t.Optional[str] = None) -> bool:
+    """Whether a raw or merged `grants` value contains at least one privilege entry."""
+    if grants is None or _is_null_grants_value(grants):
+        return False
+    return bool(_normalize_grants_expressions(grants, dialect=dialect))
+
+
+def _resolve_grants(
+    default: t.Dict[str, t.Any],
+    provided: t.Any,
+    dialect: t.Optional[str] = None,
+) -> t.Optional[exp.Tuple]:
+    """Merges default grants with a model's own grants, one privilege at a time.
+
+    `provided` may be `None`/absent or any representation accepted by `parse_properties`
+    (`exp.Tuple`, `exp.Paren`, `exp.Array`, SQL `str`, or `dict`). The model's value for a
+    privilege always replaces (never merges with) the default's list for that privilege; a
+    privilege explicitly set to `NULL` in the model drops that inherited default. An explicit
+    empty grant set (`grants ()`, `grants={}`, etc.) is preserved as-is (revoke everything) and
+    does not inherit any default privilege. If the model instead drops every privilege via
+    explicit `NULL`s so that nothing is left to merge, the result is `None` (unmanaged), distinct
+    from an explicit `grants ()`.
+    """
+    provided_exprs = _normalize_grants_expressions(provided, dialect=dialect)
+
+    # `grants ()`: the model explicitly asked to revoke everything; don't inherit any default,
+    # and keep this distinct from the "nothing left" case below (stays managed, not unmanaged).
+    if provided_exprs is not None and not provided_exprs:
+        return exp.Tuple(expressions=[])
+
+    # casefold(privilege) -> (original-cased privilege name, value expr or None if dropped)
+    merged: t.Dict[str, t.Tuple[str, t.Optional[exp.Expr]]] = {}
+    for eq_expr in provided_exprs or []:
+        privilege = eq_expr.this.name if hasattr(eq_expr.this, "name") else str(eq_expr.this)
+        value = eq_expr.expression
+        is_null = isinstance(value, exp.Null) or (
+            isinstance(value, exp.Literal) and value.name.strip().lower() in {"none", "null"}
+        )
+        merged[privilege.casefold()] = (privilege, None if is_null else value)
+
+    for privilege, grantees in default.items():
+        if grantees is None:
+            continue
+        key = privilege.casefold()
+        if key in merged:
+            continue  # the model's value (including an explicit NULL drop) wins
+        grantee_items: t.Sequence[t.Any] = (
+            [grantees] if isinstance(grantees, (str, exp.Expr)) else grantees
+        )
+        merged[key] = (
+            privilege,
+            exp.Array(expressions=[exp.convert(g) for g in grantee_items]),
+        )
+
+    expressions = [
+        exp.Literal.string(privilege).eq(value)
+        for privilege, value in merged.values()
+        if value is not None
+    ]
+    if not expressions:
+        # Every privilege (model-provided and inherited) was explicitly dropped: nothing is
+        # left to manage, so treat this the same as `grants NULL` rather than `grants ()`.
+        return None
+    return exp.Tuple(expressions=expressions)
+
+
 def _list_of_calls_to_exp(value: t.List[t.Tuple[str, t.Dict[str, t.Any]]]) -> exp.Expr:
     return exp.Tuple(
         expressions=[
@@ -3082,6 +3271,10 @@ def render_meta_fields(
     default_catalog: t.Optional[str],
     blueprint_variables: t.Optional[t.Dict[str, t.Any]] = None,
 ) -> t.Dict[str, t.Any]:
+    # Never mutate the caller's mapping (e.g., shared model defaults reused across SQL workers
+    # or gateway-specific models).
+    fields = dict(fields)
+
     def render_field_value(value: t.Any) -> t.Any:
         if isinstance(value, exp.Expr) or (isinstance(value, str) and "@" in value):
             expression = exp.maybe_parse(value, dialect=dialect)
@@ -3114,6 +3307,22 @@ def render_meta_fields(
 
         return value
 
+    def render_grant_value(value: t.Any) -> t.Any:
+        # Keep literal email grantees (e.g. `user:data_eng@mycompany.com`, `user@domain.com`)
+        # intact while still rendering genuine SQLMesh macro expressions such as `@VAR('role')`.
+        if isinstance(value, exp.Expr):
+            return render_field_value(value)
+        if isinstance(value, str):
+            stripped = value.lstrip()
+            if stripped.startswith("@"):
+                try:
+                    parsed: exp.Expr = exp.maybe_parse(stripped, dialect=dialect)
+                except ParseError:
+                    return value
+                if parsed.find(d.MacroFunc, d.MacroVar, d.MacroSQL, d.MacroStrReplace):
+                    return render_field_value(parsed)
+        return value
+
     for field_name, field_info in ModelMeta.all_field_infos().items():
         field = field_info.alias or field_name
         field_value = fields.get(field)
@@ -3131,7 +3340,7 @@ def render_meta_fields(
             continue
 
         if isinstance(field_value, dict):
-            rendered_dict = {}
+            rendered_dict: t.Dict[t.Any, t.Any] = {}
             for key, value in field_value.items():
                 if field == "columns":
                     column_name = render_field_value(key)
@@ -3150,10 +3359,27 @@ def render_meta_fields(
                     and value.lower() in CRON_SHORTCUTS
                 ):
                     rendered_dict[key] = value
+                elif field == "grants":
+                    rendered_key = render_grant_value(key)
+                    if isinstance(rendered_key, (exp.Literal, exp.Identifier, exp.Column)):
+                        rendered_key = rendered_key.name
+                    if value is None:
+                        # Preserve explicit per-privilege removal markers until _resolve_grants consumes them.
+                        rendered_dict[rendered_key] = None
+                    elif isinstance(value, (list, tuple)):
+                        # Retain explicit empty lists (e.g. {'select': []}) so they remain overrides
+                        # and synchronization can remove existing grantees.
+                        rendered_dict[rendered_key] = [
+                            rendered_grantee
+                            for grantee in value
+                            if (rendered_grantee := render_grant_value(grantee)) is not None
+                        ]
+                    else:
+                        rendered_dict[rendered_key] = render_grant_value(value)
                 elif (rendered := render_field_value(value)) is not None:
                     rendered_dict[key] = rendered
 
-            if rendered_dict:
+            if rendered_dict or field == "grants":
                 fields[field] = rendered_dict
             else:
                 fields.pop(field)
@@ -3171,6 +3397,10 @@ def render_meta_fields(
             rendered_field = render_field_value(field_value)
             if rendered_field is not None:
                 fields[field] = rendered_field
+            elif field == "grants":
+                # Preserve whole-field macro opt-out (rendering to NULL) so _create_model
+                # recognizes the explicit opt-out and does not inherit model_defaults.grants.
+                fields[field] = None
             else:
                 fields.pop(field)
 
@@ -3188,7 +3418,7 @@ def render_model_defaults(
     default_catalog: t.Optional[str],
 ) -> t.Dict[str, t.Any]:
     rendered_defaults = render_meta_fields(
-        fields=defaults,
+        fields=dict(defaults),
         module_path=module_path,
         macros=macros,
         jinja_macros=jinja_macros,
@@ -3218,11 +3448,18 @@ def render_model_defaults(
 def parse_defaults_properties(
     defaults: t.Dict[str, t.Any], dialect: DialectType
 ) -> t.Dict[str, t.Any]:
+    defaults = dict(defaults)
     for prop in PROPERTIES:
         default_properties = defaults.get(prop)
-        for key, value in (default_properties or {}).items():
-            if isinstance(key, str) and d.SQLMESH_MACRO_PREFIX in str(value):
-                defaults[prop][key] = exp.maybe_parse(value, dialect=dialect)
+        if isinstance(default_properties, dict):
+            defaults[prop] = {
+                key: (
+                    exp.maybe_parse(value, dialect=dialect)
+                    if isinstance(key, str) and d.SQLMESH_MACRO_PREFIX in str(value)
+                    else value
+                )
+                for key, value in default_properties.items()
+            }
 
     return defaults
 
