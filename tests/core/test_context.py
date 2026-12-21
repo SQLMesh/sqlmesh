@@ -4245,6 +4245,11 @@ def test_dev_environment_virtual_update_with_environment_statements(tmp_path: Pa
     )
 
 
+def test_table_diff_cross_database_not_supported(sushi_context: Context):
+    with pytest.raises(ConfigError, match="Cross-database table diffing isn't supported"):
+        sushi_context.table_diff(source="gateway_a|db.tbl", target="gateway_b|db.tbl")
+
+
 def test_table_diff_ignores_extra_args(sushi_context: Context):
     sushi_context.plan(environment="dev", auto_apply=True, include_unmodified=True)
 

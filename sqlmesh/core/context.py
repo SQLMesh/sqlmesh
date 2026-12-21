@@ -2163,7 +2163,7 @@ class GenericContext(BaseContext, t.Generic[C]):
 
         if "|" in source or "|" in target:
             raise ConfigError(
-                "Cross-database table diffing is available in Tobiko Cloud. Read more here: "
+                "Cross-database table diffing isn't supported. Read more here: "
                 "https://sqlmesh.readthedocs.io/en/stable/guides/tablediff/#diffing-tables-or-views-across-gateways"
             )
 
