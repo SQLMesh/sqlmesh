@@ -167,17 +167,17 @@
 ## Scheduling
 
 ??? question "How do I run SQLMesh models on a schedule?"
-    You can run SQLMesh models using the [built-in scheduler](../guides/scheduling.md#built-in-scheduler) or using [Tobiko Cloud](../cloud/features/scheduler/scheduler.md)
+    You can run SQLMesh models using the [built-in scheduler](../guides/scheduling.md#built-in-scheduler)
 
-    Both approaches use each model's `cron` parameter to determine when the model should run - see the [question about `cron` above](#cron-question) for more information.
+    It uses each model's `cron` parameter to determine when the model should run - see the [question about `cron` above](#cron-question) for more information.
 
     The built-in scheduler works by executing the command `sqlmesh run`. A sensible approach to running on your project on a schedule is to use Linux’s `cron` tool to execute `sqlmesh run` on a cadence at least as frequent as your briefest SQLMesh model `cron` parameter. For example, if your most frequent model’s `cron` is hour, the `cron` tool should execute `sqlmesh run` at least every hour.
 
 ??? question "How do I use SQLMesh with Airflow?"
-    Tobiko Cloud offers first-class support for Airflow - learn more [here](../cloud/features/scheduler/airflow.md)
+    Schedule an Airflow task that runs `sqlmesh run`, as described in the [scheduling guide](../guides/scheduling.md#built-in-scheduler).
 
 ??? question "How do I use SQLMesh with Dagster?"
-    Tobiko Cloud offers first-class support for Dagster - learn more [here](../cloud/features/scheduler/dagster.md)
+    Schedule a Dagster op that runs `sqlmesh run`, as described in the [scheduling guide](../guides/scheduling.md#built-in-scheduler).
 
 ## Warnings and Errors
 
@@ -262,12 +262,3 @@
 
 ??? question "How do I run an append only model in SQLMesh?"
     SQLMesh does not support append-only models as implemented in dbt. You can achieve a similar outcome by defining a time column and using an [incremental by time range](../concepts/models/model_kinds.md#incremental_by_time_range) model or specifying a unique key and using an [incremental by unique key](../concepts/models/model_kinds.md#incremental_by_unique_key) model.
-
-## Company
-
-??? question "How does Tobiko Data make money?"
-
-    - Tobiko Cloud: learn more [here](https://tobikodata.com/product.html)
-    - Enterprise Github Actions CI/CD App (in development)
-        - Advanced version of [open source CI/CD bot](../integrations/github.md)
-    - Providing hands-on support for companies' SQLMesh projects

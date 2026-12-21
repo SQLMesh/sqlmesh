@@ -6197,6 +6197,87 @@ def test_observation_propagates_through_snapshot_dispatch(
     assert events == [("start", action, None), ("finish", action, None)]
 
 
+def test_audit_wap_failed_blocking_audit_does_not_publish(
+    adapter_mock: Mock, make_snapshot: t.Callable[..., Snapshot]
+) -> None:
+    evaluator = SnapshotEvaluator(adapter_mock)
+
+    model = SqlModel(
+        name="test_schema.test_table",
+        kind=FullKind(),
+        query=parse_one("SELECT a::int FROM tbl"),
+        audits=[("not_null", {"columns": exp.to_column("a")})],
+    )
+    snapshot = make_snapshot(model)
+    snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    wap_id = "test_wap_id"
+    adapter_mock.wap_table_name.return_value = (
+        f"spark_catalog.test_schema.test_table.branch_wap_{wap_id}"
+    )
+    adapter_mock.fetchone.return_value = (1,)
+
+    results = evaluator.audit(snapshot, snapshots={}, wap_id=wap_id)
+
+    assert results[0].blocking and results[0].count == 1
+    adapter_mock.wap_publish.assert_not_called()
+    adapter_mock.wap_discard.assert_called_once_with(snapshot.table_name(), wap_id)
+
+
+def test_audit_wap_failed_blocking_audit_discard_failure_returns_results(
+    adapter_mock: Mock, make_snapshot: t.Callable[..., Snapshot]
+) -> None:
+    evaluator = SnapshotEvaluator(adapter_mock)
+
+    model = SqlModel(
+        name="test_schema.test_table",
+        kind=FullKind(),
+        query=parse_one("SELECT a::int FROM tbl"),
+        audits=[("not_null", {"columns": exp.to_column("a")})],
+    )
+    snapshot = make_snapshot(model)
+    snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    wap_id = "test_wap_id"
+    adapter_mock.wap_table_name.return_value = (
+        f"spark_catalog.test_schema.test_table.branch_wap_{wap_id}"
+    )
+    adapter_mock.fetchone.return_value = (1,)
+    adapter_mock.wap_discard.side_effect = RuntimeError("drop branch failed")
+
+    results = evaluator.audit(snapshot, snapshots={}, wap_id=wap_id)
+
+    assert results[0].blocking and results[0].count == 1
+    adapter_mock.wap_publish.assert_not_called()
+
+
+def test_audit_wap_failed_non_blocking_audit_publishes(
+    adapter_mock: Mock, make_snapshot: t.Callable[..., Snapshot]
+) -> None:
+    evaluator = SnapshotEvaluator(adapter_mock)
+
+    model = SqlModel(
+        name="test_schema.test_table",
+        kind=FullKind(),
+        query=parse_one("SELECT a::int FROM tbl"),
+        audits=[("not_null", {"columns": exp.to_column("a"), "blocking": exp.false()})],
+    )
+    snapshot = make_snapshot(model)
+    snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    wap_id = "test_wap_id"
+    adapter_mock.wap_table_name.return_value = (
+        f"spark_catalog.test_schema.test_table.branch_wap_{wap_id}"
+    )
+    adapter_mock.fetchone.return_value = (1,)
+
+    results = evaluator.audit(snapshot, snapshots={}, wap_id=wap_id)
+
+    assert results[0].count == 1 and not results[0].blocking
+    adapter_mock.wap_publish.assert_called_once_with(snapshot.table_name(), wap_id)
+    adapter_mock.wap_discard.assert_not_called()
+
+
 def test_can_clone_skips_when_prod_object_is_view(
     adapter_mock: Mock, make_snapshot: t.Callable[..., Snapshot]
 ) -> None:
