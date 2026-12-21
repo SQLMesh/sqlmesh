@@ -163,10 +163,14 @@ def test_pre_ping_does_not_leave_session_idle_in_transaction(
                 # A Python model's code runs here, before the first statement of the transaction
                 session = engine_adapter.fetchone(query)
                 current_user = adapter.fetchone("SELECT current_user")
+                if set_role:
+                    adapter.execute("RESET ROLE")
             assert session
             assert session[1] == "idle"
             assert (session[0] != initial_session[0]) == reconnect
             assert current_user == (role or connection_config.user,)
+            if set_role:
+                assert adapter.fetchone("SELECT current_user") == (role,)
         finally:
             adapter.close()
 

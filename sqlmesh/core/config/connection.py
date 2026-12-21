@@ -3,6 +3,7 @@ from __future__ import annotations
 import abc
 import base64
 import importlib
+import itertools
 import logging
 import os
 import pathlib
@@ -1501,22 +1502,59 @@ class PostgresConnectionConfig(ConnectionConfig):
     def _connection_factory(self) -> t.Callable:
         from psycopg2 import connect
 
+        return connect
+
+    @property
+    def _static_connection_kwargs(self) -> t.Dict[str, t.Any]:
         if not self.role:
-            return connect
+            return {}
 
-        def connect_with_role(**kwargs: t.Any) -> t.Any:
-            connection = connect(**kwargs)
-            try:
-                # Initialize the session before the pool begins the model transaction.
-                with connection.cursor() as cursor:
-                    cursor.execute(f"SET ROLE {self.role}")
-                connection.commit()
-            except Exception:
-                connection.close()
-                raise
-            return connection
+        from psycopg2.extensions import STATUS_READY, cursor as _Cursor
 
-        return connect_with_role
+        role = self.role
+
+        class _RoleCursor(_Cursor):
+            def _ensure_role(self) -> None:
+                # Run SET ROLE right before the first statement of each transaction so the
+                # session stays idle until then and PgBouncer transaction pooling sets the
+                # role on every server session; skip it for autocommit pings.
+                if not self.connection.autocommit and self.connection.status == STATUS_READY:
+                    if self.name:
+                        with self.connection.cursor(cursor_factory=_Cursor) as cursor:
+                            cursor.execute(f"SET ROLE {role}")
+                    else:
+                        super().execute(f"SET ROLE {role}")
+
+            def execute(self, query: t.Any, vars: t.Any = None) -> t.Any:
+                self._ensure_role()
+                return super().execute(query, vars)
+
+            def executemany(self, query: t.Any, vars_list: t.Any) -> t.Any:
+                vars_iter = iter(vars_list)
+                try:
+                    first = next(vars_iter)
+                except StopIteration:
+                    return super().executemany(query, ())
+                self._ensure_role()
+                return super().executemany(query, itertools.chain((first,), vars_iter))
+
+            def callproc(self, procname: t.Any, parameters: t.Any = None) -> t.Any:
+                self._ensure_role()
+                return super().callproc(procname, parameters)
+
+            def copy_from(self, *args: t.Any, **kwargs: t.Any) -> t.Any:
+                self._ensure_role()
+                return super().copy_from(*args, **kwargs)
+
+            def copy_to(self, *args: t.Any, **kwargs: t.Any) -> t.Any:
+                self._ensure_role()
+                return super().copy_to(*args, **kwargs)
+
+            def copy_expert(self, *args: t.Any, **kwargs: t.Any) -> t.Any:
+                self._ensure_role()
+                return super().copy_expert(*args, **kwargs)
+
+        return {"cursor_factory": _RoleCursor}
 
 
 class MySQLConnectionConfig(ConnectionConfig):
