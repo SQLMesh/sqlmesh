@@ -32,6 +32,14 @@ Each step publishes immediately and there's no approval gate. Check `main` befor
 
     Replace `<sqlmesh-remote>` with your remote for `SQLMesh/sqlmesh`.
 
+    Release a new minor version if any of these changed since the last release. Otherwise, release a patch.
+
+    - There's a new file in `sqlmesh/migrations/`.
+    - The `sqlglot` version in `pyproject.toml` moved to a new minor version.
+    - A breaking change was merged (`!` in the title).
+
+    After a minor release, every user has to run `sqlmesh migrate`, so don't use one for anything else.
+
 3. Tag the commit and push the tag. Set `VERSION` to the version from step 2, for example `v0.236.5`:
 
     ```bash
