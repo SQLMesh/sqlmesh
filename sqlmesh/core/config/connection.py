@@ -60,6 +60,7 @@ FORBIDDEN_STATE_SYNC_ENGINES = {
     # Nullable types are problematic
     "clickhouse",
     "starrocks",
+    "doris",
     # Db2 rejects table names starting with underscore (_versions, _snapshots,
     # _environments, _intervals). Use a separate state_connection (e.g., DuckDB).
     "db2",
@@ -459,7 +460,8 @@ class BaseDuckDBConnectionConfig(ConnectionConfig):
                     if isinstance(path_options, DuckDBAttachOptions):
                         query = path_options.to_sql(alias)
                     else:
-                        query = f"ATTACH IF NOT EXISTS '{path_options}'"
+                        path_literal = exp.Literal.string(path_options).sql(dialect="duckdb")
+                        query = f"ATTACH IF NOT EXISTS {path_literal}"
                         if not path_options.startswith("md:"):
                             query += f" AS {alias}"
                     cursor.execute(query)
@@ -1358,8 +1360,8 @@ class RedshiftConnectionConfig(ConnectionConfig):
         database: The name of the database instance to connect to.
         host: The hostname of the Amazon Redshift cluster.
         port: The port number of the Amazon Redshift cluster. Default value is 5439.
-        source_address: No description provided
-        unix_sock: No description provided
+        source_address: The source IP address that initiates the connection to the Amazon Redshift cluster.
+        unix_sock: The path to a Unix socket file to connect through instead of a TCP host and port.
         ssl: Is SSL enabled. Default value is ``True``. SSL must be enabled when authenticating using IAM.
         sslmode: The security of the connection to the Amazon Redshift cluster. 'verify-ca' and 'verify-full' are supported.
         timeout: The number of seconds before the connection to the server will timeout. By default there is no timeout.
@@ -1893,7 +1895,10 @@ class MSSQLConnectionConfig(ConnectionConfig):
 
     @property
     def _extra_engine_config(self) -> t.Dict[str, t.Any]:
-        return {"catalog_support": CatalogSupport.REQUIRES_SET_CATALOG}
+        return {
+            "catalog_support": CatalogSupport.REQUIRES_SET_CATALOG,
+            "autocommit": self.autocommit,
+        }
 
 
 class AzureSQLConnectionConfig(MSSQLConnectionConfig):
@@ -1903,7 +1908,10 @@ class AzureSQLConnectionConfig(MSSQLConnectionConfig):
 
     @property
     def _extra_engine_config(self) -> t.Dict[str, t.Any]:
-        return {"catalog_support": CatalogSupport.SINGLE_CATALOG_ONLY}
+        return {
+            "catalog_support": CatalogSupport.SINGLE_CATALOG_ONLY,
+            "autocommit": self.autocommit,
+        }
 
 
 class FabricConnectionConfig(MSSQLConnectionConfig):
@@ -1952,6 +1960,7 @@ class FabricConnectionConfig(MSSQLConnectionConfig):
             "tenant_id": self.tenant_id,
             "user": self.user,
             "password": self.password,
+            "autocommit": self.autocommit,
         }
 
 
@@ -2424,7 +2433,7 @@ class ClickhouseConnectionConfig(ConnectionConfig):
         # https://clickhouse.com/docs/en/operations/settings/settings
         # - below are set to align with dbt-clickhouse
         # - https://github.com/ClickHouse/dbt-clickhouse/blob/44d26308ea6a3c8ead25c280164aa88191f05f47/dbt/adapters/clickhouse/dbclient.py#L77
-        settings = self.connection_settings or {}
+        settings = dict(self.connection_settings or {})
         #  mutations_sync = 2: "The query waits for all mutations [ALTER statements] to complete on all replicas (if they exist)"
         settings["mutations_sync"] = "2"
         #  insert_distributed_sync = 1: "INSERT operation succeeds only after all the data is saved on all shards"
@@ -2438,7 +2447,8 @@ class ClickhouseConnectionConfig(ConnectionConfig):
             #   - "INSERT succeeds only when ClickHouse manages to correctly write data to the insert_quorum of replicas during
             #       the insert_quorum_timeout"
             #   - "use majority number (number_of_replicas / 2 + 1) as quorum number"
-            settings["insert_quorum"] = "auto"
+            #   - a value set by the user in connection_settings takes precedence
+            settings.setdefault("insert_quorum", "auto")
 
         return {
             "compress": compress,
@@ -2648,6 +2658,104 @@ class StarRocksConnectionConfig(ConnectionConfig):
         from pymysql import connect
 
         return connect
+
+
+class DorisConnectionConfig(ConnectionConfig):
+    """
+    Configuration for Apache Doris using MySQL protocol (PyMySQL).
+
+    Args:
+        host: The hostname of the Doris FE node.
+        user: The username to use for authentication.
+        password: The password to use for authentication. Default is empty string.
+        port: The query port number of the Doris FE node. Default is 9030.
+        database: The optional database name.
+        catalog: The optional default catalog name (e.g. 'internal' or an external catalog).
+        charset: The optional character set.
+        collation: The optional collation.
+        ssl_disabled: Whether to disable SSL connection.
+        connect_timeout: Connection timeout in seconds. Default is 10.
+        concurrent_tasks: The maximum number of tasks that can use this connection concurrently.
+        register_comments: Whether or not to register model comments with the SQL engine.
+        local_infile: Whether or not to allow local file access.
+        pre_ping: Whether or not to pre-ping the connection before starting a new transaction.
+    """
+
+    host: str
+    user: str
+    password: str = ""
+    port: t.Optional[int] = 9030
+    database: t.Optional[str] = None
+    catalog: t.Optional[str] = None
+    charset: t.Optional[str] = None
+    collation: t.Optional[str] = None
+    ssl_disabled: t.Optional[bool] = None
+    connect_timeout: t.Optional[int] = 10
+
+    concurrent_tasks: int = 4
+    register_comments: bool = True
+    local_infile: bool = False
+    pre_ping: bool = True
+
+    type_: t.Literal["doris"] = Field(alias="type", default="doris")
+    DIALECT: t.ClassVar[t.Literal["doris"]] = "doris"
+    DISPLAY_NAME: t.ClassVar[t.Literal["Apache Doris"]] = "Apache Doris"
+    DISPLAY_ORDER: t.ClassVar[t.Literal[20]] = 20
+
+    _engine_import_validator = _get_engine_import_validator("pymysql", "doris")
+
+    @property
+    def _static_connection_kwargs(self) -> t.Dict[str, t.Any]:
+        return {"autocommit": True}
+
+    @property
+    def _connection_kwargs_keys(self) -> t.Set[str]:
+        connection_keys = {"host", "user", "password"}
+        for field in (
+            "port",
+            "charset",
+            "collation",
+            "ssl_disabled",
+            "connect_timeout",
+            "local_infile",
+        ):
+            if getattr(self, field) is not None:
+                connection_keys.add(field)
+        # PyMySQL's connect(database=...) runs USE <database> in the default 'internal' catalog
+        # before _cursor_init runs SWITCH <catalog>, which fails if the database only exists in an
+        # external catalog. When catalog is set, execute USE inside _cursor_init after SWITCH.
+        if self.database is not None and not self.catalog:
+            connection_keys.add("database")
+        return connection_keys
+
+    @property
+    def _engine_adapter(self) -> t.Type[EngineAdapter]:
+        return engine_adapter.DorisEngineAdapter
+
+    @property
+    def _connection_factory(self) -> t.Callable:
+        from pymysql import connect
+
+        return connect
+
+    @property
+    def _cursor_init(self) -> t.Optional[t.Callable[[t.Any], None]]:
+        if not self.catalog:
+            return None
+
+        catalog_sql = exp.to_identifier(self.catalog, quoted=True).sql(dialect=self.DIALECT)
+        db_sql = (
+            exp.to_identifier(self.database, quoted=True).sql(dialect=self.DIALECT)
+            if self.database
+            else None
+        )
+
+        def init(cursor: t.Any) -> None:
+            cursor.execute(f"SWITCH {catalog_sql}")
+            if db_sql:
+                cursor.execute(f"USE {db_sql}")
+
+        return init
 
 
 _CONNECTION_CONFIG_EXCLUDE: t.Set[t.Type[ConnectionConfig]] = {

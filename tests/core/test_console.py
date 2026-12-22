@@ -1,16 +1,21 @@
-from io import StringIO
+import io
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-from rich.console import Console
+from rich.console import Console as RichConsole
+from sqlglot import parse_one
 
-from sqlmesh.core.console import MarkdownConsole, TerminalConsole
+from sqlmesh.core.console import DebuggerTerminalConsole, MarkdownConsole, TerminalConsole
 from sqlmesh.core.context_diff import ContextDiff
 from sqlmesh.core.dialect import parse
 from sqlmesh.core.environment import EnvironmentNamingInfo, EnvironmentStatements
-from sqlmesh.core.model import load_sql_based_model
-from sqlmesh.core.snapshot import SnapshotChangeCategory
+from sqlmesh.core.model import SqlModel, load_sql_based_model
+from sqlmesh.core.model.kind import IncrementalByTimeRangeKind, TimeColumn
+from sqlmesh.core.snapshot import Snapshot, SnapshotChangeCategory
 from sqlmesh.core.table_diff import RowDiff
+from sqlmesh.utils.date import to_timestamp
 from sqlmesh.utils.metaprogramming import Executable
+from sqlmesh.utils.rich import strip_ansi_codes
 
 
 @pytest.fixture
@@ -262,9 +267,9 @@ def row_diff():
 
 @pytest.mark.parametrize("console_type", [TerminalConsole, MarkdownConsole])
 def test_show_row_diff_omits_empty_column_samples(row_diff, console_type):
-    output = StringIO()
+    output = io.StringIO()
     console = console_type()
-    console.console = Console(file=output, width=120)
+    console.console = RichConsole(file=output, width=120)
 
     console.show_row_diff(row_diff)
 
@@ -286,9 +291,9 @@ def test_show_row_diff_omits_equal_null_samples(row_diff, dtype):
     row_diff = row_diff.copy(
         update={"joined_sample": row_diff.joined_sample.assign(s__late=nulls, t__late=nulls.copy())}
     )
-    output = StringIO()
+    output = io.StringIO()
 
-    TerminalConsole(console=Console(file=output)).show_row_diff(row_diff)
+    TerminalConsole(console=RichConsole(file=output)).show_row_diff(row_diff)
 
     assert "Column: early" in output.getvalue()
     assert "Column: late" not in output.getvalue()
@@ -329,9 +334,9 @@ def test_show_row_diff_preserves_null_differences_aliases_keys_and_inputs(row_di
         name: getattr(row_diff, name).copy(deep=True)
         for name in ("sample", "joined_sample", "s_sample", "t_sample", "column_stats")
     }
-    output = StringIO()
+    output = io.StringIO()
 
-    TerminalConsole(console=Console(file=output, width=120)).show_row_diff(row_diff)
+    TerminalConsole(console=RichConsole(file=output, width=120)).show_row_diff(row_diff)
 
     rendered = output.getvalue()
     assert "Column: early" in rendered
@@ -347,9 +352,9 @@ def test_show_row_diff_preserves_null_differences_aliases_keys_and_inputs(row_di
 
 
 def test_show_row_diff_without_samples(row_diff):
-    output = StringIO()
+    output = io.StringIO()
 
-    TerminalConsole(console=Console(file=output)).show_row_diff(row_diff, show_sample=False)
+    TerminalConsole(console=RichConsole(file=output)).show_row_diff(row_diff, show_sample=False)
 
     rendered = output.getvalue()
     assert "PARTIAL MATCH: 2 rows (100.0%)" in rendered
@@ -366,9 +371,9 @@ def test_show_row_diff_without_joined_sample(row_diff):
             "stats": {**row_diff.stats, "full_match_count": 2},
         }
     )
-    output = StringIO()
+    output = io.StringIO()
 
-    TerminalConsole(console=Console(file=output)).show_row_diff(row_diff)
+    TerminalConsole(console=RichConsole(file=output)).show_row_diff(row_diff)
 
     rendered = output.getvalue()
     assert "FULL MATCH: 2 rows (100.0%)" in rendered
@@ -504,3 +509,297 @@ def test_markdown_console_error_block():
     )
 
     assert console.consume_captured_errors() == ""
+
+
+def _make_evaluation_console(
+    width: int = 200, force_terminal: bool = True, force_jupyter: bool = False
+) -> tuple:
+    """Return (buf, TerminalConsole) backed by a no-color in-memory console.
+
+    Rich does not write to buf in Jupyter mode, so a Jupyter console records its output instead.
+    """
+    buf = io.StringIO()
+    # Rich otherwise ignores width for TERM=dumb when height is unspecified.
+    rich = RichConsole(
+        file=buf,
+        force_terminal=force_terminal,
+        force_jupyter=force_jupyter,
+        record=force_jupyter,
+        no_color=True,
+        width=width,
+        height=25,
+    )
+    return buf, TerminalConsole(console=rich)
+
+
+def _readable_lines(buf: io.StringIO) -> list:
+    """Strip ANSI codes and return non-blank lines from buf."""
+    return [line for line in strip_ansi_codes(buf.getvalue()).splitlines() if line.strip()]
+
+
+@pytest.mark.parametrize(
+    "force_terminal, force_jupyter",
+    [
+        pytest.param(True, False, id="terminal"),
+        pytest.param(False, True, id="jupyter"),
+        pytest.param(False, False, id="captured"),
+    ],
+)
+def test_snapshot_evaluation_running_row(
+    make_snapshot, monkeypatch, force_terminal: bool, force_jupyter: bool
+):
+    """Terminals and Jupyter show live progress, while captured logs get a running row."""
+    monkeypatch.setenv("TERM", "xterm")
+    if force_jupyter:
+        # Outside a kernel, IPython's display() falls back to print(), which recurses into
+        # Live's stdout proxy. The recorded output is still captured before display() runs.
+        monkeypatch.setattr("rich.jupyter.display", lambda segments, text: None)
+    model = SqlModel(
+        name="silver.model4",
+        kind=IncrementalByTimeRangeKind(time_column=TimeColumn(column="ts")),
+        cron="@hourly",
+        query=parse_one("SELECT ts FROM tbl"),
+    )
+    snapshot = make_snapshot(model)
+    snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    # Hourly interval: exclusive end 15:00:00 => inclusive end 14:59:59
+    interval = (to_timestamp("2026-07-17 13:45:00"), to_timestamp("2026-07-17 15:00:00"))
+    env_info = EnvironmentNamingInfo()
+    batched_intervals = {snapshot: [interval]}
+
+    buf, tc = _make_evaluation_console(force_terminal=force_terminal, force_jupyter=force_jupyter)
+    has_live_progress = force_terminal or force_jupyter
+
+    def output_lines() -> list:
+        text = tc.console.export_text(clear=False) if force_jupyter else buf.getvalue()
+        return [line for line in strip_ansi_codes(text).splitlines() if line.strip()]
+
+    tc.start_evaluation_progress(batched_intervals, env_info, default_catalog=None)
+
+    tc.start_snapshot_evaluation_progress(snapshot)
+    tc.start_snapshot_evaluation_batch(snapshot, interval, 0)
+
+    assert tc.evaluation_progress_live is not None
+    tc.evaluation_progress_live.refresh()
+    active_lines = output_lines()
+
+    # Completion row with fixed 1234 ms => "1.23s"
+    tc.update_snapshot_evaluation_progress(snapshot, interval, 0, 1234, 0, 0)
+    tc.stop_evaluation_progress(success=False)
+
+    lines = output_lines()
+
+    running_lines = [ln for ln in lines if ln.rstrip().endswith("Running")]
+    assert len(running_lines) == (0 if has_live_progress else 1)
+    if force_terminal:
+        assert any("silver.model4" in line for line in active_lines)
+
+    duration_lines = [ln for ln in lines if "1.23s" in ln]
+    assert len(duration_lines) == 1, f"Expected exactly one duration line, got: {duration_lines!r}"
+
+    # Each batch row carries the batch indicator, model name, and inclusive interval end.
+    for row in running_lines + duration_lines:
+        assert "[1/1]" in row, f"Batch indicator missing: {row!r}"
+        assert "silver.model4" in row, f"Model name missing: {row!r}"
+        assert "13:45:00-14:59:59" in row, f"Inclusive end missing: {row!r}"
+
+    if running_lines:
+        running_line = running_lines[0]
+        duration_line = duration_lines[0]
+        assert lines.index(running_line) < lines.index(duration_line)
+        assert running_line.index("Running") == duration_line.index("1.23s")
+
+
+def test_snapshot_evaluation_long_name_wrapping(make_snapshot):
+    model_name = f"silver.{'a' * 80}"
+    snapshot = make_snapshot(
+        SqlModel(
+            name=model_name,
+            kind=IncrementalByTimeRangeKind(time_column=TimeColumn(column="ts")),
+            cron="@hourly",
+            query=parse_one("SELECT ts FROM tbl"),
+        )
+    )
+    snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    interval = (to_timestamp("2026-07-17 13:00:00"), to_timestamp("2026-07-17 14:00:00"))
+    buf, console = _make_evaluation_console(width=80, force_terminal=False)
+    console.start_evaluation_progress(
+        {snapshot: [interval]}, EnvironmentNamingInfo(), default_catalog=None
+    )
+    console.start_snapshot_evaluation_progress(snapshot)
+    console.start_snapshot_evaluation_batch(snapshot, interval, 0)
+
+    running_lines = _readable_lines(buf)
+    assert len(running_lines) == 1
+    assert model_name in running_lines[0]
+    assert "13:00:00-13:59:59" in running_lines[0]
+    assert running_lines[0].rstrip().endswith("Running")
+
+    completion_offset = buf.tell()
+    console.update_snapshot_evaluation_progress(snapshot, interval, 0, 1234, 0, 0)
+    completion_lines = buf.getvalue()[completion_offset:].splitlines()
+    console.stop_evaluation_progress(success=False)
+
+    assert len(completion_lines) > 1
+    assert all(len(line) <= 80 for line in completion_lines)
+    assert model_name in "".join(line.rstrip() for line in completion_lines)
+    assert "1.23s" in "".join(completion_lines)
+
+
+def test_snapshot_evaluation_zero_duration(make_snapshot):
+    """A zero-millisecond batch must print '0.00s', not be silently skipped."""
+    model = SqlModel(
+        name="gold.zeromodel",
+        kind=IncrementalByTimeRangeKind(time_column=TimeColumn(column="ts")),
+        cron="@hourly",
+        query=parse_one("SELECT ts FROM tbl"),
+    )
+    snapshot = make_snapshot(model)
+    snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    interval = (to_timestamp("2026-07-17 00:00:00"), to_timestamp("2026-07-17 01:00:00"))
+    env_info = EnvironmentNamingInfo()
+    batched_intervals = {snapshot: [interval]}
+
+    buf, tc = _make_evaluation_console()
+    tc.start_evaluation_progress(batched_intervals, env_info, default_catalog=None)
+    tc.start_snapshot_evaluation_progress(snapshot)
+    tc.start_snapshot_evaluation_batch(snapshot, interval, 0)
+    tc.update_snapshot_evaluation_progress(snapshot, interval, 0, 0, 0, 0)
+    tc.stop_evaluation_progress(success=False)
+
+    lines = _readable_lines(buf)
+    zero_dur_lines = [ln for ln in lines if "0.00s" in ln]
+    assert len(zero_dur_lines) == 1, f"Expected one '0.00s' line, got: {zero_dur_lines!r}"
+
+
+@pytest.mark.parametrize("force_terminal", [True, False])
+def test_snapshot_evaluation_failed_row(make_snapshot, force_terminal: bool):
+    """A failed batch prints a durable failure row in both modes."""
+    model = SqlModel(
+        name="silver.failed_model",
+        kind=IncrementalByTimeRangeKind(time_column=TimeColumn(column="ts")),
+        cron="@hourly",
+        query=parse_one("SELECT ts FROM tbl"),
+    )
+    snapshot = make_snapshot(model)
+    snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    interval = (to_timestamp("2026-07-17 13:00:00"), to_timestamp("2026-07-17 14:00:00"))
+    buf, tc = _make_evaluation_console(width=80, force_terminal=force_terminal)
+    tc.start_evaluation_progress(
+        {snapshot: [interval]}, EnvironmentNamingInfo(), default_catalog=None
+    )
+    tc.start_snapshot_evaluation_progress(snapshot)
+    tc.start_snapshot_evaluation_batch(snapshot, interval, 0)
+
+    # A missing duration indicates that evaluation raised before it completed.
+    tc.update_snapshot_evaluation_progress(snapshot, interval, 0, None, 0, 0)
+    tc.stop_evaluation_progress(success=False)
+
+    failed_lines = [line for line in _readable_lines(buf) if line.rstrip().endswith("Failed")]
+    assert len(failed_lines) == 1
+    assert "[1/1]" in failed_lines[0]
+    assert "silver.failed_model" in failed_lines[0]
+    assert "13:00:00-13:59:59" in failed_lines[0]
+
+
+def test_snapshot_evaluation_audit_only_multiple_batches(make_snapshot):
+    """Audit-only progress retains its model task until every interval completes."""
+    model = SqlModel(
+        name="silver.audited_model",
+        kind=IncrementalByTimeRangeKind(time_column=TimeColumn(column="ts")),
+        cron="@hourly",
+        query=parse_one("SELECT ts FROM tbl"),
+    )
+    snapshot = make_snapshot(model)
+    snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    intervals = [
+        (to_timestamp("2026-07-17 13:00:00"), to_timestamp("2026-07-17 14:00:00")),
+        (to_timestamp("2026-07-17 14:00:00"), to_timestamp("2026-07-17 15:00:00")),
+    ]
+    _, console = _make_evaluation_console(force_terminal=False)
+    console.start_evaluation_progress(
+        {snapshot: intervals},
+        EnvironmentNamingInfo(),
+        default_catalog=None,
+        audit_only=True,
+    )
+
+    for batch_idx, interval in enumerate(intervals):
+        console.start_snapshot_evaluation_progress(snapshot, audit_only=True)
+        console.update_snapshot_evaluation_progress(
+            snapshot,
+            interval,
+            batch_idx,
+            duration_ms=100,
+            num_audits_passed=1,
+            num_audits_failed=0,
+            audit_only=True,
+        )
+
+    assert console.evaluation_model_progress is not None
+    model_task_id = console.evaluation_model_tasks[snapshot.name]
+    assert model_task_id not in console.evaluation_model_progress._tasks
+    console.stop_evaluation_progress(success=False)
+
+
+def test_snapshot_evaluation_concurrent_running_rows(make_snapshot):
+    """Concurrent models each emit one complete running row."""
+    snapshots = []
+    for model_name in ("silver.concurrent_a", "silver.concurrent_b"):
+        model = SqlModel(
+            name=model_name,
+            kind=IncrementalByTimeRangeKind(time_column=TimeColumn(column="ts")),
+            cron="@hourly",
+            query=parse_one("SELECT ts FROM tbl"),
+        )
+        snapshot = make_snapshot(model)
+        snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+        snapshots.append(snapshot)
+
+    interval = (to_timestamp("2026-07-17 13:00:00"), to_timestamp("2026-07-17 14:00:00"))
+    buf, tc = _make_evaluation_console(force_terminal=False)
+    tc.start_evaluation_progress(
+        {snapshot: [interval] for snapshot in snapshots},
+        EnvironmentNamingInfo(),
+        default_catalog=None,
+    )
+
+    def start_batch(snapshot: Snapshot) -> None:
+        tc.start_snapshot_evaluation_progress(snapshot)
+        tc.start_snapshot_evaluation_batch(snapshot, interval, 0)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        list(executor.map(start_batch, snapshots))
+
+    tc.stop_evaluation_progress(success=False)
+    running_lines = [line for line in _readable_lines(buf) if line.rstrip().endswith("Running")]
+
+    assert len(running_lines) == 2
+    for model_name in ("silver.concurrent_a", "silver.concurrent_b"):
+        assert sum(model_name in line for line in running_lines) == 1
+
+
+def test_debugger_console_evaluation_batch_start_is_safe(make_snapshot):
+    """The debugger console does not depend on TerminalConsole progress-bar state."""
+    model = SqlModel(
+        name="silver.debugger_model",
+        kind=IncrementalByTimeRangeKind(time_column=TimeColumn(column="ts")),
+        cron="@hourly",
+        query=parse_one("SELECT ts FROM tbl"),
+    )
+    snapshot = make_snapshot(model)
+    snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    interval = (to_timestamp("2026-07-17 13:00:00"), to_timestamp("2026-07-17 14:00:00"))
+    buf = io.StringIO()
+    console = DebuggerTerminalConsole(
+        RichConsole(file=buf, force_terminal=False, no_color=True, width=200)
+    )
+
+    console.start_snapshot_evaluation_progress(snapshot)
+    console.start_snapshot_evaluation_batch(snapshot, interval, 0)
+
+    assert "Evaluating" in buf.getvalue()
+    assert "debugger_model" in buf.getvalue()

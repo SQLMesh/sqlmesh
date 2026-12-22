@@ -81,6 +81,26 @@ class MSSQLEngineAdapter(
     VARIABLE_LENGTH_DATA_TYPES = {"binary", "varbinary", "char", "varchar", "nchar", "nvarchar"}
     INSERT_OVERWRITE_STRATEGY = InsertOverwriteStrategy.MERGE
 
+    def __init__(self, *args: t.Any, **kwargs: t.Any):
+        super().__init__(*args, **kwargs)
+        # With autocommit each statement commits on its own, so begin / rollback do nothing.
+        # A missing setting means autocommit is off, which is the MSSQL driver default.
+        # Connection configs always pass the setting explicitly.
+        self.SUPPORTS_TRANSACTIONS = not self._extra_config.get("autocommit")
+
+    def normalize_value(
+        self,
+        expr: exp.Expr,
+        type: exp.DataType,
+        decimal_precision: int = 3,
+        timestamp_precision: int = RowDiffMixin.MAX_TIMESTAMP_PRECISION,
+    ) -> exp.Expr:
+        # T-SQL truncates CAST(x AS VARCHAR) to 30 characters when no length is given.
+        # Keep this VARCHAR rather than NVARCHAR: Fabric inherits it and has no NVARCHAR type.
+        normalized = super().normalize_value(expr, type, decimal_precision, timestamp_precision)
+        normalized.set("to", exp.DataType.build("VARCHAR(MAX)", dialect=self.dialect))
+        return normalized
+
     @property
     def catalog_support(self) -> CatalogSupport:
         # MSSQL and AzureSQL both use this engine adapter, but they differ in catalog support.

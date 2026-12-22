@@ -666,7 +666,23 @@ class SnapshotEvaluator:
                     observation["audit_result"] = audit_result
             results.append(audit_result)
 
-        if wap_id is not None:
+        if wap_id is not None and any(result.blocking and result.count for result in results):
+            logger.info(
+                "Discarding evaluation results for snapshot %s, WAP ID '%s' because a blocking audit failed",
+                snapshot.snapshot_id,
+                wap_id,
+            )
+            try:
+                self.wap_discard_snapshot(snapshot, wap_id, deployability_index)
+            except Exception:
+                # Don't let a cleanup failure mask the blocking audit failure the scheduler raises next.
+                logger.warning(
+                    "Failed to discard WAP ID '%s' for snapshot %s",
+                    wap_id,
+                    snapshot.snapshot_id,
+                    exc_info=True,
+                )
+        elif wap_id is not None:
             logger.info(
                 "Publishing evaluation results for snapshot %s, WAP ID '%s'",
                 snapshot.snapshot_id,
@@ -804,7 +820,7 @@ class SnapshotEvaluator:
                 creating=not target_table_exists,
                 snapshot=snapshot,
             ),
-            adapter.transaction(),
+            adapter.transaction(catalog=exp.to_table(target_table_name).catalog or None),
             adapter.session(snapshot.model.render_session_properties(**render_statements_kwargs)),
         ):
             evaluation_strategy.run_pre_statements(
@@ -916,9 +932,9 @@ class SnapshotEvaluator:
             return
 
         logger.info("Creating a physical table for snapshot %s", snapshot.snapshot_id)
-        update_execution(
-            target=snapshot.table_name(is_deployable=deployability_index.is_deployable(snapshot)),
-        )
+        is_table_deployable = deployability_index.is_deployable(snapshot)
+        target_table_name = snapshot.table_name(is_deployable=is_table_deployable)
+        update_execution(target=target_table_name)
 
         adapter = self.get_adapter(snapshot.model.gateway)
         create_render_kwargs: t.Dict[str, t.Any] = dict(
@@ -934,7 +950,7 @@ class SnapshotEvaluator:
         )
 
         with (
-            adapter.transaction(),
+            adapter.transaction(catalog=exp.to_table(target_table_name).catalog or None),
             adapter.session(snapshot.model.render_session_properties(**create_render_kwargs)),
         ):
             rendered_physical_properties = snapshot.model.render_physical_properties(
@@ -953,10 +969,9 @@ class SnapshotEvaluator:
                     run_pre_post_statements=True,
                 )
             else:
-                is_table_deployable = deployability_index.is_deployable(snapshot)
                 self._execute_create(
                     snapshot=snapshot,
-                    table_name=snapshot.table_name(is_deployable=is_table_deployable),
+                    table_name=target_table_name,
                     is_table_deployable=is_table_deployable,
                     deployability_index=deployability_index,
                     create_render_kwargs=create_render_kwargs,
@@ -981,6 +996,17 @@ class SnapshotEvaluator:
         table_name = snapshot.table_name(is_deployable=deployability_index.is_deployable(snapshot))
         adapter = self.get_adapter(snapshot.model_gateway)
         adapter.wap_publish(table_name, wap_id)
+
+    def wap_discard_snapshot(
+        self,
+        snapshot: Snapshot,
+        wap_id: str,
+        deployability_index: t.Optional[DeployabilityIndex],
+    ) -> None:
+        deployability_index = deployability_index or DeployabilityIndex.all_deployable()
+        table_name = snapshot.table_name(is_deployable=deployability_index.is_deployable(snapshot))
+        adapter = self.get_adapter(snapshot.model_gateway)
+        adapter.wap_discard(table_name, wap_id)
 
     def _render_and_insert_snapshot(
         self,
@@ -1184,7 +1210,7 @@ class SnapshotEvaluator:
         )
 
         with (
-            adapter.transaction(),
+            adapter.transaction(catalog=exp.to_table(target_table_name).catalog or None),
             adapter.session(snapshot.model.render_session_properties(**render_kwargs)),
         ):
             table_exists = target_data_object is not None
@@ -1212,7 +1238,7 @@ class SnapshotEvaluator:
             else:
                 self._execute_create(
                     snapshot=snapshot,
-                    table_name=snapshot.table_name(is_deployable=True),
+                    table_name=target_table_name,
                     is_table_deployable=True,
                     deployability_index=deployability_index,
                     create_render_kwargs=render_kwargs,
@@ -1322,7 +1348,7 @@ class SnapshotEvaluator:
         )
 
         with (
-            adapter.transaction(),
+            adapter.transaction(catalog=exp.to_table(view_name).catalog or None),
             adapter.session(snapshot.model.render_session_properties(**render_kwargs)),
         ):
             _evaluation_strategy(snapshot, adapter).promote(
@@ -1364,7 +1390,7 @@ class SnapshotEvaluator:
         )
         update_execution(target=view_name)
         with (
-            adapter.transaction(),
+            adapter.transaction(catalog=exp.to_table(view_name).catalog or None),
             adapter.session(
                 snapshot.model.render_session_properties(
                     engine_adapter=adapter,
