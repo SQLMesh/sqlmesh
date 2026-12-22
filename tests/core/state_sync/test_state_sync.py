@@ -454,6 +454,33 @@ def test_refresh_snapshot_intervals(
     assert snapshot.intervals == [(to_timestamp("2023-01-01"), to_timestamp("2023-01-02"))]
 
 
+@pytest.mark.parametrize("refresh", [True, False], ids=["refresh", "cache_hit"])
+@time_machine.travel("2023-01-02 00:00:00 UTC")
+def test_completed_restatement_is_no_longer_pending(
+    state_sync: EngineAdapterStateSync, snapshots: t.List[Snapshot], refresh: bool
+) -> None:
+    snapshot = snapshots[0]
+    snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    interval = (to_timestamp("2023-01-01"), to_timestamp("2023-01-02"))
+    snapshot.pending_restatement_intervals = [interval]
+    state_sync.push_snapshots([snapshot])
+    state_sync.add_snapshots_intervals([snapshot.snapshot_intervals])
+
+    snapshot = state_sync.get_snapshots([snapshot])[snapshot.snapshot_id]
+    assert snapshot.pending_restatement_intervals == [interval]
+
+    with time_machine.travel("2023-01-02 01:00:00 UTC"):
+        state_sync.add_interval(snapshot, "2023-01-01", "2023-01-01")
+
+    if refresh:
+        (snapshot,) = state_sync.refresh_snapshot_intervals([snapshot])
+    else:
+        snapshot = state_sync.get_snapshots([snapshot])[snapshot.snapshot_id]
+
+    assert snapshot.intervals == [interval]
+    assert not snapshot.pending_restatement_intervals
+
+
 def test_get_snapshot_intervals(
     state_sync: EngineAdapterStateSync, make_snapshot: t.Callable, get_snapshot_intervals
 ) -> None:
