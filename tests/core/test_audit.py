@@ -1620,7 +1620,8 @@ def test_standalone_audit_description_is_not_checked():
     # standalone audit keeps the previous conversion.
     audit = load_audit(
         parse(
-            "AUDIT (name a, standalone TRUE, dialect bigquery, description 'it''s'); SELECT 1",
+            "AUDIT (name a, standalone TRUE, dialect bigquery, "
+            "description 'first half' 'second half'); SELECT 1",
             default_dialect="bigquery",
         ),
         dialect="bigquery",

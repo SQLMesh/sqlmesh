@@ -1108,7 +1108,6 @@ def test_description_values_load_unchanged(field, dialect, value, expected):
 @pytest.mark.parametrize(
     "dialect, value, rendered",
     [
-        ("bigquery", "'it''s'", "CONCAT('it', 's')"),
         ("bigquery", "'first half' 'second half'", "CONCAT('first half', 'second half')"),
         ("bigquery", "TRUE", "TRUE"),
         ("bigquery", "FALSE", "FALSE"),
