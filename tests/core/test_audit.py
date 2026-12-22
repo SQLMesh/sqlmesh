@@ -1613,3 +1613,18 @@ def test_load_standalone_audit_with_quoted_jinja_macro_arg():
     audit = load_audit(expressions, path="/path/to/audit", dialect="duckdb")
     assert isinstance(audit, StandaloneAudit)
     assert audit.name == "my_quoted_jinja_audit"
+
+
+def test_standalone_audit_description_is_not_checked():
+    # The check that rejects silently blanked descriptions (#6289) applies to models only, so a
+    # standalone audit keeps the previous conversion.
+    audit = load_audit(
+        parse(
+            "AUDIT (name a, standalone TRUE, dialect bigquery, "
+            "description 'first half' 'second half'); SELECT 1",
+            default_dialect="bigquery",
+        ),
+        dialect="bigquery",
+    )
+    assert isinstance(audit, StandaloneAudit)
+    assert audit.description == ""
