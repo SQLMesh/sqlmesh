@@ -18,7 +18,12 @@ from sqlglot import parse, parse_one, select
 from sqlmesh.core.audit import ModelAudit, StandaloneAudit
 from sqlmesh.core import dialect as d
 from sqlmesh.core.dialect import schema_, to_schema
-from sqlmesh.core.engine_adapter import EngineAdapter, create_engine_adapter, BigQueryEngineAdapter
+from sqlmesh.core.engine_adapter import (
+    BigQueryEngineAdapter,
+    EngineAdapter,
+    FabricEngineAdapter,
+    create_engine_adapter,
+)
 from sqlmesh.core.engine_adapter.base import MERGE_SOURCE_ALIAS, MERGE_TARGET_ALIAS
 from sqlmesh.core.engine_adapter.shared import (
     DataObject,
@@ -246,6 +251,70 @@ def test_evaluate(mocker: MockerFixture, adapter_mock, make_snapshot):
         column_descriptions={},
         **common_kwargs,
     )
+
+
+@pytest.mark.parametrize("operation", ["create", "evaluate", "migrate", "promote", "demote"])
+@pytest.mark.parametrize(
+    ("source_catalog", "target_catalog"), [("core", "planning"), ("planning", "core")]
+)
+def test_fabric_snapshot_transaction_uses_destination_catalog(
+    make_mocked_engine_adapter,
+    make_snapshot,
+    mocker,
+    date_kwargs,
+    operation,
+    source_catalog,
+    target_catalog,
+):
+    adapter = make_mocked_engine_adapter(FabricEngineAdapter, default_catalog="core")
+    mocker.patch.object(adapter, "with_settings", return_value=adapter)
+    evaluator = SnapshotEvaluator(adapter)
+    adapter.set_current_catalog(source_catalog)
+    cursor = adapter.cursor
+    adapter.set_current_catalog(None)
+
+    transaction_catalog = None
+
+    def record_begin():
+        nonlocal transaction_catalog
+        transaction_catalog = adapter._resolved_catalog()
+
+    def check_query(*args, **kwargs):
+        assert adapter._connection_pool.is_transaction_active
+        assert transaction_catalog == adapter._resolved_catalog() == target_catalog
+
+    cursor.begin.side_effect = record_begin
+    cursor.execute.side_effect = check_query
+
+    # The virtual destination must win over the physical table's catalog.
+    model_catalog = source_catalog if operation in ("promote", "demote") else target_catalog
+    snapshot = make_snapshot(
+        SqlModel(
+            name=f"{model_catalog}.test_schema.test_model",
+            dialect="fabric",
+            kind=FullKind(),
+            query=parse_one("SELECT 1 AS value"),
+        )
+    )
+    snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    deployability_index = DeployabilityIndex.all_deployable()
+
+    if operation == "create":
+        evaluator.create_snapshot(snapshot, {}, deployability_index, set(), set())
+    elif operation == "evaluate":
+        evaluator.evaluate(snapshot, snapshots={}, target_table_exists=False, **date_kwargs)
+    elif operation == "migrate":
+        evaluator._migrate_snapshot(snapshot, {}, None, set(), set(), adapter, deployability_index)
+    else:
+        environment = EnvironmentNamingInfo(name="test_env", catalog_name_override=target_catalog)
+        if operation == "promote":
+            evaluator._promote_snapshot(snapshot, environment, deployability_index, None)
+        else:
+            evaluator._demote_snapshot(snapshot, environment, deployability_index, None)
+
+    cursor.execute.assert_called()
+    assert adapter._target_catalog is None
+    assert adapter._resolved_catalog() == target_catalog
 
 
 def test_evaluate_reports_materialization_through_transaction_exit(
@@ -6113,3 +6182,84 @@ def test_observation_propagates_through_snapshot_dispatch(
         consumer.reset(token)
     action = "schema_migration" if operation == "migrate" else operation
     assert events == [("start", action, None), ("finish", action, None)]
+
+
+def test_audit_wap_failed_blocking_audit_does_not_publish(
+    adapter_mock: Mock, make_snapshot: t.Callable[..., Snapshot]
+) -> None:
+    evaluator = SnapshotEvaluator(adapter_mock)
+
+    model = SqlModel(
+        name="test_schema.test_table",
+        kind=FullKind(),
+        query=parse_one("SELECT a::int FROM tbl"),
+        audits=[("not_null", {"columns": exp.to_column("a")})],
+    )
+    snapshot = make_snapshot(model)
+    snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    wap_id = "test_wap_id"
+    adapter_mock.wap_table_name.return_value = (
+        f"spark_catalog.test_schema.test_table.branch_wap_{wap_id}"
+    )
+    adapter_mock.fetchone.return_value = (1,)
+
+    results = evaluator.audit(snapshot, snapshots={}, wap_id=wap_id)
+
+    assert results[0].blocking and results[0].count == 1
+    adapter_mock.wap_publish.assert_not_called()
+    adapter_mock.wap_discard.assert_called_once_with(snapshot.table_name(), wap_id)
+
+
+def test_audit_wap_failed_blocking_audit_discard_failure_returns_results(
+    adapter_mock: Mock, make_snapshot: t.Callable[..., Snapshot]
+) -> None:
+    evaluator = SnapshotEvaluator(adapter_mock)
+
+    model = SqlModel(
+        name="test_schema.test_table",
+        kind=FullKind(),
+        query=parse_one("SELECT a::int FROM tbl"),
+        audits=[("not_null", {"columns": exp.to_column("a")})],
+    )
+    snapshot = make_snapshot(model)
+    snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    wap_id = "test_wap_id"
+    adapter_mock.wap_table_name.return_value = (
+        f"spark_catalog.test_schema.test_table.branch_wap_{wap_id}"
+    )
+    adapter_mock.fetchone.return_value = (1,)
+    adapter_mock.wap_discard.side_effect = RuntimeError("drop branch failed")
+
+    results = evaluator.audit(snapshot, snapshots={}, wap_id=wap_id)
+
+    assert results[0].blocking and results[0].count == 1
+    adapter_mock.wap_publish.assert_not_called()
+
+
+def test_audit_wap_failed_non_blocking_audit_publishes(
+    adapter_mock: Mock, make_snapshot: t.Callable[..., Snapshot]
+) -> None:
+    evaluator = SnapshotEvaluator(adapter_mock)
+
+    model = SqlModel(
+        name="test_schema.test_table",
+        kind=FullKind(),
+        query=parse_one("SELECT a::int FROM tbl"),
+        audits=[("not_null", {"columns": exp.to_column("a"), "blocking": exp.false()})],
+    )
+    snapshot = make_snapshot(model)
+    snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    wap_id = "test_wap_id"
+    adapter_mock.wap_table_name.return_value = (
+        f"spark_catalog.test_schema.test_table.branch_wap_{wap_id}"
+    )
+    adapter_mock.fetchone.return_value = (1,)
+
+    results = evaluator.audit(snapshot, snapshots={}, wap_id=wap_id)
+
+    assert results[0].count == 1 and not results[0].blocking
+    adapter_mock.wap_publish.assert_called_once_with(snapshot.table_name(), wap_id)
+    adapter_mock.wap_discard.assert_not_called()

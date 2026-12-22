@@ -32,6 +32,7 @@ from sqlmesh.core.config import (
     LinterConfig,
     ModelDefaultsConfig,
     PlanConfig,
+    RenderConfig,
     SnowflakeConnectionConfig,
 )
 from sqlmesh.core.context import Context
@@ -348,6 +349,134 @@ def test_load_hydrates_opposite_type_snapshot_name_collision(
         for snapshot_info in call_args.args[0]
     }
     assert remote_audit_snapshot.name in requested_snapshot_names
+
+
+@pytest.mark.slow
+def test_render_only_creates_snapshots_for_upstream_models(sushi_context: Context):
+    model = sushi_context.get_model("sushi.top_waiters", raise_if_missing=True)
+    upstream_fqns = {model.fqn, *sushi_context.dag.upstream(model.fqn)}
+
+    # Sanity check that the project contains models outside of the target model's subgraph.
+    assert set(sushi_context.models) - upstream_fqns
+
+    with patch.object(
+        sushi_context.state_reader,
+        "get_snapshots",
+        wraps=sushi_context.state_reader.get_snapshots,
+    ) as default_get_snapshots_mock:
+        sushi_context.render("sushi.top_waiters")
+
+    default_requested_names = {
+        snapshot.name
+        for call_args in default_get_snapshots_mock.call_args_list
+        for snapshot in call_args.args[0]
+    }
+    assert set(sushi_context.models) <= default_requested_names
+
+    with patch.object(
+        sushi_context.state_reader,
+        "get_snapshots",
+        wraps=sushi_context.state_reader.get_snapshots,
+    ) as get_snapshots_mock:
+        sushi_context.render("sushi.top_waiters", use_project_index=True)
+
+    requested_names = {
+        snapshot.name
+        for call_args in get_snapshots_mock.call_args_list
+        for snapshot in call_args.args[0]
+    }
+    assert model.fqn in requested_names
+    assert requested_names == upstream_fqns
+
+
+def test_render_only_loads_upstream_model_files(tmp_path: pathlib.Path) -> None:
+    create_temp_file(
+        tmp_path,
+        pathlib.Path("models", "a.sql"),
+        "MODEL(name a, kind FULL); SELECT 1 AS col;",
+    )
+    create_temp_file(
+        tmp_path,
+        pathlib.Path("models", "b.sql"),
+        "MODEL(name b, kind FULL); SELECT col FROM a;",
+    )
+    create_temp_file(
+        tmp_path,
+        pathlib.Path("models", "c.sql"),
+        "MODEL(name c, kind FULL); SELECT col FROM b;",
+    )
+    config = Config(
+        model_defaults=ModelDefaultsConfig(dialect="duckdb"),
+        render=RenderConfig(use_project_index=True),
+    )
+
+    # Populate the persistent model path/dependency index.
+    Context(config=config, paths=tmp_path, load=False).load(use_project_index=True)
+
+    ctx = Context(config=config, paths=tmp_path, load=False)
+    loader = t.cast(SqlMeshLoader, ctx._loaders[0])
+    with patch.object(
+        loader,
+        "_load_sql_models",
+        wraps=loader._load_sql_models,
+    ) as load_sql_models_mock:
+        ctx.render("b")
+
+    selected_paths = load_sql_models_mock.call_args.kwargs["selected_paths"]
+    assert {path.name for path in selected_paths} == {"a.sql", "b.sql"}
+    assert set(ctx.models) == {
+        ctx.get_model("a", raise_if_missing=True).fqn,
+        ctx.get_model("b", raise_if_missing=True).fqn,
+    }
+
+    non_indexed_ctx = Context(config=config, paths=tmp_path, load=False)
+    non_indexed_loader = t.cast(SqlMeshLoader, non_indexed_ctx._loaders[0])
+    with patch.object(
+        non_indexed_loader,
+        "_load_sql_models",
+        wraps=non_indexed_loader._load_sql_models,
+    ) as load_sql_models_mock:
+        non_indexed_ctx.render("b", use_project_index=False)
+
+    assert load_sql_models_mock.call_args.kwargs["selected_paths"] is None
+    assert len(non_indexed_ctx.models) == 3
+
+
+def test_render_loads_new_target_after_scoped_render(tmp_path: pathlib.Path) -> None:
+    create_temp_file(
+        tmp_path,
+        pathlib.Path("models", "a.sql"),
+        "MODEL(name a, kind FULL); SELECT 1 AS col;",
+    )
+    create_temp_file(
+        tmp_path,
+        pathlib.Path("models", "b.sql"),
+        "MODEL(name b, kind FULL); SELECT col FROM a;",
+    )
+    create_temp_file(
+        tmp_path,
+        pathlib.Path("models", "c.sql"),
+        "MODEL(name c, kind FULL); SELECT col FROM b;",
+    )
+    config = Config(
+        model_defaults=ModelDefaultsConfig(dialect="duckdb"),
+        render=RenderConfig(use_project_index=True),
+    )
+
+    # Populate the persistent model path/dependency index.
+    Context(config=config, paths=tmp_path, load=False).load(use_project_index=True)
+
+    ctx = Context(config=config, paths=tmp_path, load=False)
+    ctx.render("b")
+    assert "c" not in {model.name for model in ctx.models.values()}
+
+    # A target outside of the previously loaded scope must trigger another scoped load.
+    ctx.render("c")
+    assert {model.name for model in ctx.models.values()} == {"a", "b", "c"}
+
+    # A target already within the loaded scope reuses it instead of reloading.
+    with patch.object(ctx, "load", side_effect=AssertionError("unexpected reload")):
+        ctx.render("b")
 
 
 @pytest.mark.slow
@@ -4590,6 +4719,72 @@ ON_VIRTUAL_UPDATE_END;
     # Default statements should come first
     assert model.on_virtual_update[0].sql() == "SELECT 'Model-defailt virtual update' AS message"
     assert model.on_virtual_update[1].sql() == "SELECT 'Model-specific update' AS message"
+
+
+@pytest.mark.parametrize("statement_type", ["pre_statements", "post_statements"])
+def test_model_defaults_statements_not_applied_to_external_models(
+    tmp_path: Path, statement_type: str
+):
+    """Changing a default statement that calls a project macro doesn't break the plan.
+
+    External models used to inherit the statement without the project's macros, so the second
+    plan failed when it rendered their copy to compare it.
+    """
+    (tmp_path / "macros").mkdir()
+    (tmp_path / "macros" / "tag.py").write_text(
+        """
+from sqlmesh import macro
+
+
+@macro()
+def tag_query(evaluator, version):
+    return None
+"""
+    )
+    (tmp_path / "external_models.yaml").write_text(
+        """
+- name: '"db"."ext_db"."ext_table"'
+  columns:
+    id: int
+"""
+    )
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models" / "test_model.sql").write_text(
+        """
+MODEL (name test.test_model, kind FULL);
+
+SELECT id FROM db.ext_db.ext_table
+"""
+    )
+
+    def write_config(version: str) -> None:
+        (tmp_path / "config.yaml").write_text(
+            f"""
+gateways:
+    local:
+        connection:
+            type: duckdb
+            database: {tmp_path / "db.duckdb"}
+default_gateway: local
+model_defaults:
+    dialect: duckdb
+    {statement_type}:
+        - "@tag_query('{version}')"
+"""
+        )
+
+    write_config("v1")
+    ctx = Context(paths=[tmp_path])
+    ctx.engine_adapter.execute("CREATE SCHEMA ext_db")
+    ctx.engine_adapter.execute("CREATE TABLE ext_db.ext_table AS SELECT 1 AS id")
+    ctx.plan(auto_apply=True, no_prompts=True)
+
+    write_config("v2")
+    ctx = Context(paths=[tmp_path])
+    plan = ctx.plan(no_prompts=True)
+    assert [s.name for s in plan.directly_modified] == ['"db"."test"."test_model"']
+    assert not ctx.get_model("db.ext_db.ext_table").pre_statements
+    assert not ctx.get_model("db.ext_db.ext_table").post_statements
 
 
 def test_uppercase_gateway_external_models(tmp_path):
