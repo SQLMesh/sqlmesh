@@ -364,10 +364,15 @@ class _Node(DbtInfoMixin, PydanticModel):
             raise ConfigError(f"'{v}' needs to be time-like: https://pypi.org/project/dateparser")
         return v
 
-    @field_validator("owner", "description", "stamp", mode="before")
+    @field_validator("owner", "stamp", mode="before")
     @classmethod
     def _string_expr_validator(cls, v: t.Any) -> t.Optional[str]:
         return str_or_exp_to_str(v)
+
+    @field_validator("description", mode="before")
+    @classmethod
+    def _description_validator(cls, v: t.Any) -> t.Optional[str]:
+        return description_to_str(v)
 
     @field_validator("interval_unit_", mode="before")
     @classmethod
@@ -564,3 +569,18 @@ def str_or_exp_to_str(v: t.Any) -> t.Optional[str]:
     if isinstance(v, exp.Expr):
         return v.name
     return str(v) if v is not None else None
+
+
+def description_to_str(v: t.Any) -> t.Optional[str]:
+    """Like str_or_exp_to_str, but refuses an expression whose text would be silently lost.
+
+    ``.name`` falls back to ``""`` for compound expressions such as ``exp.Concat``, so a
+    description that parsed into one would otherwise be stored as an empty string with no
+    warning. The most common way to hit this is writing ``'it''s'`` in BigQuery expecting an
+    escaped apostrophe, or two adjacent string literals separated by whitespace, both of
+    which parse as ``CONCAT(...)``. A bare identifier, a plain literal (including an explicit
+    empty ``''``) and ``None`` keep their current behavior.
+    """
+    if isinstance(v, exp.Expr) and not isinstance(v, exp.Literal) and not v.name:
+        raise ConfigError(f"A description must be a single string literal, got: {v.sql()}")
+    return str_or_exp_to_str(v)

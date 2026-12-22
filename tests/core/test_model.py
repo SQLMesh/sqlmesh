@@ -1070,6 +1070,74 @@ def test_column_descriptions_dotted_identifier():
     }
 
 
+def test_description_rejects_silently_emptied_compound_expression():
+    # Two adjacent string literals separated by whitespace parse as CONCAT(...) in BigQuery,
+    # whose `.name` falls back to "". Before, the description was silently stored as '';
+    # now the validator raises so the problem cannot pass unnoticed.
+    expressions = d.parse(
+        """
+        MODEL (
+            name db.m,
+            dialect bigquery,
+            description 'first half' 'second half'
+        );
+
+        SELECT 1 AS c
+        """,
+        default_dialect="bigquery",
+    )
+    with pytest.raises(
+        ConfigError, match=r"A description must be a single string literal, got: CONCAT\("
+    ):
+        load_sql_based_model(expressions)
+
+
+def test_column_description_rejects_silently_emptied_compound_expression():
+    # Same guard for a column_descriptions value.
+    expressions = d.parse(
+        """
+        MODEL (
+            name db.m,
+            dialect bigquery,
+            column_descriptions (c = 'first half' 'second half')
+        );
+
+        SELECT 1 AS c
+        """,
+        default_dialect="bigquery",
+    )
+    with pytest.raises(
+        ConfigError, match=r"A description must be a single string literal, got: CONCAT\("
+    ):
+        load_sql_based_model(expressions)
+
+
+def test_description_preserves_existing_literal_and_identifier_forms():
+    # Plain literals, an explicit empty literal, and a bare identifier all continue to work
+    # exactly as before the compound-expression guard was added.
+    for description, expected in [
+        ("'plain'", "plain"),
+        ("''", ""),
+        ("some_ident", "some_ident"),
+    ]:
+        expressions = d.parse(
+            f"""
+            MODEL (
+                name db.m,
+                dialect bigquery,
+                description {description},
+                column_descriptions (c = {description})
+            );
+
+            SELECT 1 AS c
+            """,
+            default_dialect="bigquery",
+        )
+        model = load_sql_based_model(expressions)
+        assert model.description == expected, description
+        assert model.column_descriptions == {"c": expected}, description
+
+
 def test_model_jinja_macro_reference_extraction():
     @macro()
     def test_macro(**kwargs) -> None:
