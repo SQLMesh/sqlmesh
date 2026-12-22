@@ -35,7 +35,7 @@ from sqlmesh.core.model.kind import (
     model_kind_validator,
     OnAdditiveChange,
 )
-from sqlmesh.core.node import _Node, str_or_exp_to_str
+from sqlmesh.core.node import _Node, description_to_str, str_or_exp_to_str
 from sqlmesh.core.reference import Reference
 from sqlmesh.utils.date import TimeLike
 from sqlmesh.utils.errors import ConfigError
@@ -329,7 +329,7 @@ class ModelMeta(_Node):
             else {
                 ".".join(
                     normalize_identifiers(part, dialect=dialect).name for part in v.this.parts
-                ): v.expression.name
+                ): t.cast(str, description_to_str(v.expression))
                 for v in vs
             }
         )
