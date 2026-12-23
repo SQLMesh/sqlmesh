@@ -1174,7 +1174,18 @@ def format_model_expressions(
             ):
                 this = node.this
 
-                if not isinstance(this, (exp.Binary, exp.Unary)) or isinstance(this, exp.Paren):
+                # :: binds tighter than these operators, so CAST(x IN (1, 2) AS INT) can't be
+                # written as x IN (1, 2)::INT
+                operand_needs_cast = isinstance(
+                    this, (exp.Binary, exp.Unary, exp.Between, exp.In, exp.AtTimeZone)
+                ) and not isinstance(this, exp.Paren)
+
+                # A subscript or field access after :: is read as part of the type, eg. x::INT[][1]
+                is_accessed = isinstance(node.parent, (exp.Bracket, exp.Dot)) and (
+                    node.arg_key == "this"
+                )
+
+                if not operand_needs_cast and not is_accessed:
                     cast = DColonCast(this=this, to=node.to)
                     cast.comments = node.comments
                     node = cast
