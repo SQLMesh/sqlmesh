@@ -345,6 +345,26 @@ ON_VIRTUAL_UPDATE_END;"""
 
 
 @pytest.mark.parametrize(
+    "dialect, projection",
+    [
+        ("duckdb", "CAST(x BETWEEN 1 AND 2 AS INT)"),
+        ("duckdb", "CAST(x IN (1, 2) AS INT)"),
+        ("duckdb", "CAST(x AS INT[])[1]"),
+        ("duckdb", "CAST(x AS STRUCT(a INT)).a"),
+        ("postgres", "CAST(x AT TIME ZONE 'UTC' AS DATE)"),
+        ("redshift", "CAST(x AT TIME ZONE 'UTC' AS DATE)"),
+    ],
+)
+def test_format_keeps_cast_when_colons_change_meaning(dialect: str, projection: str):
+    model = parse(f"MODEL (name a.b, dialect {dialect}); SELECT {projection} AS y FROM t")
+
+    formatted = format_model_expressions(model, dialect=dialect)
+
+    assert f"{projection} AS y" in formatted
+    assert parse(formatted)[1] == model[1]
+
+
+@pytest.mark.parametrize(
     "dialect,audit_type,int_type",
     # These dialects spell the same types differently -- fabric renders a bare DATETIME2
     # with its default precision and keeps INT, tsql does the reverse. The point of the
