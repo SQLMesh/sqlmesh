@@ -271,33 +271,15 @@ class ModelMeta(_Node):
             return columns_to_types
 
         if isinstance(v, dict):
-            dialect_obj = Dialect.get_or_raise(dialect)
-            udt = dialect_obj.SUPPORTS_USER_DEFINED_TYPES
+            udt = Dialect.get_or_raise(dialect).SUPPORTS_USER_DEFINED_TYPES
             for k, data_type in v.items():
-                is_string_type = isinstance(data_type, str)
-                expr = exp.DataType.build(data_type, dialect=dialect, udt=udt)
-                # When deserializing from a string (e.g. JSON roundtrip), normalize the type
-                # through the dialect's type system so that aliases (e.g. INT in BigQuery,
-                # which is an alias for INT64/BIGINT) are resolved to their canonical form.
-                # This ensures stable data hash computation across serialization/deserialization
-                # roundtrips. We skip this for DataType objects passed directly (Python API)
-                # since those should be used as-is.
-                if (
-                    is_string_type
-                    and dialect
-                    and expr.this
-                    not in (
-                        exp.DataType.Type.USERDEFINED,
-                        exp.DataType.Type.UNKNOWN,
-                    )
-                ):
-                    sql_repr = expr.sql(dialect=dialect)
-                    try:
-                        normalized = parse_one(sql_repr, read=dialect, into=exp.DataType)
-                        if normalized is not None:
-                            expr = normalized
-                    except Exception:
-                        pass
+                # Strings usually come from a serialization roundtrip, so normalize them through
+                # the dialect's type system to keep data hashes stable. DataType objects (Python
+                # API) are used as-is.
+                if isinstance(data_type, str):
+                    expr = d.normalize_data_type(data_type, dialect)
+                else:
+                    expr = exp.DataType.build(data_type, dialect=dialect, udt=udt)
                 expr.meta["dialect"] = dialect
                 columns_to_types[normalize_identifiers(k, dialect=dialect).name] = expr
 
