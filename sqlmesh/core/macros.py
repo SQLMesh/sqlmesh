@@ -1260,8 +1260,12 @@ def pivot(
         node: exp.Expr = evaluator.parse_one(proj)
 
         if alias:
+            # Booleans have no name, and the name of a negative number doesn't include its sign,
+            # which is only valid in a quoted alias
+            use_sql = isinstance(value, exp.Boolean) or (quote and isinstance(value, exp.Neg))
+            name = value.sql() if use_sql else value.name
             node = node.as_(
-                f"{prefix.name}{value.name}{suffix.name}",
+                f"{prefix.name}{name}{suffix.name}",
                 quoted=quote,
                 copy=False,
                 dialect=evaluator.dialect,
