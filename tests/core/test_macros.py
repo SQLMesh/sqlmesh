@@ -909,6 +909,9 @@ def test_deduplicate_error_handling(macro_evaluator):
             "bigquery",
             "databricks",
             "redshift",
+            "presto",
+            "trino",
+            "athena",
         ]
         for date_part in ["day", "week", "month", "quarter", "year"]
     ],
@@ -1043,6 +1046,24 @@ def test_date_spine(assert_exp_eq, dialect, date_part):
                 date_{date_part}
             FROM _generated_dates
         ) AS _generated_dates
+        """
+    elif dialect in ("presto", "trino", "athena"):
+        # WEEK and QUARTER are not valid interval units in the Presto family
+        interval = {
+            "week": "(1 * INTERVAL '7' DAY)",
+            "quarter": "INTERVAL '3' MONTH",
+        }.get(date_part, f"INTERVAL '1' {date_part.upper()}")
+        expected_sql = f"""
+        SELECT
+            date_{date_part}
+        FROM
+            UNNEST(
+                SEQUENCE(
+                    CAST('2022-01-01' AS DATE),
+                    CAST('2024-12-31' AS DATE),
+                    {interval}
+                )
+            ) AS _exploded(date_{date_part})
         """
     assert_exp_eq(evaluator.transform(parse_one(date_spine_macro)), expected_sql, dialect=dialect)
 

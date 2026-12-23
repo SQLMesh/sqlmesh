@@ -1427,11 +1427,9 @@ def date_spine(
         start_date = exp.cast(start_date, "DATE")
         end_date = exp.cast(end_date, "DATE")
 
-    if datepart_name == "quarter" and evaluator.dialect in (
-        "spark",
-        "spark2",
-        "databricks",
-        "postgres",
+    if datepart_name == "quarter" and (
+        evaluator.dialect in ("spark", "spark2", "databricks", "postgres")
+        or _is_presto_family(evaluator.dialect)
     ):
         date_interval = exp.Interval(this=exp.Literal.number(3), unit=exp.var("month"))
     else:
