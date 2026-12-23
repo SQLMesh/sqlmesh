@@ -1100,6 +1100,14 @@ def test_pivot_aliases(values: str, aliases: t.List[str]):
     assert query.named_selects == aliases
 
 
+def test_pivot_unquoted_aliases():
+    sql = "SELECT @PIVOT(x, [TRUE, -1], prefix := 'v_', quote := FALSE) FROM foo"
+    query = MacroEvaluator().transform(d.parse_one(sql))
+
+    assert isinstance(query, exp.Query)
+    assert query.named_selects == ["v_TRUE", "v_1"]
+
+
 def test_resolve_template_literal():
     parsed_sql = parse_one(
         "@resolve_template('s3://data-bucket/prod/@{catalog_name}/@{schema_name}/@{table_name}')"
