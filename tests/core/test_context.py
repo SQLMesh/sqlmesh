@@ -503,19 +503,18 @@ def test_run_exit_on_environment_update_does_not_raise_unbound_local_error(
     snapshot_evaluator.adapter.dialect = "duckdb"
     snapshot_evaluator.set_correlation_id.return_value = snapshot_evaluator
     context._snapshot_evaluator = snapshot_evaluator
-    context._state_sync = mocker.Mock()
-    context._state_sync.state_type.return_value = "state"
-    context._state_sync.get_environment.return_value = SimpleNamespace(
-        finalized_ts=True, plan_id="plan"
-    )
-    context._load_materializations = mocker.Mock()
-    context._run = mocker.Mock(side_effect=CircuitBreakerError)
+    state_sync = mocker.Mock()
+    context._state_sync = state_sync
+    state_sync.state_type.return_value = "state"
+    state_sync.get_environment.return_value = SimpleNamespace(finalized_ts=True, plan_id="plan")
+    mocker.patch.object(context, "_load_materializations")
+    mock_run = mocker.patch.object(context, "_run", side_effect=CircuitBreakerError)
 
     with pytest.raises(SystemExit) as exc_info:
         context.run("dev", exit_on_env_update=7)
 
     assert exc_info.value.code == 7
-    context._run.assert_called_once()
+    mock_run.assert_called_once()
 
 
 @pytest.mark.slow
