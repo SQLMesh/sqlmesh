@@ -2648,10 +2648,10 @@ class TerminalConsole(Console):
 
                 # Extract key and column names from the joined sample
                 for column in row_diff.joined_sample.columns:
-                    if source_prefix in column:
-                        column_name = "__".join(column.split(source_prefix)[1:])
+                    if column.startswith(source_prefix):
+                        column_name = column.removeprefix(source_prefix)
                         columns[column_name] = [column, target_prefix + column_name]
-                    elif target_prefix not in column:
+                    elif not column.startswith(target_prefix):
                         keys.append(column)
 
                 column_styles = {

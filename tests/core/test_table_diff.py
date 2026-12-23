@@ -1246,3 +1246,52 @@ def test_data_diff_nulls_in_some_grain_columns():
         "null value",
         "null value modified",
     ]
+
+
+@pytest.mark.parametrize("aliases", [{}, {"source_alias": "dev", "target_alias": "prod"}])
+@pytest.mark.parametrize(
+    "key, column",
+    [
+        ("id", "num_matches"),
+        ("id", "num_matches_total"),
+        ("id", "sales__total"),
+        ("id", "cost__total"),
+        ("customer__id", "value"),
+        ("sales__id", "value"),
+        ("cost__id", "value"),
+        ("customer", "customer__name"),
+    ],
+)
+def test_data_diff_column_names_containing_affixes(
+    key: str, column: str, aliases: t.Dict[str, t.Any]
+):
+    engine_adapter = DuckDBConnectionConfig().create_engine_adapter()
+
+    columns_to_types = {key: exp.DataType.build("int"), column: exp.DataType.build("varchar")}
+
+    engine_adapter.create_table("src", columns_to_types)
+    engine_adapter.create_table("target", columns_to_types)
+
+    engine_adapter.insert_append(
+        "src", pd.DataFrame([(1, "old"), (2, "source only")], columns=[key, column])
+    )
+    engine_adapter.insert_append(
+        "target", pd.DataFrame([(1, "new"), (3, "target only")], columns=[key, column])
+    )
+
+    diff = TableDiff(
+        adapter=engine_adapter, source="src", target="target", on=[key], **aliases
+    ).row_diff()
+
+    source_prefix, target_prefix = ("DEV__", "PROD__") if aliases else ("s__", "t__")
+
+    assert diff.column_stats.index.tolist() == [column]
+    assert diff.joined_sample.to_dict("records") == [
+        {key: 1, f"{source_prefix}{column}": "old", f"{target_prefix}{column}": "new"}
+    ]
+    assert diff.s_sample.to_dict("records") == [{key: 2, column: "source only"}]
+    assert diff.t_sample.to_dict("records") == [{key: 3, column: "target only"}]
+
+    output = strip_ansi_codes(capture_console_output("show_row_diff", row_diff=diff))
+    assert f"Column: {column}\n" in output
+    assert [cell.strip() for cell in output.split("│")[1:4]] == ["1", "old", "new"]

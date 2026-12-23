@@ -568,7 +568,7 @@ class TableDiff:
                     self.adapter.fetchdf(column_stats_query, quote_identifiers=True)
                     .T.rename(
                         columns={0: "pct_match"},
-                        index=lambda x: str(x).replace("_matches", "") if x else "",
+                        index=lambda x: str(x).removesuffix("_matches") if x else "",
                     )
                     # errors=ignore because all the index_cols might not be present in the DF if the `on` condition was something like "s.id == t.item_id"
                     # because these would not be present in the matching_cols (since they have different names) and thus no summary would be generated
@@ -589,7 +589,7 @@ class TableDiff:
                     joined_sample_cols.extend(cols)
 
                 joined_renamed_cols = {
-                    c: c.split("__")[1] if c.split("__")[1] in index_cols else c
+                    c: c[len("s__") :] if c[len("s__") :] in index_cols else c
                     for c in joined_sample_cols
                 }
 
@@ -604,6 +604,7 @@ class TableDiff:
                             n.replace(
                                 "s__",
                                 f"{self.source_alias.upper()}__",
+                                1,
                             )
                             if n.startswith("s__")
                             else n
@@ -615,6 +616,7 @@ class TableDiff:
                             n.replace(
                                 "t__",
                                 f"{self.target_alias.upper()}__",
+                                1,
                             )
                             if n.startswith("t__")
                             else n
@@ -637,7 +639,7 @@ class TableDiff:
                     ]
                 ]
                 s_sample.rename(
-                    columns={c: c.replace("s__", "") for c in s_sample.columns}, inplace=True
+                    columns={c: c.removeprefix("s__") for c in s_sample.columns}, inplace=True
                 )
 
                 t_sample = sample[sample[SQLMESH_SAMPLE_TYPE_COL] == "target_only"][
@@ -647,7 +649,7 @@ class TableDiff:
                     ]
                 ]
                 t_sample.rename(
-                    columns={c: c.replace("t__", "") for c in t_sample.columns}, inplace=True
+                    columns={c: c.removeprefix("t__") for c in t_sample.columns}, inplace=True
                 )
 
                 sample.drop(
