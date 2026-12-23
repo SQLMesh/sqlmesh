@@ -4,9 +4,12 @@ import logging
 import re
 import typing as t
 from collections import defaultdict
-from functools import cached_property
+from functools import cached_property, partial
 from datetime import datetime
 
+from sqlglot import exp
+from sqlglot.dialects.dialect import DialectType
+from sqlglot.errors import SqlglotError
 
 from sqlmesh.core.console import PlanBuilderConsole, get_console
 from sqlmesh.core.config import (
@@ -15,6 +18,7 @@ from sqlmesh.core.config import (
     EnvironmentSuffixTarget,
 )
 from sqlmesh.core.context_diff import ContextDiff
+from sqlmesh.core.dialect import normalize_data_type
 from sqlmesh.core.environment import EnvironmentNamingInfo
 from sqlmesh.core.plan.common import should_force_rebuild, is_breaking_kind_change
 from sqlmesh.core.plan.definition import (
@@ -619,16 +623,38 @@ class PlanBuilder:
             if columns_to_types_all_known(old_columns_to_types) and columns_to_types_all_known(
                 new_columns_to_types
             ):
-                alter_operations = t.cast(
-                    t.List[TableAlterOperation],
-                    get_schema_differ(snapshot.model.dialect).compare_columns(
-                        new.name,
-                        old_columns_to_types,
-                        new_columns_to_types,
-                        ignore_destructive=new.model.on_destructive_change.is_ignore,
-                        ignore_additive=new.model.on_additive_change.is_ignore,
-                    ),
+                if old.model.dialect == new.model.dialect:
+                    # Normalize both sides, so that a snapshot loaded from state and a freshly
+                    # loaded model don't differ only in how their types were stored.
+                    old_types = _normalize_column_types(old_columns_to_types, new.model.dialect)
+                    new_types = _normalize_column_types(new_columns_to_types, new.model.dialect)
+                else:
+                    # Translating a type into another dialect can change it, e.g. DuckDB's 32-bit
+                    # INT becomes BigQuery's INT64, so compare the types as declared.
+                    old_types, new_types = old_columns_to_types, new_columns_to_types
+
+                compare_columns = partial(
+                    get_schema_differ(snapshot.model.dialect).compare_columns,
+                    new.name,
+                    ignore_destructive=new.model.on_destructive_change.is_ignore,
+                    ignore_additive=new.model.on_additive_change.is_ignore,
                 )
+                try:
+                    alter_operations = t.cast(
+                        t.List[TableAlterOperation], compare_columns(old_types, new_types)
+                    )
+                except (SqlglotError, ValueError) as e:
+                    # T-SQL's schema differ can't compare VARCHAR(MAX), which TEXT normalizes to,
+                    # so fall back to comparing the types as they were declared.
+                    logger.debug(
+                        "Comparing declared column types of '%s' after normalized types failed: %s",
+                        new.name,
+                        e,
+                    )
+                    alter_operations = t.cast(
+                        t.List[TableAlterOperation],
+                        compare_columns(old_columns_to_types, new_columns_to_types),
+                    )
 
                 snapshot_name = snapshot.name
                 model_dialect = snapshot.model.dialect
@@ -1099,3 +1125,19 @@ class PlanBuilder:
             if snapshot.name in self._context_diff.modified_snapshots
             or snapshot.snapshot_id in self._context_diff.added
         ]
+
+
+def _normalize_column_types(
+    columns_to_types: t.Dict[str, exp.DataType], dialect: DialectType
+) -> t.Dict[str, exp.DataType]:
+    """Normalizes each column type in the dialect, keeping the original if normalizing fails."""
+    result = {}
+    for name, original in columns_to_types.items():
+        try:
+            # Render the type itself rather than its original SQL text, which can predate changes
+            # such as identifier normalization of struct field names.
+            result[name] = normalize_data_type(original.sql(dialect=dialect), dialect)
+        except (SqlglotError, ValueError):
+            # Keep the original type rather than fail the plan.
+            result[name] = original
+    return result
