@@ -8,7 +8,10 @@ from sqlglot import exp, maybe_parse
 from sqlglot.optimizer.scope import Scope, find_all_in_scope, traverse_scope
 from sqlmesh.core.dialect import to_schema
 from sqlmesh.core.engine_adapter.mixins import LogicalMergeMixin
-from sqlmesh.core.engine_adapter.base import EngineAdapterWithIndexSupport
+from sqlmesh.core.engine_adapter.base import (
+    KEY_FOR_CREATABLE_TYPE,
+    EngineAdapterWithIndexSupport,
+)
 from sqlmesh.core.engine_adapter.shared import (
     CatalogSupport,
     DataObject,
@@ -810,6 +813,11 @@ class ClickhouseEngineAdapter(EngineAdapterWithIndexSupport, LogicalMergeMixin):
                     )
                 table.set("catalog", None)
 
+        if view_properties and isinstance(query_or_df, exp.Query):
+            query_or_df, view_properties = self._move_view_settings_to_query(
+                query_or_df, view_properties
+            )
+
         super().create_view(
             view_name,
             query_or_df,
@@ -1041,6 +1049,48 @@ class ClickhouseEngineAdapter(EngineAdapterWithIndexSupport, LogicalMergeMixin):
                 )
 
         return query
+
+    def _move_view_settings_to_query(
+        self, query: exp.Query, view_properties: t.Dict[str, exp.Expr]
+    ) -> t.Tuple[exp.Query, t.Dict[str, exp.Expr]]:
+        # ClickHouse's CREATE VIEW has no SETTINGS clause before AS, so view
+        # properties are added to the query's own SETTINGS clause
+        # (`CREATE VIEW v AS SELECT ... SETTINGS a = 1`). A setting the query
+        # already sets keeps the query's value.
+        remaining = {
+            key: value
+            for key, value in view_properties.items()
+            if key.upper() == KEY_FOR_CREATABLE_TYPE
+        }
+        settings = {
+            key.lower(): value
+            for key, value in view_properties.items()
+            if key.upper() != KEY_FOR_CREATABLE_TYPE
+        }
+        if not settings:
+            return query, view_properties
+
+        query = query.copy()
+        # For `SELECT ... UNION ALL SELECT ... SETTINGS a = 1` the parser puts
+        # the trailing SETTINGS on the last SELECT, not on the union, so merge
+        # into that clause to emit a single SETTINGS keyword.
+        target: exp.Expr = query
+        if not target.args.get("settings"):
+            last = target
+            while isinstance(last, exp.SetOperation):
+                last = last.expression
+            if last.args.get("settings"):
+                target = last
+
+        existing = {
+            setting.left.name.lower()
+            for setting in target.args.get("settings") or []
+            if isinstance(setting, exp.EQ)
+        }
+        for setting in self._build_settings_property(settings).expressions:
+            if setting.left.name not in existing:
+                target.append("settings", setting)
+        return query, remaining
 
     def _build_settings_property(
         self, settings: t.Mapping[str, exp.Expr | str | int | float]
