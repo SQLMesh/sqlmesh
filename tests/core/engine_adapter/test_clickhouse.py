@@ -457,6 +457,30 @@ def test_create_view_settings_keep_query_settings(adapter: ClickhouseEngineAdapt
     assert query.sql("clickhouse") == "SELECT 1 AS a SETTINGS max_threads = 4"
 
 
+def test_create_view_settings_keep_union_query_settings(adapter: ClickhouseEngineAdapter):
+    # The parser puts a union's trailing SETTINGS on its last SELECT; the view
+    # properties must join that clause rather than add a second one.
+    query = parse_one(
+        "SELECT 1 AS a UNION ALL SELECT 2 AS a SETTINGS max_threads = 4", dialect="clickhouse"
+    )
+    adapter.create_view(
+        "db.v",
+        query,
+        view_properties={
+            "max_threads": exp.Literal.number(1),
+            "join_use_nulls": exp.Literal.number(1),
+        },
+    )
+
+    assert to_sql_calls(adapter) == [
+        'CREATE OR REPLACE VIEW "db"."v" AS SELECT 1 AS "a" UNION ALL SELECT 2 AS "a" '
+        'SETTINGS "max_threads" = 4, join_use_nulls = 1'
+    ]
+    assert query.sql("clickhouse") == (
+        "SELECT 1 AS a UNION ALL SELECT 2 AS a SETTINGS max_threads = 4"
+    )
+
+
 def test_partitioned_by_expr(make_mocked_engine_adapter: t.Callable):
     # user doesn't specify, unknown time column type
     model = load_sql_based_model(

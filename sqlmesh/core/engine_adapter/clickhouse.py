@@ -1070,15 +1070,26 @@ class ClickhouseEngineAdapter(EngineAdapterWithIndexSupport, LogicalMergeMixin):
         if not settings:
             return query, view_properties
 
+        query = query.copy()
+        # For `SELECT ... UNION ALL SELECT ... SETTINGS a = 1` the parser puts
+        # the trailing SETTINGS on the last SELECT, not on the union, so merge
+        # into that clause to emit a single SETTINGS keyword.
+        target: exp.Expr = query
+        if not target.args.get("settings"):
+            last = target
+            while isinstance(last, exp.SetOperation):
+                last = last.expression
+            if last.args.get("settings"):
+                target = last
+
         existing = {
             setting.left.name.lower()
-            for setting in query.args.get("settings") or []
+            for setting in target.args.get("settings") or []
             if isinstance(setting, exp.EQ)
         }
-        query = query.copy()
         for setting in self._build_settings_property(settings).expressions:
             if setting.left.name not in existing:
-                query.append("settings", setting)
+                target.append("settings", setting)
         return query, remaining
 
     def _build_settings_property(
