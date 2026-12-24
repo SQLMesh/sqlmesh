@@ -543,10 +543,19 @@ class MacroEvaluator:
 
     @property
     def this_env(self) -> str:
-        """Returns the name of the current environment in before after all."""
+        """Returns the name of the current environment in before after all and audits."""
         if "this_env" not in self.locals:
-            raise SQLMeshError("Environment name is only available in before_all and after_all")
+            raise SQLMeshError(
+                "Environment name is only available in before_all, after_all and audits"
+            )
         return self.locals["this_env"]
+
+    @property
+    def env_start_dt(self) -> datetime:
+        """Returns the start datetime of the current environment in audits."""
+        if "env_start_dt" not in self.locals:
+            raise SQLMeshError("Environment start is only available in audits")
+        return self.locals["env_start_dt"]
 
     @property
     def schemas(self) -> t.List[str]:

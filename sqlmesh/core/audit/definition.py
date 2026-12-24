@@ -8,6 +8,7 @@ from pathlib import Path
 from pydantic import Field
 from sqlglot import exp
 
+from sqlmesh.core import constants as c
 from sqlmesh.core import dialect as d
 from sqlmesh.core.macros import MacroRegistry, macro
 from sqlmesh.core.model.common import (
@@ -34,6 +35,21 @@ from sqlmesh.utils.pydantic import PydanticModel, field_validator, model_validat
 if t.TYPE_CHECKING:
     from sqlmesh.core._typing import Self
     from sqlmesh.core.snapshot import DeployabilityIndex, Node, Snapshot
+
+
+def with_environment_defaults(
+    defaults: t.Dict[str, t.Any], kwargs: t.Dict[str, t.Any]
+) -> t.Dict[str, t.Any]:
+    """Merges audit defaults with the render kwargs and adds the environment variables available in audits.
+
+    An audit's own `this_env` default or argument takes precedence over the environment name. Without
+    an environment (eg. while loading the project or in `Context.audit`), prod and the epoch are used.
+    """
+    merged = {**defaults, **kwargs}
+    environment_name = merged.pop(c.ENVIRONMENT_NAME_KWARG, c.PROD)
+    merged.setdefault("this_env", environment_name)
+    merged.setdefault(c.ENVIRONMENT_START_KWARG, c.EPOCH)
+    return merged
 
 
 class AuditCommonMetaMixin:
@@ -230,7 +246,7 @@ class StandaloneAudit(_Node, AuditMixin):
             execution_time=execution_time,
             snapshots=snapshots,
             deployability_index=deployability_index,
-            **{**self.defaults, **kwargs},  # type: ignore
+            **with_environment_defaults(self.defaults, kwargs),  # type: ignore
         )
 
         if rendered_query is None:

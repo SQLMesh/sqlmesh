@@ -367,3 +367,16 @@ def test_is_relative():
     assert not is_relative(to_timestamp("2024-01-01 01:02:03"))
     assert not is_relative(to_datetime("1 week ago"))
     assert not is_relative(to_timestamp("1 day ago"))
+
+
+def test_date_dict_environment_start():
+    assert "env_start_ds" not in date_dict("2024-01-10", "2024-01-05", "2024-01-06")
+
+    result = date_dict(
+        "2024-01-10", "2024-01-05", "2024-01-06", environment_start="2024-01-03 04:05:06"
+    )
+    assert result["env_start_ds"] == "2024-01-03"
+    assert result["env_start_ts"] == "2024-01-03 04:05:06"
+    assert result["env_start_millis"] == to_timestamp("2024-01-03 04:05:06")
+    assert result["env_start_hour"] == 4
+    assert result["start_ds"] == "2024-01-05"
