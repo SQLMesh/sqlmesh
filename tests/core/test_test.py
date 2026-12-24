@@ -3809,3 +3809,239 @@ def test_filter_tests_by_model_names():
         dialect="duckdb",
     )
     assert [t.test_name for t in filtered_short] == ["t1"]
+
+
+def test_infer_input_schema_from_non_null_row() -> None:
+    context = Context(config=Config(model_defaults=ModelDefaultsConfig(dialect="duckdb")))
+    model = _create_model("SELECT id, name FROM raw")
+
+    # Row 0 has null for `name`, while row 1 provides a string value
+    _check_successful_or_raise(
+        _create_test(
+            body=load_yaml(
+                """
+test_foo:
+  model: sushi.foo
+  inputs:
+    raw:
+      - id: 1
+        name: null
+      - id: 2
+        name: alice
+  outputs:
+    query:
+      - id: 1
+        name: null
+      - id: 2
+        name: alice
+                """
+            ),
+            test_name="test_foo",
+            model=model,
+            context=context,
+        ).run()
+    )
+
+    # Sparse input rows where `name` is omitted from row 0 and first appears in row 1
+    _check_successful_or_raise(
+        _create_test(
+            body=load_yaml(
+                """
+test_foo:
+  model: sushi.foo
+  inputs:
+    raw:
+      - id: 1
+      - id: 2
+        name: alice
+  outputs:
+    query:
+      - id: 1
+        name: null
+      - id: 2
+        name: alice
+                """
+            ),
+            test_name="test_foo",
+            model=model,
+            context=context,
+        ).run()
+    )
+
+    # CSV input where row 0 has an empty cell (NaN) and row 1 has a string value
+    _check_successful_or_raise(
+        _create_test(
+            body=load_yaml(
+                """
+test_foo:
+  model: sushi.foo
+  inputs:
+    raw:
+      format: csv
+      rows: |
+        id,name
+        1,
+        2,alice
+  outputs:
+    query:
+      - id: 1
+        name: null
+      - id: 2
+        name: alice
+                """
+            ),
+            test_name="test_foo",
+            model=model,
+            context=context,
+        ).run()
+    )
+
+    # Empty container in row 0 with typed elements in row 1
+    _check_successful_or_raise(
+        _create_test(
+            body=load_yaml(
+                """
+test_foo:
+  model: sushi.foo
+  inputs:
+    raw:
+      - id: 1
+        tags: []
+      - id: 2
+        tags:
+          - a
+          - b
+  outputs:
+    query:
+      - id: 1
+        tags: []
+      - id: 2
+        tags:
+          - a
+          - b
+                """
+            ),
+            test_name="test_foo",
+            model=_create_model("SELECT id, tags FROM raw"),
+            context=context,
+        ).run()
+    )
+
+    # All-null column across multiple rows still raises an uninferrable-type error
+    _check_successful_or_raise(
+        _create_test(
+            body=load_yaml(
+                """
+test_foo:
+  model: sushi.foo
+  inputs:
+    raw:
+      - id: 1
+        name: null
+      - id: 2
+        name: null
+  outputs:
+    query:
+      - id: 1
+        name: null
+      - id: 2
+        name: null
+                """
+            ),
+            test_name="test_foo",
+            model=model,
+            context=context,
+        ).run(),
+        expected_msg=(
+            """Failed to infer the data type of column 'name' for '"raw"'. This issue can """
+            "be mitigated by casting the column in the model definition, setting its type in "
+            "external_models.yaml if it's an external model, setting the model's 'columns' property, "
+            "or setting its 'columns' mapping in the test itself\n"
+        ),
+    )
+
+
+def test_assert_equal_object_datetime_with_leading_null(mocker: MockerFixture) -> None:
+    import numpy as np
+
+    context = Context(config=Config(model_defaults=ModelDefaultsConfig(dialect="duckdb")))
+    test = _create_test(
+        body=load_yaml(
+            """
+test_foo:
+  model: sushi.foo
+  outputs:
+    query:
+      - t_col: null
+        d_col: null
+        ts_col: null
+      - t_col: "9:05:00"
+        d_col: "2024/01/02"
+        ts_col: "0001-01-01T12:30:00"
+            """
+        ),
+        test_name="test_foo",
+        model=_create_model("SELECT t_col, d_col, ts_col FROM raw"),
+        context=context,
+    )
+    # Non-0-based index with None/NaN/NaT in leading rows followed by python datetime values
+    actual = pd.DataFrame(
+        {
+            "t_col": pd.Series([None, datetime.time(9, 5)], index=[10, 20], dtype=object),
+            "d_col": pd.Series([np.nan, datetime.date(2024, 1, 2)], index=[10, 20], dtype=object),
+            "ts_col": pd.Series(
+                [pd.NaT, datetime.datetime(1, 1, 1, 12, 30)], index=[10, 20], dtype=object
+            ),
+        }
+    )
+    expected = pd.DataFrame(
+        {
+            "t_col": [None, "9:05:00"],
+            "d_col": [None, "2024/01/02"],
+            "ts_col": [None, "0001-01-01T12:30:00"],
+        },
+        index=[10, 20],
+    )
+    log_warning = mocker.spy(get_console(), "log_warning")
+    test.assert_equal(expected=expected, actual=actual, sort=False)
+    for call_args in log_warning.call_args_list:
+        assert "Failed to convert expected value" not in call_args.args[0]
+
+    # End-to-end DuckDB query returning NULL in row 0 and TIME in row 1
+    _check_successful_or_raise(
+        _create_test(
+            body=load_yaml(
+                """
+test_time:
+  model: sushi.foo
+  outputs:
+    query:
+      - id: 1
+        t: null
+      - id: 2
+        t: "9:05:00"
+                """
+            ),
+            test_name="test_time",
+            model=_create_model(
+                "SELECT 1 AS id, CAST(NULL AS TIME) AS t UNION ALL SELECT 2 AS id, TIME '09:05:00' AS t"
+            ),
+            context=context,
+        ).run()
+    )
+
+    # Partial comparison and all-null object columns should succeed without conversion warnings
+    log_warning.reset_mock()
+    test.assert_equal(
+        expected=pd.DataFrame({"t_col": [None, "9:05:00"]}, index=[10, 20]),
+        actual=actual,
+        sort=False,
+        partial=True,
+    )
+    test.assert_equal(
+        expected=pd.DataFrame({"t_col": [None, None]}),
+        actual=pd.DataFrame({"t_col": pd.Series([None, None], dtype=object)}),
+        sort=False,
+    )
+    for call_args in log_warning.call_args_list:
+        assert "Failed to convert expected value" not in call_args.args[0]
