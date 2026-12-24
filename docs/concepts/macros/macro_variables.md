@@ -182,3 +182,5 @@ JOIN my_schema.my_model AS a
   ON n.id = a.id AND n.ds <> a.ds
 WHERE a.ds >= @env_start_ds
 ```
+
+With `batch_concurrency` above 1, batches still in flight may not be visible to each other, so duplicates between them can be missed.
