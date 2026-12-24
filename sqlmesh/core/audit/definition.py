@@ -42,11 +42,12 @@ def with_environment_defaults(
 ) -> t.Dict[str, t.Any]:
     """Merges audit defaults with the render kwargs and adds the environment variables available in audits.
 
-    The environment name and start are only filled in with prod and the epoch when neither the audit
-    defaults nor the kwargs provide them (eg. while loading the project or in `Context.audit`).
+    An audit's own `this_env` default or argument takes precedence over the environment name. Without
+    an environment (eg. while loading the project or in `Context.audit`), prod and the epoch are used.
     """
     merged = {**defaults, **kwargs}
-    merged.setdefault("this_env", c.PROD)
+    environment_name = merged.pop(c.ENVIRONMENT_NAME_KWARG, c.PROD)
+    merged.setdefault("this_env", environment_name)
     merged.setdefault(c.ENVIRONMENT_START_KWARG, c.EPOCH)
     return merged
 

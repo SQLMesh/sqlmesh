@@ -248,11 +248,15 @@ def rescope_global_models(request):
 def restore_dialect_normalization_strategies():
     # Contexts created with e.g. `dialect="duckdb,normalization_strategy=lowercase"` mutate the
     # dialect class globally, which would leak into whichever test runs next on the same worker
-    original = {cls: cls.NORMALIZATION_STRATEGY for cls in Dialect.classes.values()}
+    # Only each class' own attribute is restored, so that inherited strategies stay inherited
+    original = {cls: vars(cls).get("NORMALIZATION_STRATEGY") for cls in Dialect.classes.values()}
     yield
     for cls, strategy in original.items():
-        if cls.NORMALIZATION_STRATEGY != strategy:
-            cls.NORMALIZATION_STRATEGY = strategy
+        if vars(cls).get("NORMALIZATION_STRATEGY") != strategy:
+            if strategy is None:
+                del cls.NORMALIZATION_STRATEGY
+            else:
+                cls.NORMALIZATION_STRATEGY = strategy
 
 
 @pytest.fixture(scope="function", autouse=True)

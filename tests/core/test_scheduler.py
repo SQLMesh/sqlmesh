@@ -607,7 +607,7 @@ def test_run_merged_intervals_forwards_environment_to_audits(
     )
 
     spy.assert_called_once()
-    assert spy.call_args.kwargs["this_env"] == "dev_x"
+    assert spy.call_args.kwargs[c.ENVIRONMENT_NAME_KWARG] == "dev_x"
     assert spy.call_args.kwargs[c.ENVIRONMENT_START_KWARG] == "2021-12-15"
     assert "environment_naming_info" not in spy.call_args.kwargs
 
@@ -622,7 +622,7 @@ def test_run_loads_environment_start_from_state(mocker: MockerFixture, make_snap
     scheduler.run("dev_x", "2022-01-01", "2022-01-01", "2022-01-30")
 
     spy.assert_called_once()
-    assert spy.call_args.kwargs["this_env"] == "dev_x"
+    assert spy.call_args.kwargs[c.ENVIRONMENT_NAME_KWARG] == "dev_x"
     assert spy.call_args.kwargs[c.ENVIRONMENT_START_KWARG] == "2021-12-15"
 
 
@@ -640,7 +640,7 @@ def test_audit_uses_start_of_environment_instance(mocker: MockerFixture, make_sn
     scheduler.audit(env, "2022-01-01", "2022-01-02", "2022-01-30")
 
     spy.assert_called_once()
-    assert spy.call_args.kwargs["this_env"] == "dev_x"
+    assert spy.call_args.kwargs[c.ENVIRONMENT_NAME_KWARG] == "dev_x"
     assert spy.call_args.kwargs[c.ENVIRONMENT_START_KWARG] == "2021-12-15"
 
 

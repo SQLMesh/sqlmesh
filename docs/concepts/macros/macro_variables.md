@@ -168,3 +168,17 @@ The following variables are available in [audits](../audits.md), which makes it 
 * `@env_start_<suffix>` - The start of the current environment, available with the same suffixes as the [temporal variables](#temporal-variables), e.g., `@env_start_ds` or `@env_start_millis`. It is the environment's `start_at`: the start date provided to the plan or, if none was provided, the earliest interval start of the environment's models. Later plans can change it (e.g., a plan without `--start` resets it).
 
 Outside of a plan or run, such as when the project is loaded or when using `Context.audit()` / `sqlmesh audit`, `@this_env` is `prod` and `@env_start_*` is the epoch (`1970-01-01`). In Python macros they are available as `evaluator.this_env` and `evaluator.env_start_dt` (a `datetime`, audits only). These variables are provided at runtime, so using them does not change a model's fingerprint.
+
+If an audit defines its own `this_env` argument or default, that value takes precedence over the environment name.
+
+For `INCREMENTAL_BY_TIME_RANGE` models, `@this_model` only covers the interval being audited. To compare that interval against other intervals, e.g. to find duplicates, reference the model by name and bound it with the environment start. The example below finds an `id` that also appears under a different `ds`; pair it with a uniqueness audit on `@this_model` to catch duplicates that share a `ds`:
+
+```sql
+AUDIT (name no_duplicates_across_intervals);
+
+SELECT n.id
+FROM @this_model AS n
+JOIN my_schema.my_model AS a
+  ON n.id = a.id AND n.ds <> a.ds
+WHERE a.ds >= @env_start_ds
+```

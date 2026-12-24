@@ -1682,10 +1682,20 @@ def test_audit_default_named_this_env_is_not_overwritten_by_fallback(standalone)
     query = audit.render_audit_query() if standalone else model.render_audit_query(audit)
     assert "'mine' = 'never'" in query.sql("duckdb")
 
-    # The value provided by the scheduler still wins over the default
-    query = (
-        audit.render_audit_query(this_env="dev_x")
-        if standalone
-        else model.render_audit_query(audit, this_env="dev_x")
-    )
-    assert "'dev_x' = 'never'" in query.sql("duckdb")
+    def render(**kwargs):
+        return (
+            audit.render_audit_query(**kwargs)
+            if standalone
+            else model.render_audit_query(audit, **kwargs)
+        ).sql("duckdb")
+
+    # The environment name provided by the scheduler doesn't override the audit's own default
+    environment = {c.ENVIRONMENT_NAME_KWARG: "dev_x"}
+    assert "'mine' = 'never'" in render(**environment)
+
+    # An argument supplied at the use site overrides the default, as before
+    assert "'theirs' = 'never'" in render(this_env=exp.Literal.string("theirs"), **environment)
+
+    # Without a default or argument of its own, the audit sees the environment name
+    audit.defaults.pop("this_env")
+    assert "'dev_x' = 'never'" in render(**environment)

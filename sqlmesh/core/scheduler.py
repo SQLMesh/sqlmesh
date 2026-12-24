@@ -947,7 +947,7 @@ class Scheduler:
         # Plain render kwargs rather than the naming info, which would make the renderer
         # build the schemas / views of the whole environment for every audit query.
         if environment_naming_info:
-            kwargs["this_env"] = environment_naming_info.name
+            kwargs[c.ENVIRONMENT_NAME_KWARG] = environment_naming_info.name
         if environment_start is not None:
             kwargs[c.ENVIRONMENT_START_KWARG] = environment_start
 
