@@ -493,6 +493,18 @@ def test_diff(sushi_context: Context, mocker: MockerFixture):
     assert success
 
 
+def test_table_diff_cross_database_not_supported():
+    # Cross-database table diffing (source or target containing "|") is not supported in
+    # open-source SQLMesh, so table_diff must raise a ConfigError with the updated message.
+    # The "|" guard raises before any engine/connection is touched, so a minimal context suffices.
+    context = Context(config=Config())
+    with pytest.raises(
+        ConfigError,
+        match="Cross-database table diffing is not supported in open-source SQLMesh",
+    ):
+        context.table_diff("db1|table", "db2")
+
+
 @pytest.mark.slow
 def test_evaluate_limit():
     context = Context(config=Config())
