@@ -3928,10 +3928,9 @@ test_foo:
     )
 
     # All-null column across multiple rows still raises an uninferrable-type error
-    _check_successful_or_raise(
-        _create_test(
-            body=load_yaml(
-                """
+    all_null_result = _create_test(
+        body=load_yaml(
+            """
 test_foo:
   model: sushi.foo
   inputs:
@@ -3946,12 +3945,16 @@ test_foo:
         name: null
       - id: 2
         name: null
-                """
-            ),
-            test_name="test_foo",
-            model=model,
-            context=context,
-        ).run(),
+            """
+        ),
+        test_name="test_foo",
+        model=model,
+        context=context,
+    ).run()
+    assert all_null_result is not None
+    assert not all_null_result.wasSuccessful()
+    _check_successful_or_raise(
+        all_null_result,
         expected_msg=(
             """Failed to infer the data type of column 'name' for '"raw"'. This issue can """
             "be mitigated by casting the column in the model definition, setting its type in "
