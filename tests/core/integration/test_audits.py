@@ -477,28 +477,34 @@ def test_audits_render_environment_name_and_start(tmp_path: Path, mocker):
 
 def test_environment_variables_in_audits_do_not_affect_fingerprints(tmp_path: Path):
     context = _create_env_variables_project(tmp_path)
-    snapshot_id = context.get_snapshot("test.events").snapshot_id
+    snapshot = context.get_snapshot("test.events")
+    assert snapshot
+    snapshot_id = snapshot.snapshot_id
 
     def stored_fingerprint():
         return context.state_reader.get_snapshots([snapshot_id])[snapshot_id].fingerprint
 
     context.plan("dev_x", start="2024-01-03", end="2024-01-05", no_prompts=True, auto_apply=True)
     after_dev = stored_fingerprint()
-    dev_start = context.state_reader.get_environment("dev_x").start_at
+    dev_env = context.state_reader.get_environment("dev_x")
+    assert dev_env
 
     context.plan("prod", no_prompts=True, auto_apply=True)
     after_prod = stored_fingerprint()
-    prod_start = context.state_reader.get_environment("prod").start_at
+    prod_env = context.state_reader.get_environment("prod")
+    assert prod_env
 
     # The environments have different starts, but the stored snapshot is the same
-    assert to_ds(dev_start) != to_ds(prod_start)
+    assert to_ds(dev_env.start_at) != to_ds(prod_env.start_at)
     assert after_dev == after_prod
     assert after_dev.data_hash == after_prod.data_hash
     assert after_dev.metadata_hash == after_prod.metadata_hash
 
     # A reload sees no changes either
     context.load()
-    assert context.get_snapshot("test.events").fingerprint == after_dev
+    reloaded = context.get_snapshot("test.events")
+    assert reloaded
+    assert reloaded.fingerprint == after_dev
     plan = context.plan_builder("prod", skip_tests=True).build()
     assert not plan.new_snapshots
     assert not plan.context_diff.has_changes
