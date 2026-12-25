@@ -315,14 +315,40 @@ class RichExplainerConsole(ExplainerConsole):
                 tree.add(f"{display_name} \\[standalone audit]")
         return tree
 
-    def visit_migrate_schemas_stage(self, stage: stages.MigrateSchemasStage) -> Tree:
-        tree = Tree(
-            "[bold]Update schemas (add, drop, alter columns) of production physical tables to reflect forward-only changes[/bold]"
-        )
+    def visit_migrate_schemas_stage(self, stage: stages.MigrateSchemasStage) -> t.Optional[Tree]:
+        if not stage.snapshots:
+            return None
+
+        migrated_snapshots = [
+            s
+            for s in stage.snapshots
+            if s.snapshot_id not in stage.grants_only_snapshot_ids
+            and s.snapshot_id not in stage.create_only_snapshot_ids
+        ]
+        grants_only_snapshots = [
+            s for s in stage.snapshots if s.snapshot_id in stage.grants_only_snapshot_ids
+        ]
+
+        if migrated_snapshots:
+            tree = Tree(
+                "[bold]Update schemas (add, drop, alter columns) of production physical tables to reflect forward-only changes[/bold]"
+            )
+        elif grants_only_snapshots:
+            tree = Tree("[bold]Sync grants on production physical tables[/bold]")
+        else:
+            tree = Tree("[bold]Create missing production physical materialized views[/bold]")
+
         for snapshot in stage.snapshots:
             display_name = self._display_name(snapshot)
             table_name = snapshot.table_name(True)
-            tree.add(f"{display_name} -> {table_name}")
+            if snapshot.snapshot_id in stage.create_only_snapshot_ids:
+                tree.add(f"{display_name} -> {table_name} (create if missing)")
+            elif snapshot.snapshot_id in stage.grants_only_snapshot_ids:
+                tree.add(
+                    f"{display_name} -> {table_name} (sync grants if present; create if missing)"
+                )
+            else:
+                tree.add(f"{display_name} -> {table_name}")
         return tree
 
     def visit_virtual_layer_update_stage(self, stage: stages.VirtualLayerUpdateStage) -> Tree:
