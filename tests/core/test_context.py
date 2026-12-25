@@ -4787,6 +4787,53 @@ model_defaults:
     assert not ctx.get_model("db.ext_db.ext_table").post_statements
 
 
+def test_external_model_string_statements_with_project_macro(tmp_path: Path):
+    """String statements defined directly on an external model parse and resolve project macros.
+
+    External models used to be built without the project's macro registry, and raw YAML strings
+    were passed to the expression-based constructor unparsed, so a statement like
+    `pre_statements: ["@tag_query(v1)"]` raised before it could ever resolve.
+    """
+    (tmp_path / "macros").mkdir()
+    (tmp_path / "macros" / "tag.py").write_text(
+        """
+from sqlmesh import macro
+
+
+@macro()
+def tag_query(evaluator, version):
+    return f"SELECT '{version}' AS my_tag"
+"""
+    )
+    (tmp_path / "external_models.yaml").write_text(
+        """
+- name: '"db"."ext_db"."ext_table"'
+  columns:
+    id: int
+  pre_statements:
+    - "@tag_query(v1)"
+"""
+    )
+    (tmp_path / "config.yaml").write_text(
+        f"""
+gateways:
+    local:
+        connection:
+            type: duckdb
+            database: {tmp_path / "db.duckdb"}
+default_gateway: local
+model_defaults:
+    dialect: duckdb
+"""
+    )
+
+    ctx = Context(paths=[tmp_path])
+    model = ctx.get_model('"db"."ext_db"."ext_table"')
+    assert [s.sql(dialect="duckdb") for s in model.render_pre_statements()] == [
+        "SELECT 'v1' AS \"my_tag\""
+    ]
+
+
 def test_uppercase_gateway_external_models(tmp_path):
     # Create a temporary SQLMesh project with uppercase gateway name
     config_py = tmp_path / "config.py"
