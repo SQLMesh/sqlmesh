@@ -1362,3 +1362,54 @@ def test_safe_arithmetic_macros_keep_precedence_after_optimization(
     rendered_projection = model.render_query_or_raise().selects[0]
 
     assert rendered_projection.sql() == f'{expected} AS "result"'
+
+
+def _haversine_miles(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    import math
+
+    return (
+        2
+        * 3961
+        * math.asin(
+            math.sqrt(
+                math.sin(math.radians((lat2 - lat1) / 2)) ** 2
+                + math.cos(math.radians(lat1))
+                * math.cos(math.radians(lat2))
+                * math.sin(math.radians((lon2 - lon1) / 2)) ** 2
+            )
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "projection, expected",
+    [
+        ("@HAVERSINE_DISTANCE(lat1, lon1, lat2, lon2)", _haversine_miles(40, -74, 41, -73)),
+        # The distance is a single operand of the enclosing operator.
+        (
+            "x / @HAVERSINE_DISTANCE(lat1, lon1, lat2, lon2)",
+            1000 / _haversine_miles(40, -74, 41, -73),
+        ),
+        (
+            "x / @HAVERSINE_DISTANCE(lat1, lon1, lat2, lon2, 'km')",
+            1000 / (_haversine_miles(40, -74, 41, -73) * 1.60934),
+        ),
+    ],
+)
+def test_haversine_distance_keeps_precedence(projection: str, expected: float) -> None:
+    import duckdb
+
+    model = load_sql_based_model(
+        d.parse(
+            f"""
+            MODEL (name db.haversine, dialect duckdb);
+
+            SELECT {projection} AS result
+            FROM (SELECT 1000 AS x, 40 AS lat1, -74 AS lon1, 41 AS lat2, -73 AS lon2) AS s
+            """
+        )
+    )
+
+    query = model.render_query_or_raise().sql(dialect="duckdb")
+
+    assert duckdb.connect().execute(query).fetchone()[0] == pytest.approx(expected)
