@@ -1189,7 +1189,7 @@ def haversine_distance(
     lat2: exp.Expr,
     lon2: exp.Expr,
     unit: exp.Literal = exp.Literal.string("mi"),
-) -> exp.Mul:
+) -> exp.Paren:
     """Returns the haversine distance between two points.
 
     Example:
@@ -1197,7 +1197,7 @@ def haversine_distance(
         >>> from sqlmesh.core.macros import MacroEvaluator
         >>> sql = "SELECT @HAVERSINE_DISTANCE(driver_y, driver_x, passenger_y, passenger_x, 'mi') FROM rides"
         >>> MacroEvaluator().transform(parse_one(sql)).sql()
-        'SELECT 7922 * ASIN(SQRT((POWER(SIN(RADIANS((passenger_y - driver_y) / 2)), 2)) + (COS(RADIANS(driver_y)) * COS(RADIANS(passenger_y)) * POWER(SIN(RADIANS((passenger_x - driver_x) / 2)), 2)))) * 1.0 FROM rides'
+        'SELECT (7922 * ASIN(SQRT((POWER(SIN(RADIANS((passenger_y - driver_y) / 2)), 2)) + (COS(RADIANS(driver_y)) * COS(RADIANS(passenger_y)) * POWER(SIN(RADIANS((passenger_x - driver_x) / 2)), 2)))) * 1.0) FROM rides'
     """
     if unit.this == "mi":
         conversion_rate = 1.0
@@ -1206,7 +1206,8 @@ def haversine_distance(
     else:
         raise SQLMeshError(f"Invalid unit '{unit}'. Expected 'mi' or 'km'.")
 
-    return (
+    # The distance must stay a single operand of whatever operator surrounds the macro call
+    return exp.paren(
         2
         * 3961
         * exp.func(
@@ -1219,7 +1220,8 @@ def haversine_distance(
                 * exp.func("POWER", exp.func("SIN", exp.func("RADIANS", (lon2 - lon1) / 2)), 2),
             ),
         )
-        * conversion_rate
+        * conversion_rate,
+        copy=False,
     )
 
 
