@@ -15,6 +15,9 @@ from sqlmesh.core.config.common import (
     YAML_CONFIG_FILENAMES,
     DBT_PROJECT_FILENAME,
 )
+from sqlmesh.core.config.base import BaseConfig
+from sqlmesh.core.config.dbt import DbtConfig
+from sqlmesh.core.config.gateway import GatewayConfig
 from sqlmesh.core.config.model import ModelDefaultsConfig
 from sqlmesh.core.config.root import Config
 from sqlmesh.utils import env_vars, merge_dicts, sys_path
@@ -133,17 +136,22 @@ def load_config_from_paths(
                 f"Unsupported config file extension '{extension}' in config file '{path}'."
             )
 
-    if load_from_env:
-        env_config = load_config_from_env()
-        if env_config:
-            non_python_configs.append(load_config_from_env())
+    env_config = load_config_from_env() if load_from_env else {}
+    if env_config:
+        non_python_configs.append(env_config)
 
     if not non_python_configs and not python_config:
         raise ConfigError(
             "SQLMesh config could not be found. Point the cli to the right path with `sqlmesh -p`. If you haven't set up SQLMesh, run `sqlmesh init`."
         )
 
-    non_python_config_dict = merge_dicts(*non_python_configs)
+    normalized_configs = [
+        {**cfg, "gateways": _fold_gateway_keys(cfg["gateways"])}
+        if isinstance(cfg.get("gateways"), dict)
+        else cfg
+        for cfg in non_python_configs
+    ]
+    non_python_config_dict = merge_dicts(*normalized_configs)
 
     supported_model_defaults = ModelDefaultsConfig.all_fields()
     for default in non_python_config_dict.get("model_defaults", {}):
@@ -151,15 +159,6 @@ def load_config_from_paths(
             raise ConfigError(
                 f"'{default}' is not a valid model default configuration key. Please remove it from the `model_defaults` specification in your config file."
             )
-
-    try:
-        non_python_config = config_type.parse_obj(non_python_config_dict)
-    except ValidationError as e:
-        raise ConfigError(
-            validation_error_message(e, "Invalid project config:")
-            + "\n\nVerify your config.yaml and environment variables.",
-            location=yaml_config_path,
-        )
 
     no_dialect_err_msg = "Default model SQL dialect is a required configuration parameter. Set it in the `model_defaults` `dialect` key in your config file."
 
@@ -173,7 +172,16 @@ def load_config_from_paths(
             from sqlmesh.dbt.loader import sqlmesh_config
 
             infer_state_schema_name = False
-            if dbt := non_python_config.dbt:
+            dbt_overrides = non_python_config_dict.get("dbt")
+            if dbt_overrides is not None:
+                try:
+                    dbt = DbtConfig.parse_obj(dbt_overrides)
+                except ValidationError as e:
+                    raise ConfigError(
+                        validation_error_message(e, "Invalid project config:")
+                        + "\n\nVerify your config.yaml and environment variables.",
+                        location=yaml_config_path,
+                    )
                 infer_state_schema_name = dbt.infer_state_schema_name
 
             dbt_python_config = sqlmesh_config(
@@ -190,17 +198,158 @@ def load_config_from_paths(
 
             python_config = dbt_python_config
 
+    if python_config and non_python_config_dict:
+        non_python_config_dict = _apply_python_config_defaults_to_overrides(
+            python_config, non_python_config_dict
+        )
+
+    try:
+        non_python_config = config_type.parse_obj(non_python_config_dict)
+    except ValidationError as e:
+        raise ConfigError(
+            validation_error_message(e, "Invalid project config:")
+            + "\n\nVerify your config.yaml and environment variables.",
+            location=yaml_config_path,
+        )
+
     if python_config:
-        model_defaults = python_config.model_defaults
-        if model_defaults.dialect is None:
+        detached_config = python_config.copy(update={"gateways": dict(python_config.gateways)})
+        config = detached_config.update_with(non_python_config)
+        if config.model_defaults.dialect is None:
             raise ConfigError(no_dialect_err_msg)
-        return python_config.update_with(non_python_config)
+        return config
 
     model_defaults = non_python_config.model_defaults
     if model_defaults.dialect is None:
         raise ConfigError(no_dialect_err_msg)
 
     return non_python_config
+
+
+_GATEWAY_CONFIG_FIELDS = ("connection", "state_connection", "test_connection", "scheduler")
+_ROOT_CONFIG_FIELDS = (
+    "default_connection",
+    "default_test_connection",
+    "default_scheduler",
+    "cicd_bot",
+)
+
+
+def _existing_root_config_field(python_config: Config, field: str) -> t.Any:
+    if field == "default_test_connection":
+        return python_config.default_test_connection_
+    return getattr(python_config, field, None)
+
+
+def _merge_override_onto_existing(
+    existing: BaseConfig, override: t.Dict[str, t.Any]
+) -> t.Union[BaseConfig, t.Dict[str, t.Any]]:
+    """Applies a partial override dict on top of an object defined in the Python config.
+
+    If the override changes the object's type, it is returned as is so that a fresh instance of
+    the new type is created. Otherwise the existing object's explicitly set fields are merged
+    with the override and a new instance of the same concrete class is returned.
+    """
+    existing_type = getattr(existing, "type_", None)
+    if (
+        "type" in override
+        and isinstance(existing_type, str)
+        and str(override["type"]).lower() != existing_type.lower()
+    ):
+        return override
+
+    base = existing.dict(exclude_unset=True, exclude_none=False, exclude_computed_fields=True)
+
+    if (
+        hasattr(type(existing), "_engine_import_validator")
+        or hasattr(type(existing), "_mssql_engine_import_validator")
+    ) and "check_import" not in override:
+        # The existing instance may have been created with `check_import=False`.
+        base["check_import"] = False
+
+    # A Snowflake private key derived from `private_key_path` must not conflict with the override.
+    if "private_key" in base:
+        if "private_key" not in override and (
+            "private_key_path" in base or "private_key_path" in override
+        ):
+            base.pop("private_key")
+    if "private_key" in override and "private_key_path" not in override:
+        base.pop("private_key_path", None)
+
+    try:
+        return type(existing).parse_obj(merge_dicts(base, override))
+    except ValidationError as e:
+        raise ConfigError(
+            validation_error_message(
+                e, f"Invalid '{existing_type or type(existing).__name__}' config:"
+            )
+            + "\n\nVerify your config.py, config.yaml and environment variables."
+        )
+
+
+def _fold_gateway_keys(gateways: t.Dict[t.Any, t.Any]) -> t.Dict[t.Any, t.Any]:
+    folded: t.Dict[t.Any, t.Any] = {}
+    for gateway_name, gateway_override in gateways.items():
+        key = gateway_name.lower() if isinstance(gateway_name, str) else gateway_name
+        if key in folded and isinstance(folded[key], dict) and isinstance(gateway_override, dict):
+            folded[key] = merge_dicts(folded[key], gateway_override)
+        else:
+            folded[key] = gateway_override
+    return folded
+
+
+def _apply_python_config_defaults_to_overrides(
+    python_config: Config, overrides: t.Dict[str, t.Any]
+) -> t.Dict[str, t.Any]:
+    """Resolves partial overrides of polymorphic objects against the Python config.
+
+    YAML / environment overrides such as `SQLMESH__GATEWAYS__LOCAL__CONNECTION__TOKEN` don't
+    include the connection type, so they can't be validated on their own. Such overrides are
+    merged onto the matching object defined in the Python config, leaving everything else in it
+    untouched. The passed in dictionary is not mutated.
+    """
+    overrides = dict(overrides)
+
+    if "gateway" in overrides and "gateways" not in overrides:
+        overrides["gateways"] = {"": overrides.pop("gateway")}
+
+    for field in _ROOT_CONFIG_FIELDS:
+        override = overrides.get(field)
+        existing = _existing_root_config_field(python_config, field)
+        if isinstance(override, dict) and isinstance(existing, BaseConfig):
+            overrides[field] = _merge_override_onto_existing(existing, override)
+
+    gateways = overrides.get("gateways")
+    if isinstance(gateways, dict):
+        gateway_fields = GatewayConfig.all_fields()
+        if (
+            "" in python_config.gateways
+            and gateways
+            and all(isinstance(k, str) for k in gateways)
+            and set(gateways).issubset(gateway_fields)
+            and not any(k.lower() in python_config.gateways for k in gateways)
+            and not all(
+                isinstance(v, dict) and set(v).issubset(gateway_fields) for v in gateways.values()
+            )
+        ):
+            gateways = {"": gateways}
+
+        folded_gateways = _fold_gateway_keys(gateways)
+
+        new_gateways: t.Dict[t.Any, t.Any] = {}
+        for key, gateway_override in folded_gateways.items():
+            existing_gateway = python_config.gateways.get(key)
+            if isinstance(gateway_override, dict) and existing_gateway is not None:
+                gateway_override = dict(gateway_override)
+                for field in _GATEWAY_CONFIG_FIELDS:
+                    override = gateway_override.get(field)
+                    existing = getattr(existing_gateway, field, None)
+                    if isinstance(override, dict) and isinstance(existing, BaseConfig):
+                        gateway_override[field] = _merge_override_onto_existing(existing, override)
+            new_gateways[key] = gateway_override
+        overrides["gateways"] = new_gateways
+
+    return overrides
 
 
 def load_config_from_yaml(
