@@ -443,3 +443,110 @@ def test_drop_object_cascade_by_catalog_type(make_mocked_engine_adapter: t.Calla
         'DROP SCHEMA IF EXISTS "lake"."virt" CASCADE',
         'DROP TABLE IF EXISTS "native"."phys"."t" CASCADE',
     ]
+
+
+def test_get_data_objects_postgres_catalog(
+    make_mocked_engine_adapter: t.Callable, mocker: MockerFixture
+):
+    from sqlmesh.core.engine_adapter.shared import DataObject, DataObjectType
+
+    adapter = make_mocked_engine_adapter(DuckDBEngineAdapter, patch_get_data_objects=False)
+    mocker.patch.object(adapter, "get_current_catalog", return_value="pg_catalog_db")
+    mocker.patch.object(adapter, "_get_catalog_type", return_value="postgres")
+    fetchdf_mock = mocker.patch.object(
+        adapter,
+        "fetchdf",
+        return_value=pd.DataFrame(
+            [
+                {"name": "my_table", "schema": "public", "type": "table"},
+                {"name": "my_view", "schema": "public", "type": "view"},
+                {"name": "my_matview", "schema": "public", "type": "materialized_view"},
+            ]
+        ),
+    )
+
+    data_objects = adapter._get_data_objects("public", {"my_view", "my_table"})
+
+    assert data_objects == [
+        DataObject(
+            catalog="pg_catalog_db", schema="public", name="my_table", type=DataObjectType.TABLE
+        ),
+        DataObject(
+            catalog="pg_catalog_db", schema="public", name="my_view", type=DataObjectType.VIEW
+        ),
+        DataObject(
+            catalog="pg_catalog_db",
+            schema="public",
+            name="my_matview",
+            type=DataObjectType.MATERIALIZED_VIEW,
+        ),
+    ]
+
+    executed_sql = fetchdf_mock.call_args[0][0].sql(dialect="duckdb")
+    assert "POSTGRES_QUERY('pg_catalog_db'," in executed_sql
+    assert "pg_catalog.pg_tables" in executed_sql
+    assert "pg_catalog.pg_views" in executed_sql
+    assert "pg_catalog.pg_matviews" in executed_sql
+    assert "schema_name = ''public''" in executed_sql
+    assert "name IN (''my_table'', ''my_view'')" in executed_sql
+
+
+def test_get_data_objects_native_duckdb_catalog_uses_information_schema(
+    make_mocked_engine_adapter: t.Callable, mocker: MockerFixture
+):
+    adapter = make_mocked_engine_adapter(DuckDBEngineAdapter, patch_get_data_objects=False)
+    mocker.patch.object(adapter, "get_current_catalog", return_value="memory")
+    mocker.patch.object(adapter, "_get_catalog_type", return_value="duckdb")
+    fetchdf_mock = mocker.patch.object(
+        adapter,
+        "fetchdf",
+        return_value=pd.DataFrame(columns=["name", "schema", "type"]),
+    )
+
+    assert adapter._get_data_objects("main", {"tbl"}) == []
+    executed_sql = fetchdf_mock.call_args[0][0].sql(dialect="duckdb")
+    assert "system.information_schema.tables" in executed_sql
+    assert "POSTGRES_QUERY" not in executed_sql
+
+
+def test_create_view_on_attached_postgres_catalog_does_not_drop_table(
+    make_mocked_engine_adapter: t.Callable, mocker: MockerFixture
+):
+    adapter = make_mocked_engine_adapter(DuckDBEngineAdapter, patch_get_data_objects=False)
+    mocker.patch.object(adapter, "get_current_catalog", return_value="dm")
+    mocker.patch.object(adapter, "_get_catalog_type", return_value="postgres")
+    mocker.patch.object(
+        adapter,
+        "fetchdf",
+        return_value=pd.DataFrame([{"name": "scm_contract", "schema": "dwd__dev", "type": "view"}]),
+    )
+
+    adapter.create_view("dm.dwd__dev.scm_contract", parse_one("SELECT 1 AS a"), replace=True)
+
+    sql_calls = to_sql_calls(adapter)
+    assert not any("DROP TABLE" in call for call in sql_calls)
+    assert any(
+        'CREATE OR REPLACE VIEW "dm"."dwd__dev"."scm_contract"' in call for call in sql_calls
+    )
+
+
+def test_drop_data_object_on_attached_postgres_view_uses_drop_view(
+    make_mocked_engine_adapter: t.Callable, mocker: MockerFixture
+):
+    adapter = make_mocked_engine_adapter(DuckDBEngineAdapter, patch_get_data_objects=False)
+    mocker.patch.object(adapter, "get_current_catalog", return_value="dm")
+    mocker.patch.object(adapter, "_get_catalog_type", return_value="postgres")
+    mocker.patch.object(
+        adapter,
+        "fetchdf",
+        return_value=pd.DataFrame(
+            [{"name": "corrected_tdata", "schema": "sqlmesh__telemetry", "type": "view"}]
+        ),
+    )
+
+    data_object = adapter.get_data_object("dm.sqlmesh__telemetry.corrected_tdata")
+    assert data_object is not None
+    adapter.drop_data_object(data_object)
+
+    sql_calls = to_sql_calls(adapter)
+    assert sql_calls == ['DROP VIEW IF EXISTS "dm"."sqlmesh__telemetry"."corrected_tdata"']
