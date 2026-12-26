@@ -145,7 +145,13 @@ def load_config_from_paths(
             "SQLMesh config could not be found. Point the cli to the right path with `sqlmesh -p`. If you haven't set up SQLMesh, run `sqlmesh init`."
         )
 
-    non_python_config_dict = merge_dicts(*non_python_configs)
+    normalized_configs = [
+        {**cfg, "gateways": _fold_gateway_keys(cfg["gateways"])}
+        if isinstance(cfg.get("gateways"), dict)
+        else cfg
+        for cfg in non_python_configs
+    ]
+    non_python_config_dict = merge_dicts(*normalized_configs)
 
     supported_model_defaults = ModelDefaultsConfig.all_fields()
     for default in non_python_config_dict.get("model_defaults", {}):
@@ -207,7 +213,8 @@ def load_config_from_paths(
         )
 
     if python_config:
-        config = python_config.update_with(non_python_config)
+        detached_config = python_config.copy(update={"gateways": dict(python_config.gateways)})
+        config = detached_config.update_with(non_python_config)
         if config.model_defaults.dialect is None:
             raise ConfigError(no_dialect_err_msg)
         return config
@@ -280,6 +287,17 @@ def _merge_override_onto_existing(
         )
 
 
+def _fold_gateway_keys(gateways: t.Dict[t.Any, t.Any]) -> t.Dict[t.Any, t.Any]:
+    folded: t.Dict[t.Any, t.Any] = {}
+    for gateway_name, gateway_override in gateways.items():
+        key = gateway_name.lower() if isinstance(gateway_name, str) else gateway_name
+        if key in folded and isinstance(folded[key], dict) and isinstance(gateway_override, dict):
+            folded[key] = merge_dicts(folded[key], gateway_override)
+        else:
+            folded[key] = gateway_override
+    return folded
+
+
 def _apply_python_config_defaults_to_overrides(
     python_config: Config, overrides: t.Dict[str, t.Any]
 ) -> t.Dict[str, t.Any]:
@@ -311,23 +329,12 @@ def _apply_python_config_defaults_to_overrides(
             and set(gateways).issubset(gateway_fields)
             and not any(k.lower() in python_config.gateways for k in gateways)
             and not all(
-                isinstance(v, dict) and v and set(v).issubset(gateway_fields)
-                for v in gateways.values()
+                isinstance(v, dict) and set(v).issubset(gateway_fields) for v in gateways.values()
             )
         ):
             gateways = {"": gateways}
 
-        folded_gateways: t.Dict[t.Any, t.Any] = {}
-        for gateway_name, gateway_override in gateways.items():
-            key = gateway_name.lower() if isinstance(gateway_name, str) else gateway_name
-            if (
-                key in folded_gateways
-                and isinstance(folded_gateways[key], dict)
-                and isinstance(gateway_override, dict)
-            ):
-                folded_gateways[key] = merge_dicts(folded_gateways[key], gateway_override)
-            else:
-                folded_gateways[key] = gateway_override
+        folded_gateways = _fold_gateway_keys(gateways)
 
         new_gateways: t.Dict[t.Any, t.Any] = {}
         for key, gateway_override in folded_gateways.items():

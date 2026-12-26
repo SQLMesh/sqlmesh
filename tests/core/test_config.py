@@ -829,6 +829,131 @@ config = Config(
     assert isinstance(config.gateways["connection"].connection, DuckDBConnectionConfig)
 
 
+def test_load_py_config_does_not_mutate_shared_gateways(tmp_path_factory):
+    config_path = _write_py_config(
+        tmp_path_factory,
+        """from sqlmesh.core.config import Config, GatewayConfig, ModelDefaultsConfig, DuckDBConnectionConfig
+config = Config(
+    gateways={"local": GatewayConfig(connection=DuckDBConnectionConfig())},
+    model_defaults=ModelDefaultsConfig(dialect="duckdb"),
+)
+""",
+    )
+    shared_config = Config(
+        gateways={"local": GatewayConfig(connection=DuckDBConnectionConfig())},
+        model_defaults=ModelDefaultsConfig(dialect="duckdb"),
+    )
+    with (
+        mock.patch(
+            "sqlmesh.core.config.loader.load_config_from_python_module",
+            return_value=shared_config,
+        ),
+        mock.patch.dict(
+            os.environ,
+            {"SQLMESH__GATEWAYS__EXTRA__CONNECTION__TYPE": "duckdb"},
+        ),
+    ):
+        loaded = load_config_from_paths(Config, project_paths=[config_path])
+
+    assert set(loaded.gateways) == {"local", "extra"}
+    assert set(shared_config.gateways) == {"local"}
+
+    shared_no_dialect = Config(
+        gateways={"local": GatewayConfig(connection=DuckDBConnectionConfig())},
+    )
+    with (
+        mock.patch(
+            "sqlmesh.core.config.loader.load_config_from_python_module",
+            return_value=shared_no_dialect,
+        ),
+        mock.patch.dict(
+            os.environ,
+            {"SQLMESH__GATEWAYS__EXTRA__CONNECTION__TYPE": "duckdb"},
+        ),
+    ):
+        with pytest.raises(ConfigError, match="Default model SQL dialect"):
+            load_config_from_paths(Config, project_paths=[config_path])
+
+    assert set(shared_no_dialect.gateways) == {"local"}
+
+
+def test_load_py_config_empty_named_gateway_matching_gateway_field_name(tmp_path_factory):
+    config_path = _write_py_config(
+        tmp_path_factory,
+        """from sqlmesh.core.config import Config, GatewayConfig, ModelDefaultsConfig, MotherDuckConnectionConfig
+config = Config(
+    gateways=GatewayConfig(
+        connection=MotherDuckConnectionConfig(database="db", token="t")
+    ),
+    model_defaults=ModelDefaultsConfig(dialect="duckdb"),
+)
+""",
+    )
+    yaml_path = tmp_path_factory.mktemp("personal_empty_gw") / "config.yaml"
+    yaml_path.write_text(
+        """gateways:
+  scheduler: {}
+""",
+        encoding="utf-8",
+    )
+
+    config = load_config_from_paths(Config, project_paths=[config_path], personal_paths=[yaml_path])
+
+    assert set(config.gateways) == {"", "scheduler"}
+    assert isinstance(config.gateways[""].connection, MotherDuckConnectionConfig)
+
+
+def test_load_py_config_case_variant_yaml_and_env_precedence(tmp_path_factory):
+    config_path = _write_py_config(
+        tmp_path_factory,
+        """from sqlmesh.core.config import Config, GatewayConfig, ModelDefaultsConfig, MotherDuckConnectionConfig
+config = Config(
+    gateways={"local": GatewayConfig(connection=MotherDuckConnectionConfig(database="py_db", token="py_token"))},
+    model_defaults=ModelDefaultsConfig(dialect="duckdb"),
+)
+""",
+    )
+    project_yaml_path = tmp_path_factory.mktemp("project_case_gw") / "config.yaml"
+    project_yaml_path.write_text(
+        """gateways:
+  local:
+    connection:
+      database: project_db
+      token: project_token
+""",
+        encoding="utf-8",
+    )
+    personal_yaml_path = tmp_path_factory.mktemp("personal_case_gw") / "config.yaml"
+    personal_yaml_path.write_text(
+        """gateways:
+  Local:
+    connection:
+      token: personal_token
+""",
+        encoding="utf-8",
+    )
+
+    config = load_config_from_paths(
+        Config,
+        project_paths=[config_path, project_yaml_path],
+        personal_paths=[personal_yaml_path],
+    )
+    connection = config.gateways["local"].connection
+    assert isinstance(connection, MotherDuckConnectionConfig)
+    assert (connection.database, connection.token) == ("project_db", "personal_token")
+
+    with mock.patch.dict(os.environ, {"SQLMESH__GATEWAYS__LOCAL__CONNECTION__TOKEN": "env_token"}):
+        config = load_config_from_paths(
+            Config,
+            project_paths=[config_path, project_yaml_path],
+            personal_paths=[personal_yaml_path],
+        )
+
+    connection = config.gateways["local"].connection
+    assert isinstance(connection, MotherDuckConnectionConfig)
+    assert (connection.database, connection.token) == ("project_db", "env_token")
+
+
 def test_load_config_from_python_module_missing_config(tmp_path):
     config_path = tmp_path / "missing_config.py"
     with open(config_path, "w", encoding="utf-8") as fd:
