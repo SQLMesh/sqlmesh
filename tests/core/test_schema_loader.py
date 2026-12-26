@@ -6,6 +6,7 @@ from unittest.mock import patch
 import pandas as pd  # noqa: TID253
 from pytest_mock.plugin import MockerFixture
 from sqlglot import exp, parse_one
+from sqlglot.errors import SchemaError
 
 from sqlmesh.core import constants as c
 from sqlmesh.core.config import Config, DuckDBConnectionConfig, GatewayConfig
@@ -463,3 +464,75 @@ def test_missing_table(tmp_path: Path):
             "",
             strict=True,
         )
+
+
+def test_nesting_error_identifies_conflicting_models(tmp_path: Path):
+    config = Config(gateways=GatewayConfig(connection=DuckDBConnectionConfig()))
+    external_models_path = tmp_path / c.EXTERNAL_MODELS_YAML
+    external_models_path.write_text(
+        """
+- name: '"some_table"'
+  columns:
+    a: int
+""",
+        encoding="utf-8",
+    )
+    models_dir = tmp_path / c.MODELS
+    models_dir.mkdir()
+    model_path = models_dir / "my_model.sql"
+    model_path.write_text(
+        """
+MODEL (name db.my_model, kind FULL);
+SELECT a FROM some_table
+""",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(SchemaError) as exc_info:
+        Context(paths=[tmp_path], config=config)
+
+    error_message = str(exc_info.value)
+    assert "Failed to update model schemas" in error_message
+    assert "same level of nesting" in error_message
+    assert "some_table" in error_message
+    assert "my_model" in error_message
+    assert str(external_models_path) in error_message
+    assert str(model_path) in error_message
+    assert "external model" in error_message
+    assert "SQL model" in error_message
+
+
+def test_nesting_error_truncates_and_prioritizes_external_models():
+    from sqlglot.schema import MappingSchema
+
+    from sqlmesh.core.model import load_sql_based_model
+    from sqlmesh.core.model.definition import create_external_model
+    from sqlmesh.core.model.schema import _update_schema_with_model
+
+    schema = MappingSchema()
+    added_models = {}
+
+    for i in range(25):
+        sql_model = load_sql_based_model(
+            parse(f"MODEL (name db.sql_model_{i:02d}, kind FULL); SELECT 1 AS a;")
+        )
+        _update_schema_with_model(schema, sql_model, added_models)
+
+    ext_model = create_external_model(
+        name="db.z_external_model",
+        columns={"a": exp.DataType.build("int")},
+    )
+    _update_schema_with_model(schema, ext_model, added_models)
+
+    incoming = load_sql_based_model(parse("MODEL (name some_table, kind FULL); SELECT 1 AS a;"))
+    with pytest.raises(SchemaError) as exc_info:
+        _update_schema_with_model(schema, incoming, added_models)
+
+    error_message = str(exc_info.value)
+    lines = error_message.splitlines()
+    entry_lines = [line for line in lines if line.startswith("  - ")]
+    # 1 incoming + 20 capped conflicting entries + 1 truncation summary line
+    assert len(entry_lines) == 22
+    assert "external model" in entry_lines[1]
+    assert "z_external_model" in entry_lines[1]
+    assert entry_lines[-1] == "  - ... and 6 more"
