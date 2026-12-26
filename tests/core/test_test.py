@@ -3636,6 +3636,47 @@ test_default_vars:
     _check_successful_or_raise(test_default_vars.run())
 
 
+def test_python_model_test_blueprint_variables(tmp_path: Path) -> None:
+    py_model = tmp_path / "models" / "test_blueprint_model.py"
+    py_model.parent.mkdir(parents=True, exist_ok=True)
+    py_model.write_text(
+        """
+import pandas as pd  # noqa: TID253
+from sqlmesh import model, ExecutionContext
+import typing as t
+
+@model(
+  name="s.@{bp_name}",
+  blueprints=[{"bp_name": "m1", "field": "x"}, {"bp_name": "m2", "field": "y"}],
+  columns={"value": "varchar"},
+)
+def execute(context: ExecutionContext, **kwargs: t.Any) -> pd.DataFrame:
+  return pd.DataFrame([{"value": context.blueprint_var("field")}])"""
+    )
+
+    config = Config(
+        model_defaults=ModelDefaultsConfig(dialect="duckdb"),
+        variables={"field": "from_variable"},
+    )
+    context = Context(config=config, paths=tmp_path)
+
+    test = _create_test(
+        body=load_yaml("""
+test_blueprint:
+  model: s.m2
+  outputs:
+    query:
+      rows:
+        - value: "y"
+        """),
+        test_name="test_blueprint",
+        model=context.get_model("s.m2", raise_if_missing=True),
+        context=context,
+    )
+
+    _check_successful_or_raise(test.run())
+
+
 def test_python_model_sorting(tmp_path: Path) -> None:
     py_model = tmp_path / "models" / "test_sort_model.py"
     py_model.parent.mkdir(parents=True, exist_ok=True)
