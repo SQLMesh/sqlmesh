@@ -736,6 +736,7 @@ class SnowflakeEngineAdapter(
             target_table_name,
             source_table_name,
             replace=replace,
+            exists=exists,
             clone_kwargs=clone_kwargs,
             table_kind=table_kind,
             **kwargs,

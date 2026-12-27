@@ -121,6 +121,12 @@ def test_clone_table(mocker: MockFixture, make_mocked_engine_adapter: t.Callable
         "CREATE TABLE IF NOT EXISTS `target_table` SHALLOW CLONE `source_table`"
     )
 
+    adapter = make_mocked_engine_adapter(DatabricksEngineAdapter, default_catalog="test_catalog")
+    adapter.clone_table("target_table", "source_table", exists=False)
+    adapter.cursor.execute.assert_called_once_with(
+        "CREATE TABLE `target_table` SHALLOW CLONE `source_table`"
+    )
+
 
 def test_set_current_catalog(mocker: MockFixture, make_mocked_engine_adapter: t.Callable):
     adapter = make_mocked_engine_adapter(DatabricksEngineAdapter, default_catalog="test_catalog")
