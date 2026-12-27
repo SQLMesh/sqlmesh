@@ -569,6 +569,54 @@ def test_create_table_from_query_not_exists_no_if_not_exists(
     )
 
 
+def test_create_table_from_query_with_target_columns_to_types(
+    adapter: t.Callable, mocker: MockerFixture
+):
+    mocker.patch(
+        "sqlmesh.core.engine_adapter.redshift.RedshiftEngineAdapter.table_exists",
+        return_value=False,
+    )
+    adapter.ctas(
+        table_name="test_table",
+        query_or_df=parse_one("SELECT b, a FROM table"),
+        target_columns_to_types={
+            "a": exp.DataType.build("INT"),
+            "b": exp.DataType.build("VARCHAR(10)"),
+        },
+        exists=True,
+    )
+
+    adapter.cursor.execute.assert_called_with(
+        'CREATE TABLE "test_table" AS SELECT CAST("a" AS INTEGER) AS "a", CAST("b" AS VARCHAR(10)) AS "b" FROM (SELECT "b", "a" FROM "table") AS "_subquery"'
+    )
+
+
+@pytest.mark.parametrize("exists", [True, False])
+def test_create_table_from_query_forwards_options(
+    adapter: t.Callable, mocker: MockerFixture, exists: bool
+):
+    mocker.patch(
+        "sqlmesh.core.engine_adapter.redshift.RedshiftEngineAdapter.table_exists",
+        return_value=False,
+    )
+    execute_spy = mocker.spy(adapter, "execute")
+
+    adapter.ctas(
+        table_name="test_table",
+        query_or_df=parse_one("SELECT cola FROM table"),
+        exists=exists,
+        replace=True,
+        table_kind="TEMPORARY TABLE",
+        track_rows_processed=False,
+    )
+
+    assert execute_spy.call_count == 1
+    assert execute_spy.call_args.kwargs["track_rows_processed"] is False
+    adapter.cursor.execute.assert_called_with(
+        'CREATE TEMPORARY TABLE "test_table" AS SELECT "cola" FROM "table"'
+    )
+
+
 def test_values_to_sql(adapter: t.Callable, mocker: MockerFixture):
     df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
     result = adapter._values_to_sql(
@@ -659,7 +707,7 @@ def test_replace_query_with_df_table_not_exists(adapter: t.Callable, mocker: Moc
     )
 
     assert to_sql_calls(adapter) == [
-        'CREATE TABLE "test_table" AS SELECT CAST("a" AS INTEGER) AS "a", CAST("b" AS INTEGER) AS "b" FROM (SELECT 1 AS "a", 4 AS "b" UNION ALL SELECT 2, 5 UNION ALL SELECT 3, 6) AS "t"',
+        'CREATE TABLE "test_table" AS SELECT CAST("a" AS INTEGER) AS "a", CAST("b" AS INTEGER) AS "b" FROM (SELECT CAST("a" AS INTEGER) AS "a", CAST("b" AS INTEGER) AS "b" FROM (SELECT 1 AS "a", 4 AS "b" UNION ALL SELECT 2, 5 UNION ALL SELECT 3, 6) AS "t") AS "_subquery"',
     ]
 
 

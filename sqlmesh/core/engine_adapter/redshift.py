@@ -192,10 +192,12 @@ class RedshiftEngineAdapter(
             return super()._create_table_from_source_queries(
                 table_name,
                 source_queries,
-                target_columns_to_types,
-                exists,
+                target_columns_to_types=target_columns_to_types,
+                exists=exists,
                 table_description=table_description,
                 column_descriptions=column_descriptions,
+                table_kind=table_kind,
+                track_rows_processed=track_rows_processed,
                 **kwargs,
             )
         if self.table_exists(table_name):
@@ -203,9 +205,12 @@ class RedshiftEngineAdapter(
         super()._create_table_from_source_queries(
             table_name,
             source_queries,
+            target_columns_to_types=target_columns_to_types,
             exists=False,
             table_description=table_description,
             column_descriptions=column_descriptions,
+            table_kind=table_kind,
+            track_rows_processed=track_rows_processed,
             **kwargs,
         )
 
