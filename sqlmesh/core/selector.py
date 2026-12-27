@@ -467,9 +467,13 @@ def parse(selector: str, dialect: DialectType = None) -> exp.Expr:
 
         if _match(TokenType.VAR) or _match(TokenType.NUMBER):
             name = _prev().text
-            rstar = "*" if _match(TokenType.STAR) else ""
+            # A name can contain wildcards anywhere, e.g. "sushi.*items", so keep consuming adjacent tokens
+            while (token := _curr()) and token.start == _prev().end + 1:
+                if token.token_type not in (TokenType.STAR, TokenType.VAR, TokenType.NUMBER):
+                    break
+                name += _advance().text
             downstream = _match(TokenType.PLUS)
-            this: exp.Expr = exp.Var(this=f"{lstar}{name}{rstar}")
+            this: exp.Expr = exp.Var(this=f"{lstar}{name}")
 
         elif _match(TokenType.L_PAREN):
             this = exp.Paren(this=_parse_conjunction())
@@ -503,7 +507,7 @@ def parse(selector: str, dialect: DialectType = None) -> exp.Expr:
     def _parse_conjunction() -> exp.Expr:
         this = _parse_unary()
 
-        if _match(TokenType.AMP):
+        while _match(TokenType.AMP):
             this = exp.And(this=this, expression=_parse_unary())
         if _match(TokenType.PIPE):
             this = exp.Or(this=this, expression=_parse_conjunction())
