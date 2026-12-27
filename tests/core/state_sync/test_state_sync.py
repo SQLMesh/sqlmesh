@@ -2929,11 +2929,15 @@ def test_migration_failure_with_rollback_failure(
     mocker.patch.object(
         state_sync.migrator, "_apply_migrations", return_value=["pending_migration"]
     )
+    warning = mocker.spy(state_sync.migrator.console, "log_warning")
     with pytest.raises(
         SQLMeshError,
         match=r"SQLMesh migration failed: mocked error\. Rolling back to the previous state also failed: There are no prior migrations to roll back to\.",
     ):
         state_sync.migrate()
+    warning.assert_any_call(
+        "Migration rollback failed, state may be partially migrated. Check the logs."
+    )
     assert "Migration rollback failed." in caplog.text
     assert not state_sync.engine_adapter.table_exists(state_sync.snapshot_state.snapshots_table)
     assert not state_sync.engine_adapter.table_exists(
@@ -2943,25 +2947,26 @@ def test_migration_failure_with_rollback_failure(
     assert not state_sync.engine_adapter.table_exists(state_sync.interval_state.intervals_table)
 
 
+@pytest.mark.parametrize("reporting_error", [None, RuntimeError("reporting failed")])
 def test_migration_failure_after_update_versions(
-    duck_conn, mocker: MockerFixture, tmp_path
+    duck_conn, mocker: MockerFixture, tmp_path, reporting_error: t.Optional[Exception]
 ) -> None:
     state_sync = EngineAdapterStateSync(
         create_engine_adapter(lambda: duck_conn, "duckdb"),
         schema=c.SQLMESH,
         cache_dir=tmp_path / c.CACHE,
     )
-    # The first call happens inside the try block right after update_versions() and
-    # raises; the second call happens in the exception handler and succeeds.
-    mocker.patch.object(
+    # Reporting a failure can itself fail. The first exception must survive either way.
+    original_error = RuntimeError("mocked error")
+    on_migration_end = mocker.patch.object(
         analytics.collector,
         "on_migration_end",
-        side_effect=[Exception("mocked error"), None],
+        side_effect=[original_error, reporting_error],
     )
     with pytest.raises(SQLMeshError, match=r"SQLMesh migration failed: mocked error") as exc_info:
         state_sync.migrate()
-    assert isinstance(exc_info.value.__cause__, Exception)
-    assert "mocked error" in str(exc_info.value.__cause__)
+    assert on_migration_end.call_count == 2
+    assert exc_info.value.__cause__ is original_error
 
 
 def test_migrate_rows(state_sync: EngineAdapterStateSync, mocker: MockerFixture) -> None:
