@@ -571,6 +571,17 @@ def test_select_models_missing_env(mocker: MockerFixture, make_snapshot):
             ["*2_*"],
             {'"model2_1"', '"model2_2"'},
         ),
+        # trailing wildcards separated by whitespace
+        (
+            [("model1", "tag1", None), ("model2", "tag2", None), ("other", "tag3", None)],
+            ["model *"],
+            {'"model1"', '"model2"'},
+        ),
+        (
+            [("model1", "tag1", None), ("model2", "tag2", None), ("model3", "other", None)],
+            ["tag:tag *"],
+            {'"model1"', '"model2"'},
+        ),
         # wildcards in the middle of a name
         (
             [

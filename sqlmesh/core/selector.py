@@ -472,6 +472,9 @@ def parse(selector: str, dialect: DialectType = None) -> exp.Expr:
                 if token.token_type not in (TokenType.STAR, TokenType.VAR, TokenType.NUMBER):
                     break
                 name += _advance().text
+            # A trailing wildcard can also be separated by whitespace, e.g. "model *"
+            if _prev().token_type != TokenType.STAR and _match(TokenType.STAR):
+                name += "*"
             downstream = _match(TokenType.PLUS)
             this: exp.Expr = exp.Var(this=f"{lstar}{name}")
 
