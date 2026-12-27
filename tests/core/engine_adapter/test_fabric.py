@@ -1706,3 +1706,27 @@ def test_delete_warehouse_missing_name_respects_if_exists(
         fabric_http_client.delete_warehouse("wh", if_exists=False)
 
     fabric_http_client.session.delete.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "payload, expected_msg",
+    [
+        ({"status": "Failed", "error": None}, "Unknown error"),
+        ({"status": "Failed", "error": "Service unavailable"}, "Service unavailable"),
+        ({"status": "Failed", "error": {"message": None}}, "Unknown error"),
+        ({"status": "Failed", "error": {"message": "Quota exceeded"}}, "Quota exceeded"),
+        ({"status": "Failed"}, "Unknown error"),
+    ],
+)
+def test_wait_for_completion_failed_error_formats(
+    fabric_http_client: FabricHttpClient,
+    mocker: MockerFixture,
+    payload: t.Dict[str, t.Any],
+    expected_msg: str,
+) -> None:
+    resp = mocker.MagicMock()
+    resp.json.return_value = payload
+    fabric_http_client.session.get.return_value = resp
+
+    with pytest.raises(SQLMeshError, match=f"Operation wh failed: {expected_msg}"):
+        fabric_http_client._wait_for_completion("https://api.fabric.microsoft.com/op/1", "wh")
