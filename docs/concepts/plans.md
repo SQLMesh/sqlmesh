@@ -39,7 +39,9 @@ Choose this option when a change has been made to a model's logic that has a fun
 ### Non-breaking change
 A directly-modified model that is classified as non-breaking will be backfilled, but its downstream dependencies will not.
 
-This is a common choice in scenarios such as an addition of a new column, an action which doesn't affect downstream models, as new columns can't be used by downstream models without modifying them directly to select the column.
+Adding a column is usually non-breaking when existing columns and rows stay the same. Changing `SELECT DISTINCT id` to `SELECT DISTINCT id, color` can produce several rows for one ID. A downstream `COUNT(id)` then needs a backfill even though it never selects `color`.
+
+SQLMesh treats added columns conservatively with `DISTINCT`, `GROUP BY ALL`, `UNION`, `INTERSECT`, and `EXCEPT`. Full automatic categorization falls back to breaking, while semi-automatic categorization asks you to choose. `UNION ALL` can still qualify as non-breaking because it keeps duplicates.
 
 If any downstream models contain a `select *` from the model, SQLMesh attempts to infer breaking status on a best-effort basis. We recommend explicitly specifying a query's columns to avoid unnecessary recomputation.
 
