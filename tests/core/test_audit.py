@@ -1,4 +1,6 @@
 import json
+import typing as t
+
 import pytest
 from sqlglot import exp, parse_one
 
@@ -128,6 +130,23 @@ def test_load_standalone(assert_exp_eq):
     assert audit.query_._parsed_dialect == "spark"
 
 
+def test_load_standalone_jinja_like_text_in_string_literal():
+    expressions = parse(
+        """
+        AUDIT (name my_audit, standalone true);
+
+        SELECT '{{ some_check(''literal_arg'') }}' AS payload, '{{ var(''x'') }}' AS v
+        """
+    )
+    audit = load_audit(expressions, dialect="duckdb", variables={"x": 1, "y": 2})
+    assert isinstance(audit, StandaloneAudit)
+    assert (
+        audit.query.sql()
+        == "SELECT '{{ some_check(''literal_arg'') }}' AS payload, '{{ var(''x'') }}' AS v"
+    )
+    assert audit.python_env[c.SQLMESH_VARS].payload == "{'x': 1}"
+
+
 def test_load_standalone_default_catalog(assert_exp_eq):
     expressions = parse(
         """
@@ -219,6 +238,103 @@ def test_load_standalone_with_macros(assert_exp_eq):
 
     assert "test_macro" in audit.python_env
     assert "extra_macro" not in audit.python_env
+
+
+def test_load_multiple_single_standalone_with_macros():
+    # Regression test for https://github.com/SQLMesh/sqlmesh/issues/6119
+    # A standalone audit that is the *last* (and in this case only) AUDIT in its
+    # file must still have access to project python macros passed into
+    # `load_multiple_audits`.
+    expressions = parse(
+        """
+        AUDIT (
+            name only_allowed,
+            standalone true,
+        );
+
+        SELECT 1 FROM some_table WHERE name NOT IN @allowed()
+    """
+    )
+
+    macros = {
+        "allowed": Executable(payload="def allowed(evaluator):\n    return ['a']"),
+    }
+
+    (audit,) = load_multiple_audits(expressions, path="/path/to/audit", macros=macros)
+
+    assert "allowed" in audit.python_env
+
+
+def test_load_multiple_last_standalone_with_macros():
+    # Same as above, but for the last audit of a *multi*-audit file, to make sure
+    # the fix doesn't just special-case single-audit files.
+    expressions = parse(
+        """
+        AUDIT (
+            name first_audit,
+            standalone true,
+        );
+
+        SELECT 1 FROM some_table WHERE col1 IS NULL;
+
+        AUDIT (
+            name second_audit,
+            standalone true,
+        );
+
+        SELECT 1 FROM some_table WHERE name NOT IN @allowed()
+    """
+    )
+
+    macros = {
+        "allowed": Executable(payload="def allowed(evaluator):\n    return ['a']"),
+    }
+
+    first_audit, second_audit = load_multiple_audits(
+        expressions, path="/path/to/audit", macros=macros
+    )
+
+    assert "allowed" not in first_audit.python_env
+    assert "allowed" in second_audit.python_env
+
+
+def test_load_multiple_last_standalone_with_jinja_macros():
+    # Regression test for https://github.com/SQLMesh/sqlmesh/issues/6119
+    # Same as test_load_multiple_single_standalone_with_macros, but for jinja macros:
+    # a standalone audit that is the last (and in this case only) AUDIT in its file
+    # must still have access to project jinja macros passed into `load_multiple_audits`.
+    expressions = parse(
+        """
+        AUDIT (
+            name only_allowed,
+            standalone true,
+        );
+
+        JINJA_QUERY_BEGIN;
+        SELECT
+            *,
+            {{ test_macro(1) }},
+        FROM
+            db.table t1
+        WHERE
+            col IS NULL
+        JINJA_QUERY_END;
+    """
+    )
+
+    macros = """
+    {% macro test_macro(v) %}{{ v }}{% endmacro %}
+
+    {% macro extra_macro(v) %}{{ v + 1 }}{% endmacro %}
+    """
+
+    jinja_macros = JinjaMacroRegistry()
+    jinja_macros.add_macros(MacroExtractor().extract(macros))
+
+    (audit,) = load_multiple_audits(expressions, path="/path/to/audit", jinja_macros=jinja_macros)
+
+    assert "test_macro" in audit.jinja_macros.root_macros
+    assert "extra_macro" not in audit.jinja_macros.root_macros
 
 
 def test_load_standalone_with_jinja_macros(assert_exp_eq):
@@ -615,8 +731,38 @@ def test_at_least_one_audit(model: Model):
     )
     assert (
         rendered_query.sql()
-        == 'SELECT 1 AS "1" FROM (SELECT * FROM "db"."test_model" AS "test_model" WHERE "ds" BETWEEN \'1970-01-01\' AND \'1970-01-01\') AS "_0" WHERE TRUE GROUP BY 1 HAVING COUNT("a") = 0'
+        == 'SELECT COUNT("a") AS "cnt_not_null" FROM (SELECT * FROM "db"."test_model" AS "test_model" WHERE "ds" BETWEEN \'1970-01-01\' AND \'1970-01-01\') AS "_0" WHERE TRUE HAVING COUNT("a") = 0'
     )
+
+
+def test_at_least_one_audit_fails_when_no_row_has_a_value():
+    import duckdb
+
+    model = load_sql_based_model(
+        parse("MODEL (name db.t, kind FULL); SELECT 1 AS a, TRUE AS flag", default_dialect="duckdb")
+    )
+    conn = duckdb.connect()
+    conn.execute("CREATE SCHEMA db")
+    conn.execute("CREATE TABLE db.t (a INT, flag BOOLEAN)")
+
+    def audit_rows(**kwargs: exp.Expr) -> t.List[t.Tuple[int]]:
+        query = model.render_audit_query(
+            builtin.at_least_one_audit, column=exp.to_column("a"), **kwargs
+        )
+        return conn.execute(query.sql("duckdb")).fetchall()
+
+    # An empty table has no row with a non-NULL value, so the audit must fail
+    assert audit_rows() == [(0,)]
+
+    conn.execute("INSERT INTO db.t VALUES (NULL, TRUE), (NULL, FALSE)")
+    assert audit_rows() == [(0,)]
+
+    conn.execute("INSERT INTO db.t VALUES (1, FALSE)")
+    assert audit_rows() == []
+
+    # The only non-NULL value is excluded by the condition, so the audit must fail
+    assert audit_rows(condition=exp.column("flag")) == [(0,)]
+    assert audit_rows(condition=exp.not_(exp.column("flag"))) == []
 
 
 def test_mutually_exclusive_ranges_audit(model: Model):
@@ -695,6 +841,89 @@ def test_pattern_audits(model: Model):
         rendered_query.sql()
         == """SELECT * FROM (SELECT * FROM "db"."test_model" AS "test_model" WHERE "ds" BETWEEN \'1970-01-01\' AND \'1970-01-01\') AS "_0" WHERE ("a" LIKE \'jim%\' OR "a" LIKE \'pam%\') AND TRUE"""
     )
+
+
+def test_z_score_audit(model: Model):
+    rendered_query = model.render_audit_query(
+        builtin.z_score_audit,
+        column=exp.to_column("a"),
+        threshold=exp.convert(3),
+    )
+    assert (
+        rendered_query.sql()
+        == """WITH "stats" AS (SELECT AVG("a") AS "mean_a", STDDEV("a") AS "stddev_a" FROM (SELECT * FROM "db"."test_model" AS "test_model" WHERE "ds" BETWEEN '1970-01-01' AND '1970-01-01') AS "_0" WHERE TRUE) SELECT "a" AS "a", ("a" - "mean_a") / NULLIF("stddev_a", 0) AS "z_score" FROM (SELECT * FROM "db"."test_model" AS "test_model" WHERE "ds" BETWEEN '1970-01-01' AND '1970-01-01') AS "_1", "stats" AS "stats" WHERE ABS(("a" - "mean_a") / NULLIF("stddev_a", 0)) > 3 AND TRUE"""
+    )
+
+    # The condition must filter the rows being checked, not just the rows used to compute the stats
+    rendered_query = model.render_audit_query(
+        builtin.z_score_audit,
+        column=exp.to_column("a"),
+        threshold=exp.convert(3),
+        condition=parse_one("b > 0"),
+    )
+    assert (
+        rendered_query.sql()
+        == """WITH "stats" AS (SELECT AVG("a") AS "mean_a", STDDEV("a") AS "stddev_a" FROM (SELECT * FROM "db"."test_model" AS "test_model" WHERE "ds" BETWEEN '1970-01-01' AND '1970-01-01') AS "_0" WHERE "b" > 0) SELECT "a" AS "a", ("a" - "mean_a") / NULLIF("stddev_a", 0) AS "z_score" FROM (SELECT * FROM "db"."test_model" AS "test_model" WHERE "ds" BETWEEN '1970-01-01' AND '1970-01-01') AS "_1", "stats" AS "stats" WHERE ABS(("a" - "mean_a") / NULLIF("stddev_a", 0)) > 3 AND "b" > 0"""
+    )
+
+
+def test_valid_http_method_audit(model: Model):
+    rendered_query = model.render_audit_query(
+        builtin.valid_http_method_audit,
+        column=exp.to_column("a"),
+    )
+    assert (
+        rendered_query.sql()
+        == """SELECT * FROM (SELECT * FROM "db"."test_model" AS "test_model" WHERE "ds" BETWEEN '1970-01-01' AND '1970-01-01') AS "_0" WHERE NOT "a" IN ('GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS', 'TRACE', 'CONNECT') AND TRUE"""
+    )
+
+    rendered_query = model.render_audit_query(
+        builtin.valid_http_method_audit,
+        column=exp.to_column("a"),
+        condition=parse_one("b > 0"),
+    )
+    assert (
+        rendered_query.sql()
+        == """SELECT * FROM (SELECT * FROM "db"."test_model" AS "test_model" WHERE "ds" BETWEEN '1970-01-01' AND '1970-01-01') AS "_0" WHERE NOT "a" IN ('GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS', 'TRACE', 'CONNECT') AND "b" > 0"""
+    )
+
+
+def test_builtin_audits_condition_filters_audited_rows():
+    import duckdb
+
+    model = create_sql_model(
+        "db.test_model",
+        parse_one("SELECT region, v, method FROM db.src"),
+        kind=FullKind(),
+        dialect="duckdb",
+    )
+    connection = duckdb.connect()
+    connection.execute(
+        "CREATE SCHEMA db; CREATE TABLE db.test_model AS "
+        "SELECT * FROM (VALUES ('us', 10, 'GET'), ('us', 10, 'POST'), ('us', 11, 'PUT'), "
+        "('eu', 1000, 'get'), ('eu', 1000, 'post')) AS t(region, v, method)"
+    )
+    condition = parse_one("region = 'us'", dialect="duckdb")
+
+    z_score_query = model.render_audit_query(
+        builtin.z_score_audit,
+        column=exp.to_column("v"),
+        threshold=exp.convert(1),
+        condition=condition,
+    )
+    # Only the rows matching the condition are compared against the stats computed for them
+    assert connection.execute(z_score_query.sql("duckdb")).fetchall() == [
+        (11, pytest.approx(1.1547005))
+    ]
+
+    valid_http_method_query = model.render_audit_query(
+        builtin.valid_http_method_audit,
+        column=exp.to_column("method"),
+        condition=condition,
+    )
+    assert connection.execute(valid_http_method_query.sql("duckdb")).fetchall() == []
+
+    connection.close()
 
 
 def test_standalone_audit(model: Model, assert_exp_eq):
@@ -850,6 +1079,82 @@ def test_not_constant_audit(model: Model):
         rendered_query.sql()
         == """SELECT 1 AS "1" FROM (SELECT COUNT(DISTINCT "x") AS "t_cardinality" FROM (SELECT * FROM "db"."test_model" AS "test_model" WHERE "ds" BETWEEN '1970-01-01' AND '1970-01-01') AS "_0" WHERE "x" > 1) AS "r" WHERE "r"."t_cardinality" <= 1"""
     )
+
+
+@pytest.mark.parametrize(
+    "non_null_rows, null_rows, threshold, passes",
+    [
+        (10, 0, 1, True),
+        (9, 1, 1, False),
+        (8, 2, 0.8, True),
+        (7, 3, 0.8, False),
+        (0, 10, 0, True),
+        (0, 0, 0.8, True),
+    ],
+)
+def test_not_null_proportion_audit(
+    non_null_rows: int, null_rows: int, threshold: float, passes: bool
+):
+    import duckdb
+
+    model = create_sql_model(
+        "db.test_model", parse_one("SELECT x FROM db.src"), kind=FullKind(), dialect="duckdb"
+    )
+    rendered_query = model.render_audit_query(
+        builtin.not_null_proportion_audit,
+        column=exp.column("x"),
+        threshold=exp.convert(threshold),
+    )
+
+    connection = duckdb.connect()
+    connection.execute("CREATE SCHEMA db; CREATE TABLE db.test_model (x INT)")
+    if non_null_rows or null_rows:
+        connection.execute(
+            "INSERT INTO db.test_model "
+            f"SELECT CASE WHEN i < {non_null_rows} THEN i END FROM range({non_null_rows + null_rows}) AS t(i)"
+        )
+
+    # threshold is the minimum proportion of non-NULL values; the audit returns a row when it fails
+    assert (connection.execute(rendered_query.sql("duckdb")).fetchall() == []) == passes
+    connection.close()
+
+
+def test_valid_uuid_audit(model: Model):
+    import duckdb
+
+    rendered_query = model.render_audit_query(builtin.valid_uuid_audit, column=exp.column("a"))
+    assert (
+        rendered_query.sql()
+        == """SELECT * FROM (SELECT * FROM "db"."test_model" AS "test_model" WHERE "ds" BETWEEN '1970-01-01' AND '1970-01-01') AS "_0" WHERE NOT REGEXP_LIKE(LOWER("a"), '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$') AND TRUE"""
+    )
+
+    valid = [
+        "6ba7b810-9dad-11d1-80b4-00c04fd430c8",  # v1
+        "000003e8-2363-21ef-b200-325096b39f47",  # v2
+        "5df41881-3aed-3515-88a7-2f4a814cf09e",  # v3
+        "919108F7-52D1-4320-9BAC-F847DB4148A8",  # v4, upper case
+        "2ed6657d-e927-568b-95e1-2665a8aea6a2",  # v5
+        "1ec9414c-232a-6b00-b3c8-9f6bdeced846",  # v6
+        "017f22e2-79b0-7cc3-98c4-dc0c0c07398f",  # v7
+        "2489e9ad-2ee2-8e00-8ec9-32d5f69181c0",  # v8
+    ]
+    invalid = [
+        "017f22e2-79b0-9cc3-98c4-dc0c0c07398f",  # unknown version
+        "017f22e2-79b0-7cc3-c8c4-dc0c0c07398f",  # non-RFC variant
+        "017f22e279b07cc398c4dc0c0c07398f",  # no hyphens
+        "not-a-uuid",
+    ]
+
+    connection = duckdb.connect()
+    connection.execute("CREATE SCHEMA db")
+    connection.execute("CREATE TABLE db.test_model (a TEXT, b INT, ds TEXT)")
+    connection.executemany(
+        "INSERT INTO db.test_model VALUES (?, 1, '1970-01-01')",
+        [[value] for value in valid + invalid + [None]],
+    )
+
+    failing_rows = connection.execute(rendered_query.sql(dialect="duckdb")).fetchall()
+    assert sorted(row[0] for row in failing_rows) == sorted(invalid)
 
 
 def test_condition_with_macro_var(model: Model):
@@ -1150,3 +1455,161 @@ def test_audit_formatting_flag_serde():
 
     deserialized_audit = ModelAudit.parse_raw(audit_json)
     assert deserialized_audit.dict() == audit.dict()
+
+
+def _load_standalone_audit_with_macros(
+    macros: str,
+    query_body: str,
+    package_macros: t.Optional[t.Dict[str, str]] = None,
+    global_objs: t.Optional[t.Dict[str, t.Any]] = None,
+) -> StandaloneAudit:
+    expressions = parse(
+        f"""
+        AUDIT (
+            name my_audit,
+            standalone true,
+        );
+
+        JINJA_QUERY_BEGIN;
+        {query_body}
+        JINJA_END;
+    """
+    )
+    jinja_macros = JinjaMacroRegistry(global_objs=global_objs or {})
+    jinja_macros.add_macros(MacroExtractor().extract(macros))
+    for package, package_source in (package_macros or {}).items():
+        jinja_macros.add_macros(MacroExtractor().extract(package_source), package=package)
+    audit = load_audit(expressions, jinja_macros=jinja_macros)
+    assert isinstance(audit, StandaloneAudit)
+    return audit
+
+
+def test_standalone_audit_metadata_hash_includes_referenced_jinja_macros():
+    query = "SELECT * FROM db.tbl WHERE id <> {{ jone() }}"
+    unused = "{% macro unused() %}x{% endmacro %}"
+
+    audit_1 = _load_standalone_audit_with_macros(
+        "{% macro jone() %}1{% endmacro %}" + unused, query
+    )
+    audit_1_again = _load_standalone_audit_with_macros(
+        "{% macro jone() %}1{% endmacro %}" + unused, query
+    )
+    audit_2 = _load_standalone_audit_with_macros(
+        "{% macro jone() %}2{% endmacro %}" + unused, query
+    )
+
+    assert audit_1.metadata_hash == audit_1_again.metadata_hash
+    assert audit_1.metadata_hash != audit_2.metadata_hash
+
+
+def test_standalone_audit_metadata_hash_ignores_unreferenced_jinja_macros():
+    query = "SELECT * FROM db.tbl WHERE id <> {{ jone() }}"
+    jone = "{% macro jone() %}1{% endmacro %}"
+
+    audit_1 = _load_standalone_audit_with_macros(
+        jone + "{% macro unused() %}x{% endmacro %}", query
+    )
+    audit_2 = _load_standalone_audit_with_macros(
+        jone + "{% macro unused() %}y{% endmacro %}", query
+    )
+
+    assert "unused" not in audit_1.jinja_macros.root_macros
+    assert audit_1.metadata_hash == audit_2.metadata_hash
+
+
+def test_standalone_audit_metadata_hash_unchanged_without_jinja_macros():
+    audit = load_audit(
+        parse(
+            """
+            AUDIT (
+                name my_audit,
+                owner owner_name,
+                standalone true,
+            );
+
+            SELECT * FROM db.tbl WHERE id IS NULL
+            """
+        )
+    )
+    assert isinstance(audit, StandaloneAudit)
+    assert not audit.jinja_macros.root_macros and not audit.jinja_macros.packages
+
+    # This literal must match the value computed on main before Jinja macros were hashed, so that
+    # audits without Jinja macros are not rehashed (and thus not re-versioned) on upgrade.
+    assert audit.metadata_hash == "3234547564"
+
+
+def test_standalone_audit_metadata_hash_ignores_global_objs_without_macros():
+    query = "SELECT * FROM db.tbl WHERE id IS NULL"
+    no_macros = ""
+
+    empty = _load_standalone_audit_with_macros(no_macros, query)
+    with_globals = _load_standalone_audit_with_macros(
+        no_macros, query, global_objs={"refs": {"a": {"name": "a"}}, "vars": {"v": 1}}
+    )
+
+    assert with_globals.jinja_macros.global_objs
+    assert not with_globals.jinja_macros.root_macros and not with_globals.jinja_macros.packages
+    assert with_globals.metadata_hash == empty.metadata_hash
+    # Must match the value computed on main, see the test above.
+    assert empty.metadata_hash == "435209792"
+
+
+def test_standalone_audit_metadata_hash_with_date_var():
+    from datetime import date
+
+    # dbt loads an unquoted YAML date as a `date` object, which `json.dumps` can't serialize.
+    audit = _load_standalone_audit_with_macros(
+        "{% macro jone() %}1{% endmacro %}",
+        "SELECT * FROM db.tbl WHERE id <> {{ jone() }}",
+        global_objs={"vars": {"cutoff": date(2024, 1, 2)}},
+    )
+
+    assert audit.metadata_hash
+
+
+def test_standalone_audit_metadata_hash_includes_referenced_package_macros():
+    query = "SELECT * FROM db.tbl WHERE id <> {{ pkg.jone() }}"
+
+    def load(body: str) -> StandaloneAudit:
+        return _load_standalone_audit_with_macros(
+            "", query, package_macros={"pkg": "{% macro jone() %}" + body + "{% endmacro %}"}
+        )
+
+    audit_1, audit_1_again, audit_2 = load("1"), load("1"), load("2")
+
+    assert "pkg" in audit_1.jinja_macros.packages
+    assert not audit_1.jinja_macros.root_macros
+    assert audit_1.metadata_hash == audit_1_again.metadata_hash
+    assert audit_1.metadata_hash != audit_2.metadata_hash
+
+
+def test_standalone_audit_metadata_hash_ignores_attribute_only_jinja():
+    # `{{ target.name }}` reads an attribute and calls no macro, but trimming still leaves an empty
+    # `target` package in the registry. The hash must match the value computed on main before
+    # Jinja macros were hashed, so that such audits are not rehashed on upgrade.
+    audit = _load_standalone_audit_with_macros(
+        "", "SELECT * FROM db.tbl WHERE name = '{{ target.name }}'"
+    )
+    assert audit.jinja_macros.packages == {"target": {}}
+    assert not audit.jinja_macros.root_macros
+
+    assert audit.metadata_hash == "3822507146"
+
+
+def test_load_standalone_audit_with_quoted_jinja_macro_arg():
+    expressions = parse(
+        """
+        Audit (
+            name my_quoted_jinja_audit,
+            standalone true,
+        );
+        JINJA_QUERY_BEGIN;
+        SELECT * FROM db.table WHERE {{ some_check('literal_arg') }}
+        JINJA_END;
+        """
+    )
+
+    audit = load_audit(expressions, path="/path/to/audit", dialect="duckdb")
+    assert isinstance(audit, StandaloneAudit)
+    assert audit.name == "my_quoted_jinja_audit"

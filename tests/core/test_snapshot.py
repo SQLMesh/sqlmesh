@@ -515,6 +515,26 @@ def test_missing_intervals_end_bounded_with_ignore_cron(make_snapshot):
     ]
 
 
+@time_machine.travel("2023-01-02 20:30:00 UTC", tick=False)
+def test_missing_intervals_cron_with_hour_range(make_snapshot):
+    snapshot = make_snapshot(
+        SqlModel(
+            name="test_model",
+            kind=IncrementalByTimeRangeKind(time_column=TimeColumn(column="ds")),
+            cron="0 9-17 * * *",
+            query=parse_one("SELECT 1, ds FROM name"),
+        )
+    )
+
+    # The last run was due at 17:00 and the next one is due at 09:00 the following day
+    now = "2023-01-02 20:30:00"
+    assert snapshot.node.cron_floor(now) == to_datetime("2023-01-02 17:00:00")
+    assert snapshot.missing_intervals("2023-01-02 15:00:00", now) == [
+        (to_timestamp("2023-01-02 15:00:00"), to_timestamp("2023-01-02 16:00:00")),
+        (to_timestamp("2023-01-02 16:00:00"), to_timestamp("2023-01-02 17:00:00")),
+    ]
+
+
 def test_missing_intervals_past_end_date_with_lookback(make_snapshot):
     snapshot: Snapshot = make_snapshot(  # type: ignore
         SqlModel(
@@ -917,6 +937,31 @@ def test_get_removal_intervals_full_history_restatement_model(make_snapshot):
         "2023-01-01", "2023-01-01", execution_time=execution_time
     )
     assert interval == (to_timestamp("2023-01-01"), execution_time)
+
+
+def test_get_removal_interval_full_history_does_not_render_model(
+    make_snapshot: t.Callable[..., Snapshot], mocker: MockerFixture
+):
+    # Full history restatement models are already known to depend on past intervals, so computing
+    # the removal interval must not render the model query (which may fail to hydrate user code).
+    model = SqlModel(
+        name="name",
+        kind=IncrementalUnmanagedKind(),
+        query=parse_one("SELECT 1"),
+    )
+    snapshot = make_snapshot(model)
+    snapshot.add_interval("2020-01-01", "2024-01-01")
+    # Drop the cached dependencies, as for a snapshot loaded from the state sync.
+    snapshot.model._full_depends_on = None
+
+    render_query = mocker.patch.object(SqlModel, "render_query", side_effect=ModuleNotFoundError)
+
+    execution_time = to_timestamp("2024-01-02")
+    interval = snapshot.get_removal_interval(
+        "2023-01-01", "2023-01-01", execution_time=execution_time
+    )
+    assert interval == (to_timestamp("2020-01-01"), execution_time)
+    render_query.assert_not_called()
 
 
 def test_get_removal_intervals_warns_when_requested_range_automatically_widened(
