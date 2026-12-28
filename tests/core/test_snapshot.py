@@ -1927,6 +1927,66 @@ def test_categorize_change_sql_additive_projection_edge_cases(make_snapshot):
             SnapshotChangeCategory.NON_BREAKING,
             id="union-order-by-ordinal-append",
         ),
+        pytest.param(
+            "SELECT a FROM t ORDER BY ALL LIMIT 1",
+            "SELECT b, a FROM t ORDER BY ALL LIMIT 1",
+            None,
+            id="order-by-all",
+        ),
+        pytest.param(
+            "SELECT a FROM t ORDER BY ALL LIMIT 1",
+            "SELECT a, b FROM t ORDER BY ALL LIMIT 1",
+            SnapshotChangeCategory.NON_BREAKING,
+            id="order-by-all-append",
+        ),
+        pytest.param(
+            "SELECT a FROM x UNION ALL SELECT a FROM y ORDER BY ALL LIMIT 1",
+            "SELECT b, a FROM x UNION ALL SELECT b, a FROM y ORDER BY ALL LIMIT 1",
+            None,
+            id="union-order-by-all",
+        ),
+        pytest.param(
+            "SELECT 1 AS a FROM t",
+            "SELECT 1 AS a, COUNT(*) AS n FROM t",
+            None,
+            id="first-aggregate",
+        ),
+        pytest.param(
+            "SELECT 1 AS a FROM t",
+            "SELECT 1 AS a, SUM(SUM(b)) OVER () AS n FROM t",
+            None,
+            id="first-aggregate-inside-window",
+        ),
+        pytest.param(
+            "SELECT a FROM (SELECT 1 AS a FROM t) AS x",
+            "SELECT a FROM (SELECT 1 AS a, COUNT(*) AS n FROM t) AS x",
+            None,
+            id="derived-table-first-aggregate",
+        ),
+        pytest.param(
+            "SELECT MAX(a) AS a FROM t",
+            "SELECT MAX(a) AS a, COUNT(*) AS n FROM t",
+            SnapshotChangeCategory.NON_BREAKING,
+            id="another-aggregate",
+        ),
+        pytest.param(
+            "SELECT a FROM t GROUP BY a",
+            "SELECT a, COUNT(*) AS n FROM t GROUP BY a",
+            SnapshotChangeCategory.NON_BREAKING,
+            id="grouped-aggregate",
+        ),
+        pytest.param(
+            "SELECT a FROM t",
+            "SELECT a, COUNT(*) FILTER (WHERE b) OVER () AS n FROM t",
+            SnapshotChangeCategory.NON_BREAKING,
+            id="window-aggregate",
+        ),
+        pytest.param(
+            "SELECT a FROM t",
+            "SELECT a, (SELECT COUNT(*) FROM u) AS n FROM t",
+            SnapshotChangeCategory.NON_BREAKING,
+            id="scalar-subquery-aggregate",
+        ),
     ],
 )
 def test_categorize_change_sql_nested_projection_additions(
@@ -1936,11 +1996,15 @@ def test_categorize_change_sql_nested_projection_additions(
     expected,
 ):
     config = CategorizerConfig(sql=AutoCategorizationMode.SEMI)
-    old_snapshot = make_snapshot(SqlModel(name="a", query=parse_one(previous_query)))
+    old_snapshot = make_snapshot(
+        SqlModel(name="a", dialect="duckdb", query=parse_one(previous_query, dialect="duckdb"))
+    )
 
     assert (
         categorize_change(
-            new=make_snapshot(SqlModel(name="a", query=parse_one(this_query))),
+            new=make_snapshot(
+                SqlModel(name="a", dialect="duckdb", query=parse_one(this_query, dialect="duckdb"))
+            ),
             old=old_snapshot,
             config=config,
         )
