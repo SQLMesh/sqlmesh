@@ -2926,7 +2926,7 @@ def _has_ordinal_references(query: exp.Query) -> bool:
 
 def _is_constant_projection(projection: exp.Expr) -> bool:
     value = projection.unalias()
-    while isinstance(value, exp.Cast):
+    while isinstance(value, (exp.Cast, exp.Neg)):
         value = value.this
     return isinstance(value, (exp.Literal, exp.Boolean, exp.Null))
 

@@ -1893,7 +1893,7 @@ def test_categorize_change_sql_additive_projection_edge_cases(make_snapshot):
         ),
         pytest.param(
             "SELECT DISTINCT a FROM t",
-            "SELECT DISTINCT a, 'x' AS b, NULL::INT AS c FROM t",
+            "SELECT DISTINCT a, 'x' AS b, NULL::INT AS c, -1 AS d FROM t",
             SnapshotChangeCategory.NON_BREAKING,
             id="distinct-constants",
         ),
