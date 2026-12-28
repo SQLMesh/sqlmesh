@@ -2924,10 +2924,26 @@ def _has_ordinal_references(query: exp.Query) -> bool:
     )
 
 
-def _projection_additions_are_safe_in_scope(query: exp.Select, added_before_existing: bool) -> bool:
+def _is_constant_projection(projection: exp.Expr) -> bool:
+    value = projection.unalias()
+    while isinstance(value, exp.Cast):
+        value = value.this
+    return isinstance(value, (exp.Literal, exp.Boolean, exp.Null))
+
+
+def _projection_additions_are_safe_in_scope(
+    query: exp.Select, added_projections: t.List[exp.Expr], added_before_existing: bool
+) -> bool:
     """Check whether additional columns can change existing rows or shift ordinal references."""
     group = query.args.get("group")
-    if query.args.get("distinct") or (group and group.args.get("all")):
+    if group and group.args.get("all"):
+        return False
+
+    # A constant has the same value in every row, so it can't make duplicate rows distinct.
+    distinct = query.args.get("distinct")
+    if distinct and (
+        distinct.args.get("on") or not all(_is_constant_projection(p) for p in added_projections)
+    ):
         return False
 
     if added_before_existing and _has_ordinal_references(query):
@@ -3000,6 +3016,7 @@ def _projections_only_safely_added(previous_query: exp.Select, this_query: exp.S
     if len(previous_projections) == len(this_projections):
         return previous_projections == this_projections
 
+    added_projections: t.List[exp.Expr] = []
     this_index = 0
     added_before_existing = False
 
@@ -3013,6 +3030,7 @@ def _projections_only_safely_added(previous_query: exp.Select, this_query: exp.S
             if not _added_projection_preserves_cardinality(this_projections[this_index]):
                 return False
 
+            added_projections.append(this_projections[this_index])
             added_before_existing = True
             this_index += 1
 
@@ -3027,6 +3045,8 @@ def _projections_only_safely_added(previous_query: exp.Select, this_query: exp.S
         if not _added_projection_preserves_cardinality(this_projections[index]):
             return False
 
+        added_projections.append(this_projections[index])
+
     if (
         not this_query.args.get("group")
         and _has_aggregate(this_projections)
@@ -3037,7 +3057,9 @@ def _projections_only_safely_added(previous_query: exp.Select, this_query: exp.S
     # Be conservative about every addition placed before an existing projection when ordinals are
     # present. Determining whether a particular ordinal was shifted would couple this comparison
     # to dialect-specific semantics.
-    return _projection_additions_are_safe_in_scope(this_query, added_before_existing)
+    return _projection_additions_are_safe_in_scope(
+        this_query, added_projections, added_before_existing
+    )
 
 
 def _is_only_projection_additions(

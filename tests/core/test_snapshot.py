@@ -1892,6 +1892,24 @@ def test_categorize_change_sql_additive_projection_edge_cases(make_snapshot):
             id="distinct",
         ),
         pytest.param(
+            "SELECT DISTINCT a FROM t",
+            "SELECT DISTINCT a, 'x' AS b, NULL::INT AS c FROM t",
+            SnapshotChangeCategory.NON_BREAKING,
+            id="distinct-constants",
+        ),
+        pytest.param(
+            "SELECT DISTINCT a FROM t",
+            "SELECT DISTINCT a, 'x' AS b, c FROM t",
+            None,
+            id="distinct-constant-and-column",
+        ),
+        pytest.param(
+            "SELECT a FROM x UNION SELECT a FROM y",
+            "SELECT a, 1 AS b FROM x UNION SELECT a, 2 AS b FROM y",
+            None,
+            id="union-distinct-constants",
+        ),
+        pytest.param(
             "SELECT a, SUM(c) AS total FROM t GROUP BY ALL",
             "SELECT a, b, SUM(c) AS total FROM t GROUP BY ALL",
             None,
