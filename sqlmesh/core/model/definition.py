@@ -3000,7 +3000,7 @@ def _projections_only_safely_added(
     this_projections = this_query.expressions
     this_index = 0
     added_before_existing = False
-    positions: t.List[int] = []
+    matched_positions: t.List[int] = []
 
     # Match each previous projection to the earliest identical current projection. Any current
     # projections skipped along the way are additions placed before an existing projection.
@@ -3018,7 +3018,7 @@ def _projections_only_safely_added(
         if this_index == len(this_projections):
             return False
 
-        positions.append(this_index)
+        matched_positions.append(this_index)
         this_index += 1
 
     # Once all previous projections are matched, every remaining projection was appended, which
@@ -3036,13 +3036,16 @@ def _projections_only_safely_added(
 
     # Positional set operations align columns by index, even when aliases differ. Compare
     # each branch with the first one visited in the same chain, including parenthesized
-    # branches. Stop at a new query scope so unrelated unions can add different columns.
+    # branches and BY NAME operations nested in a positional one. Stop at a new query scope so
+    # unrelated unions can add different columns.
+    #
+    # Branches whose existing columns didn't move compare equal even if they list a different
+    # number of projections, for example because one of them is an unexpanded star.
+    positions = matched_positions if added_before_existing else []
     parent = this_query.parent
     operation = None
     while isinstance(parent, (exp.SetOperation, exp.Subquery)):
-        if isinstance(parent, exp.SetOperation):
-            if parent.args.get("by_name"):
-                break
+        if isinstance(parent, exp.SetOperation) and not parent.args.get("by_name"):
             operation = parent
         parent = parent.parent
     if (

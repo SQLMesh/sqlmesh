@@ -1924,6 +1924,25 @@ def test_categorize_change_sql_additive_projection_edge_cases(make_snapshot):
             id="union-all-independent-scopes",
         ),
         pytest.param(
+            "SELECT a FROM x UNION ALL (SELECT a FROM y UNION ALL BY NAME SELECT a FROM z)",
+            "SELECT a, b FROM x "
+            "UNION ALL (SELECT b, a FROM y UNION ALL BY NAME SELECT b, a FROM z)",
+            None,
+            id="union-all-misaligned-nested-by-name",
+        ),
+        pytest.param(
+            "SELECT a FROM x UNION ALL BY NAME SELECT a FROM y",
+            "SELECT a, b FROM x UNION ALL BY NAME SELECT b, a FROM y",
+            SnapshotChangeCategory.NON_BREAKING,
+            id="union-all-by-name",
+        ),
+        pytest.param(
+            "WITH c AS (SELECT a FROM t) SELECT * FROM x UNION ALL SELECT a, b FROM y",
+            "WITH c AS (SELECT a, b FROM t) SELECT * FROM x UNION ALL SELECT a, b FROM y",
+            SnapshotChangeCategory.NON_BREAKING,
+            id="union-all-unchanged-star-branch",
+        ),
+        pytest.param(
             "WITH x AS (SELECT a::DATE, s::TEXT FROM t ORDER BY 2) SELECT * FROM x",
             "WITH x AS (SELECT a::DATE, x::TEXT, s::TEXT FROM t ORDER BY 2) SELECT * FROM x",
             None,
