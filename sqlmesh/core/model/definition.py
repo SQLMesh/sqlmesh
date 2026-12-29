@@ -3034,24 +3034,49 @@ def _projections_only_safely_added(previous_query: exp.Select, this_query: exp.S
     return not (added_before_existing and _has_ordinal_references_in_scope(this_query))
 
 
-def _has_unexpanded_star_in_row_sensitive_scope(query: exp.Query) -> bool:
-    """Return whether an unexpanded star feeds a set operation or a GROUP BY ALL.
+def _row_sensitive_star_selects(query: exp.Query) -> t.List[exp.Select]:
+    """Return the SELECTs whose unexpanded star feeds a set operation or a GROUP BY ALL.
 
     Set operations compare or align their branches by every column, and GROUP BY ALL groups by
-    every non-aggregate projection, so a column that reaches the star changes the result rows.
+    every non-aggregate projection, so a column that reaches such a star changes the result rows.
     """
+    selects = []
     for select in query.find_all(exp.Select):
         if not any(projection.is_star for projection in select.expressions):
             continue
 
-        if isinstance(select.parent, exp.SetOperation):
-            return True
-
         group = select.args.get("group")
-        if group and group.args.get("all"):
-            return True
+        if isinstance(select.parent, exp.SetOperation) or (group and group.args.get("all")):
+            selects.append(select)
 
-    return False
+    return selects
+
+
+def _selects_feeding(select: exp.Select, query: exp.Query) -> t.List[exp.Select]:
+    """Return the SELECTs whose rows reach ``select``: itself, its FROM and JOIN subqueries, and
+    the CTEs they read, followed transitively. CTE names are matched without regard to scope,
+    which can only report more feeding SELECTs, never fewer."""
+    ctes = {cte.alias_or_name: cte.this for cte in query.find_all(exp.CTE)}
+    fed = [select]
+    seen_ctes: t.Set[str] = set()
+    pending: t.List[t.Optional[exp.Expr]] = [
+        select.args.get("from_"),
+        *(select.args.get("joins") or []),
+    ]
+
+    while pending:
+        node = pending.pop()
+        if node is None:
+            continue
+
+        fed.extend(node.find_all(exp.Select))
+        for table in node.find_all(exp.Table):
+            name = table.name
+            if not table.args.get("db") and name in ctes and name not in seen_ctes:
+                seen_ctes.add(name)
+                pending.append(ctes[name])
+
+    return fed
 
 
 def _is_only_projection_additions(
@@ -3068,10 +3093,8 @@ def _is_only_projection_additions(
     This specialized comparison avoids the candidate matching performed by SQLGlot's general tree
     diff while remaining conservative for every change other than an added projection.
     """
-    if _has_unexpanded_star_in_row_sensitive_scope(this_query):
-        # An added projection can reach the star through a CTE or subquery and change set
-        # membership, positional alignment, or grouping.
-        return False
+    star_selects = _row_sensitive_star_selects(this_query)
+    widened_selects: t.List[exp.Select] = []
 
     expression_pairs: t.List[t.Tuple[exp.Expr, exp.Expr]] = [(previous_query, this_query)]
 
@@ -3101,6 +3124,8 @@ def _is_only_projection_additions(
                 ):
                     if not _projections_only_safely_added(previous_expression, this_expression):
                         return False
+                    if len(this_value) != len(previous_value):
+                        widened_selects.append(this_expression)
                 elif len(previous_value) != len(this_value):
                     return False
                 else:
@@ -3115,7 +3140,14 @@ def _is_only_projection_additions(
             elif previous_value != this_value:
                 return False
 
-    return True
+    # An added projection that reaches such a star through a subquery or CTE changes set
+    # membership, positional alignment, or grouping.
+    return not any(
+        widened is fed
+        for star_select in star_selects
+        for fed in _selects_feeding(star_select, this_query)
+        for widened in widened_selects
+    )
 
 
 def _single_expr_or_tuple(values: t.Sequence[exp.Expr]) -> exp.Expr | exp.Tuple:

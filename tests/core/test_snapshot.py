@@ -2017,6 +2017,20 @@ def test_categorize_change_sql_additive_projection_edge_cases(make_snapshot):
             SnapshotChangeCategory.NON_BREAKING,
             id="star-cte-addition-without-set-operation",
         ),
+        pytest.param(
+            "SELECT id FROM (SELECT * FROM t UNION SELECT * FROM u) AS q",
+            "SELECT id, 1 AS marker FROM (SELECT * FROM t UNION SELECT * FROM u) AS q",
+            SnapshotChangeCategory.NON_BREAKING,
+            id="outer-addition-above-star-union",
+        ),
+        pytest.param(
+            "WITH x AS (SELECT id FROM t), y AS (SELECT * FROM t UNION SELECT * FROM u) "
+            "SELECT x.id FROM x JOIN y ON x.id = y.id",
+            "WITH x AS (SELECT id, v FROM t), y AS (SELECT * FROM t UNION SELECT * FROM u) "
+            "SELECT x.id FROM x JOIN y ON x.id = y.id",
+            SnapshotChangeCategory.NON_BREAKING,
+            id="cte-addition-beside-star-union",
+        ),
     ],
 )
 def test_categorize_change_sql_nested_projection_additions(
