@@ -3034,6 +3034,26 @@ def _projections_only_safely_added(previous_query: exp.Select, this_query: exp.S
     return not (added_before_existing and _has_ordinal_references_in_scope(this_query))
 
 
+def _has_unexpanded_star_in_row_sensitive_scope(query: exp.Query) -> bool:
+    """Return whether an unexpanded star feeds a set operation or a GROUP BY ALL.
+
+    Set operations compare or align their branches by every column, and GROUP BY ALL groups by
+    every non-aggregate projection, so a column that reaches the star changes the result rows.
+    """
+    for select in query.find_all(exp.Select):
+        if not any(projection.is_star for projection in select.expressions):
+            continue
+
+        if isinstance(select.parent, exp.SetOperation):
+            return True
+
+        group = select.args.get("group")
+        if group and group.args.get("all"):
+            return True
+
+    return False
+
+
 def _is_only_projection_additions(
     previous_query: exp.Query,
     this_query: exp.Query,
@@ -3048,6 +3068,11 @@ def _is_only_projection_additions(
     This specialized comparison avoids the candidate matching performed by SQLGlot's general tree
     diff while remaining conservative for every change other than an added projection.
     """
+    if _has_unexpanded_star_in_row_sensitive_scope(this_query):
+        # An added projection can reach the star through a CTE or subquery and change set
+        # membership, positional alignment, or grouping.
+        return False
+
     expression_pairs: t.List[t.Tuple[exp.Expr, exp.Expr]] = [(previous_query, this_query)]
 
     while expression_pairs:
