@@ -1854,7 +1854,6 @@ def entrypoint(evaluator: MacroEvaluator) -> str:
         # ensure dev is present before the restatement plan starts
         assert restatement_ctx.state_sync.get_environment("dev") is not None
 
-        q.put("plan_started")
         expected_error = None
         try:
             restatement_ctx.plan(
@@ -1875,15 +1874,15 @@ def entrypoint(evaluator: MacroEvaluator) -> str:
 
     assert q.get() == "thread_started"
 
-    try:
-        if e := restatement_plan_future.exception(timeout=1):
-            # abort early if the plan thread threw an exception
-            raise e
-    except TimeoutError:
-        # that's ok, we dont actually expect the plan to have finished in 1 second
-        pass
-
-    assert q.get() == "plan_started"
+    # wait until the original model is blocked inside the restatement's evaluation
+    deadline = time.monotonic() + 30
+    while not evaluation_lock_file_path.exists():
+        if restatement_plan_future.done():
+            if e := restatement_plan_future.exception():
+                raise e
+            raise AssertionError("Restatement plan finished before it blocked on the model")
+        assert time.monotonic() < deadline, "Restatement plan never entered the evaluation lock"
+        time.sleep(0.1)
 
     # ok, now the prod restatement plan is running, let's deploy dev to prod
     ctx.plan(environment="prod", auto_apply=True)
@@ -1971,3 +1970,80 @@ def test_restatement_plan_outside_parent_date_range(init_and_plan_context: t.Cal
     ]
 
     context.apply(plan)
+
+
+def _write_full_model(models_dir: Path, name: str, query: str) -> None:
+    (models_dir / f"{name}.sql").write_text(f"MODEL (name test.{name}, kind FULL);\n{query};\n")
+
+
+def _restatement_context_with_deployed_a_and_b(tmp_path: Path) -> t.Tuple[Context, Path]:
+    """Deploys `a`, `b` (reads `a`) and an unrelated `other` to prod."""
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    _write_full_model(models_dir, "a", "SELECT 1 AS x")
+    _write_full_model(models_dir, "b", "SELECT x FROM test.a")
+    _write_full_model(models_dir, "other", "SELECT 1 AS x")
+
+    config = Config(model_defaults=ModelDefaultsConfig(dialect="duckdb"))
+    context = Context(paths=tmp_path, config=config)
+    context.plan(auto_apply=True, no_prompts=True)
+    return context, models_dir
+
+
+@pytest.mark.parametrize(
+    "selection, expected",
+    [
+        ("+test.a", {'"memory"."test"."a"', '"memory"."test"."b"'}),
+        ("test.other+", {'"memory"."test"."other"'}),
+    ],
+)
+def test_restatement_selection_ignores_local_dependency_cycle(
+    tmp_path: Path, selection: str, expected: t.Set[str]
+):
+    """
+    Locally deleting `b` and making `a` read `b` is cyclic only when local and deployed
+    definitions are merged. Restatement selection must use the deployed graph, so it neither
+    crashes on `+a` nor on a downstream selection of an unrelated model.
+    """
+    context, models_dir = _restatement_context_with_deployed_a_and_b(tmp_path)
+
+    (models_dir / "b.sql").unlink()
+    _write_full_model(models_dir, "a", "SELECT x FROM test.b")
+    context.load()
+
+    plan = context.plan_builder(restate_models=[selection]).build()
+
+    restated = {snapshot_id.name for snapshot_id in plan.restatements}
+    assert restated == expected
+
+
+def test_restatement_downstream_selection_excludes_undeployed_local_model(tmp_path: Path):
+    """
+    A new local model that reads a deployed model is not in the target environment, so a
+    downstream restatement selection (`b+`) must not select it or fail with "Model does not exist".
+    """
+    context, models_dir = _restatement_context_with_deployed_a_and_b(tmp_path)
+
+    _write_full_model(models_dir, "c", "SELECT x FROM test.b")
+    context.load()
+
+    plan = context.plan_builder(restate_models=["test.b+"]).build()
+
+    restated = {snapshot_id.name for snapshot_id in plan.restatements}
+    assert restated == {'"memory"."test"."b"'}
+
+
+def test_restatement_upstream_selection_follows_deployed_parent(tmp_path: Path):
+    """
+    Locally `b` no longer reads `a`, but the deployed `b` does. Restating `+b` must still select
+    the deployed parent `a`; the downstream restatement cascade never adds parents.
+    """
+    context, models_dir = _restatement_context_with_deployed_a_and_b(tmp_path)
+
+    _write_full_model(models_dir, "b", "SELECT 1 AS x")
+    context.load()
+
+    plan = context.plan_builder(restate_models=["+test.b"]).build()
+
+    restated = {snapshot_id.name for snapshot_id in plan.restatements}
+    assert restated == {'"memory"."test"."a"', '"memory"."test"."b"'}

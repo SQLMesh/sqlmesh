@@ -73,6 +73,10 @@ def _gen_config(
                 if engine_type == "duckdb" and field_name == "database":
                     option_str = "      database: db.db\n"
                     required = True
+                # Fabric transactions require autocommit to be disabled
+                elif engine_type == "fabric" and field_name == "autocommit":
+                    option_str = "      autocommit: false\n"
+                    required = True
 
                 if required:
                     required_fields.append(option_str)
