@@ -116,6 +116,36 @@ def test_create_table(adapter: ClickhouseEngineAdapter, mocker):
     ]
 
 
+def test_create_table_like(adapter: ClickhouseEngineAdapter, mocker):
+    mocker.patch.object(
+        ClickhouseEngineAdapter,
+        "cluster",
+        new_callable=mocker.PropertyMock(return_value="default"),
+    )
+
+    # ON CLUSTER not added because engine_run_mode.is_cluster=False
+    adapter.create_table_like("target", "source")
+    adapter.create_table_like("target", "source", exists=True)
+    adapter.create_table_like("target", "source", exists=False)
+
+    mocker.patch.object(
+        ClickhouseEngineAdapter,
+        "engine_run_mode",
+        new_callable=mocker.PropertyMock(return_value=EngineRunMode.CLUSTER),
+    )
+    adapter.create_table_like("target", "source", exists=True)
+    adapter.create_table_like("target", "source", exists=False)
+
+    assert to_sql_calls(adapter) == [
+        'CREATE TABLE IF NOT EXISTS "target" AS "source"',
+        'CREATE TABLE IF NOT EXISTS "target" AS "source"',
+        'CREATE TABLE "target" AS "source"',
+        # The doubled space is pre-existing: _on_cluster_sql renders a padded clause.
+        'CREATE TABLE IF NOT EXISTS "target" ON CLUSTER "default"  AS "source"',
+        'CREATE TABLE "target" ON CLUSTER "default"  AS "source"',
+    ]
+
+
 def test_rename_table(adapter: ClickhouseEngineAdapter, mocker):
     mocker.patch.object(
         ClickhouseEngineAdapter,
@@ -1113,7 +1143,7 @@ def test_insert_overwrite_by_condition_replace_partitioned(
     )
 
     assert to_sql_calls(adapter) == [
-        'CREATE TABLE "__temp_target_abcd" AS "__temp_existing_records_abcd"',
+        'CREATE TABLE IF NOT EXISTS "__temp_target_abcd" AS "__temp_existing_records_abcd"',
         'INSERT INTO "__temp_target_abcd" ("id", "ds") SELECT "id", "ds" FROM (SELECT * FROM "__temp_new_records_abcd") AS "_subquery"',
         'EXCHANGE TABLES "__temp_existing_records_abcd" AND "__temp_target_abcd"',
         'DROP TABLE IF EXISTS "__temp_target_abcd"',
@@ -1151,7 +1181,7 @@ def test_insert_overwrite_by_condition_replace(
     )
 
     assert to_sql_calls(adapter) == [
-        'CREATE TABLE "__temp_target_abcd" AS "__temp_existing_records_abcd"',
+        'CREATE TABLE IF NOT EXISTS "__temp_target_abcd" AS "__temp_existing_records_abcd"',
         'INSERT INTO "__temp_target_abcd" ("id", "ds") SELECT "id", "ds" FROM (SELECT * FROM "__temp_new_records_abcd") AS "_subquery"',
         'EXCHANGE TABLES "__temp_existing_records_abcd" AND "__temp_target_abcd"',
         'DROP TABLE IF EXISTS "__temp_target_abcd"',
@@ -1203,7 +1233,7 @@ def test_insert_overwrite_by_condition_where_partitioned(
     )
 
     assert to_sql_calls(adapter) == [
-        'CREATE TABLE "__temp_target_abcd" AS "__temp_existing_records_abcd"',
+        'CREATE TABLE IF NOT EXISTS "__temp_target_abcd" AS "__temp_existing_records_abcd"',
         """INSERT INTO "__temp_target_abcd" ("id", "ds") SELECT "id", "ds" FROM (SELECT * FROM "__temp_new_records_abcd") AS "_subquery" WHERE "ds" BETWEEN '2024-02-15' AND '2024-04-30'""",
         '''CREATE TABLE IF NOT EXISTS "__temp_affected_partitions_abcd" ENGINE=MergeTree ORDER BY () AS SELECT DISTINCT "partition_id" FROM (SELECT "_partition_id" AS "partition_id" FROM "__temp_existing_records_abcd" WHERE "ds" BETWEEN '2024-02-15' AND '2024-04-30' UNION DISTINCT SELECT "_partition_id" AS "partition_id" FROM "__temp_target_abcd") AS "_affected_partitions"''',
         """INSERT INTO "__temp_target_abcd" SELECT "id", "ds" FROM "__temp_existing_records_abcd" WHERE NOT ("ds" BETWEEN '2024-02-15' AND '2024-04-30') AND "_partition_id" IN (SELECT "partition_id" FROM "__temp_affected_partitions_abcd")""",
@@ -1255,12 +1285,12 @@ def test_insert_overwrite_by_condition_by_key(
     )
 
     assert to_sql_calls(adapter) == [
-        'CREATE TABLE "__temp_target_abcd" AS "__temp_existing_records_abcd"',
+        'CREATE TABLE IF NOT EXISTS "__temp_target_abcd" AS "__temp_existing_records_abcd"',
         'INSERT INTO "__temp_target_abcd" ("id", "ds") SELECT "id", "ds" FROM (SELECT DISTINCT ON ("id") * FROM "__temp_new_records_abcd") AS "_subquery"',
         'INSERT INTO "__temp_target_abcd" SELECT "id", "ds" FROM "__temp_existing_records_abcd" WHERE NOT ("id" IN (SELECT "id" FROM "__temp_target_abcd"))',
         'EXCHANGE TABLES "__temp_existing_records_abcd" AND "__temp_target_abcd"',
         'DROP TABLE IF EXISTS "__temp_target_abcd"',
-        'CREATE TABLE "__temp_target_abcd" AS "__temp_existing_records_abcd"',
+        'CREATE TABLE IF NOT EXISTS "__temp_target_abcd" AS "__temp_existing_records_abcd"',
         'INSERT INTO "__temp_target_abcd" ("id", "ds") SELECT "id", "ds" FROM (SELECT * FROM "__temp_new_records_abcd") AS "_subquery"',
         'INSERT INTO "__temp_target_abcd" SELECT "id", "ds" FROM "__temp_existing_records_abcd" WHERE NOT ("id" IN (SELECT DISTINCT "id" FROM "__temp_target_abcd"))',
         'EXCHANGE TABLES "__temp_existing_records_abcd" AND "__temp_target_abcd"',
@@ -1321,14 +1351,14 @@ def test_insert_overwrite_by_condition_by_key_partitioned(
     )
 
     assert to_sql_calls(adapter) == [
-        'CREATE TABLE "__temp_target_abcd" AS "__temp_existing_records_abcd"',
+        'CREATE TABLE IF NOT EXISTS "__temp_target_abcd" AS "__temp_existing_records_abcd"',
         'INSERT INTO "__temp_target_abcd" ("id", "ds") SELECT "id", "ds" FROM (SELECT DISTINCT ON ("id") * FROM "__temp_new_records_abcd") AS "_subquery"',
         'CREATE TABLE IF NOT EXISTS "__temp_affected_partitions_abcd" ENGINE=MergeTree ORDER BY () AS SELECT DISTINCT "partition_id" FROM (SELECT "_partition_id" AS "partition_id" FROM "__temp_existing_records_abcd" WHERE "id" IN (SELECT "id" FROM "__temp_target_abcd") UNION DISTINCT SELECT "_partition_id" AS "partition_id" FROM "__temp_target_abcd") AS "_affected_partitions"',
         'INSERT INTO "__temp_target_abcd" SELECT "id", "ds" FROM "__temp_existing_records_abcd" WHERE NOT ("id" IN (SELECT "id" FROM "__temp_target_abcd")) AND "_partition_id" IN (SELECT "partition_id" FROM "__temp_affected_partitions_abcd")',
         'DROP TABLE IF EXISTS "__temp_affected_partitions_abcd"',
         """ALTER TABLE "__temp_existing_records_abcd" REPLACE PARTITION ID '1' FROM "__temp_target_abcd", REPLACE PARTITION ID '2' FROM "__temp_target_abcd", REPLACE PARTITION ID '4' FROM "__temp_target_abcd", DROP PARTITION ID '3'""",
         'DROP TABLE IF EXISTS "__temp_target_abcd"',
-        'CREATE TABLE "__temp_target_abcd" AS "__temp_existing_records_abcd"',
+        'CREATE TABLE IF NOT EXISTS "__temp_target_abcd" AS "__temp_existing_records_abcd"',
         'INSERT INTO "__temp_target_abcd" ("id", "ds") SELECT "id", "ds" FROM (SELECT * FROM "__temp_new_records_abcd") AS "_subquery"',
         'CREATE TABLE IF NOT EXISTS "__temp_affected_partitions_abcd" ENGINE=MergeTree ORDER BY () AS SELECT DISTINCT "partition_id" FROM (SELECT "_partition_id" AS "partition_id" FROM "__temp_existing_records_abcd" WHERE "id" IN (SELECT DISTINCT "id" FROM "__temp_target_abcd") UNION DISTINCT SELECT "_partition_id" AS "partition_id" FROM "__temp_target_abcd") AS "_affected_partitions"',
         'INSERT INTO "__temp_target_abcd" SELECT "id", "ds" FROM "__temp_existing_records_abcd" WHERE NOT ("id" IN (SELECT DISTINCT "id" FROM "__temp_target_abcd")) AND "_partition_id" IN (SELECT "partition_id" FROM "__temp_affected_partitions_abcd")',
@@ -1372,7 +1402,7 @@ def test_insert_overwrite_by_condition_inc_by_partition(
     )
 
     assert to_sql_calls(adapter) == [
-        'CREATE TABLE "__temp_target_abcd" AS "__temp_existing_records_abcd"',
+        'CREATE TABLE IF NOT EXISTS "__temp_target_abcd" AS "__temp_existing_records_abcd"',
         'INSERT INTO "__temp_target_abcd" ("id", "ds") SELECT "id", "ds" FROM (SELECT * FROM "__temp_new_records_abcd") AS "_subquery"',
         """ALTER TABLE "__temp_existing_records_abcd" REPLACE PARTITION ID '1' FROM "__temp_target_abcd", REPLACE PARTITION ID '2' FROM "__temp_target_abcd", REPLACE PARTITION ID '4' FROM "__temp_target_abcd\"""",
         'DROP TABLE IF EXISTS "__temp_target_abcd"',
@@ -1793,7 +1823,7 @@ def test_virtual_catalog_stripped_from_insert_overwrite(
     )
 
     assert [call.args[0] for call in adapter.cursor.execute.call_args_list] == [
-        'CREATE TABLE "mydb"."__temp_target_abcd" AS "mydb"."target"',
+        'CREATE TABLE IF NOT EXISTS "mydb"."__temp_target_abcd" AS "mydb"."target"',
         'INSERT INTO "mydb"."__temp_target_abcd" ("id") SELECT "id" FROM '
         '(SELECT * FROM "mydb"."source") AS "_subquery"',
         'EXCHANGE TABLES "mydb"."target" AND "mydb"."__temp_target_abcd"',

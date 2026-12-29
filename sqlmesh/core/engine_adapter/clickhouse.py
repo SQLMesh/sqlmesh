@@ -686,8 +686,9 @@ class ClickhouseEngineAdapter(EngineAdapterWithIndexSupport, LogicalMergeMixin):
         source_table_sql = self._strip_virtual_catalog(source_table_name).sql(
             dialect=self.dialect, identify=True
         )
+        exists_sql = "IF NOT EXISTS " if exists else ""
         self.execute(
-            f"CREATE TABLE {target_table_sql}"
+            f"CREATE TABLE {exists_sql}{target_table_sql}"
             f"{self._on_cluster_sql(target_table_name)} AS {source_table_sql}"
         )
 
