@@ -97,3 +97,23 @@ def test_column_hashes():
         **seed.reader().column_hashes,
         "ds": "3396890652",
     }
+
+
+@pytest.mark.parametrize(
+    "before, after",
+    [
+        ("1.5e-12", "9.5e-12"),
+        ("1234.567890123411", "1234.567890123444"),
+        ("12345678901234567.5", "12345678901299999.5"),
+    ],
+)
+def test_column_hashes_long_floats(before: str, after: str):
+    def value_hash(value: str) -> str:
+        return Seed(content=f"key,value\n1,{value}\n2,\n").reader().column_hashes["value"]
+
+    assert value_hash(before) != value_hash(after)
+
+
+def test_column_hashes_rounded_floats_are_stable():
+    content = 'value\n0.1\n123456789.12\n""\n1234567.1234567891\n'
+    assert Seed(content=content).reader().column_hashes == {"value": "624076110"}
