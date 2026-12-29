@@ -74,6 +74,8 @@ class ContextDiff(PydanticModel):
     """New snapshots."""
     previous_plan_id: t.Optional[str]
     """Previous plan id."""
+    target_environment_snapshots: t.Optional[t.List[SnapshotTableInfo]] = None
+    """Target snapshots at diff time, even when the diff is based on another environment."""
     previously_promoted_snapshot_ids: t.Set[SnapshotId]
     """Snapshot IDs that were promoted by the previous plan."""
     previous_finalized_snapshots: t.Optional[t.List[SnapshotTableInfo]]
@@ -251,6 +253,13 @@ class ContextDiff(PydanticModel):
             snapshots=merged_snapshots,
             new_snapshots=new_snapshots,
             previous_plan_id=previous_plan_id,
+            target_environment_snapshots=(
+                existing_env.finalized_or_current_snapshots
+                if ensure_finalized_snapshots
+                else existing_env.snapshots
+            )
+            if existing_env and not existing_env.expired
+            else [],
             previously_promoted_snapshot_ids=previously_promoted_snapshot_ids,
             previous_finalized_snapshots=env.previous_finalized_snapshots if env else None,
             previous_requirements=env.requirements if env else {},
