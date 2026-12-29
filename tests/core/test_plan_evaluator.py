@@ -82,3 +82,124 @@ def test_builtin_evaluator_push(sushi_context: Context, make_snapshot):
     )
     assert sushi_context.engine_adapter.table_exists(new_model_snapshot.table_name())
     assert sushi_context.engine_adapter.table_exists(new_view_model_snapshot.table_name())
+
+
+def test_visit_audit_only_run_stage(make_snapshot, mocker: MockerFixture):
+    import typing as t
+
+    from sqlmesh.core.environment import Environment
+    from sqlmesh.core.plan.definition import EvaluatablePlan
+    from sqlmesh.core.snapshot import DeployabilityIndex, Snapshot
+    from sqlmesh.utils import CompletionStatus
+    from sqlmesh.utils.errors import PlanError
+
+    gp_model = SqlModel(name="db.gp", kind=FullKind(), query=parse_one("SELECT 1 AS id"))
+    parent_model = SqlModel(
+        name="db.parent", kind=FullKind(), query=parse_one("SELECT id FROM db.gp")
+    )
+    child_model = SqlModel(
+        name="db.child",
+        kind=FullKind(),
+        query=parse_one("SELECT id FROM db.parent"),
+        audits=[("not_null", {})],
+    )
+    sibling_model = SqlModel(name="db.sibling", kind=FullKind(), query=parse_one("SELECT 1 AS id"))
+
+    gp_snapshot = make_snapshot(gp_model)
+    gp_snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    gp_snapshot.add_interval("2024-01-01", "2024-01-02")
+
+    parent_snapshot = make_snapshot(parent_model, nodes={gp_model.fqn: gp_model})
+    parent_snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    parent_snapshot.add_interval("2024-01-01", "2024-01-02")
+
+    child_snapshot = make_snapshot(
+        child_model, nodes={gp_model.fqn: gp_model, parent_model.fqn: parent_model}
+    )
+    child_snapshot.categorize_as(SnapshotChangeCategory.METADATA)
+    child_snapshot.add_interval("2024-01-01", "2024-01-02")
+    child_snapshot.add_interval("2024-01-01", "2024-01-02", is_dev=True)
+
+    sibling_snapshot = make_snapshot(sibling_model)
+    sibling_snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    sibling_snapshot.add_interval("2024-01-01", "2024-01-02")
+
+    all_snapshots = {
+        gp_snapshot.name: gp_snapshot,
+        parent_snapshot.name: parent_snapshot,
+        child_snapshot.name: child_snapshot,
+        sibling_snapshot.name: sibling_snapshot,
+    }
+    deployability_index = DeployabilityIndex.create(list(all_snapshots.values()))
+    stage = plan_stages.AuditOnlyRunStage(
+        snapshots=[child_snapshot],
+        all_snapshots=all_snapshots,
+        deployability_index=deployability_index,
+    )
+
+    env = Environment(
+        name="dev",
+        snapshots=[s.table_info for s in all_snapshots.values()],
+        start_at="2024-01-01",
+        end_at="2024-01-02",
+        plan_id="test_plan",
+        previous_plan_id=None,
+    )
+    plan = EvaluatablePlan(
+        start="2024-01-01",
+        end="2024-01-02",
+        new_snapshots=[child_snapshot],
+        environment=env,
+        no_gaps=False,
+        skip_backfill=False,
+        empty_backfill=False,
+        restatements={},
+        restate_all_snapshots=False,
+        is_dev=True,
+        allow_destructive_models=set(),
+        allow_additive_models=set(),
+        forward_only=False,
+        end_bounded=True,
+        ensure_finalized_snapshots=False,
+        ignore_cron=True,
+        directly_modified_snapshots=[child_snapshot.snapshot_id],
+        indirectly_modified_snapshots={},
+        metadata_updated_snapshots=[],
+        removed_snapshots=[],
+        requires_backfill=False,
+        models_to_backfill=None,
+        execution_time="2024-01-02",
+        disabled_restatement_models=set(),
+        environment_statements=None,
+        user_provided_flags=None,
+    )
+
+    captured_snapshots: t.List[Snapshot] = []
+    mock_scheduler = mocker.Mock()
+    mock_scheduler.audit.return_value = CompletionStatus.SUCCESS
+
+    def _create_scheduler(snaps, _snapshot_evaluator):
+        captured_snapshots.extend(snaps)
+        return mock_scheduler
+
+    evaluator = BuiltInPlanEvaluator(
+        state_sync=mocker.Mock(),
+        snapshot_evaluator=mocker.Mock(),
+        create_scheduler=_create_scheduler,
+        default_catalog=None,
+    )
+
+    evaluator.visit_audit_only_run_stage(stage, plan)
+
+    # Only audited snapshot + upstream ancestors are passed (unrelated sibling excluded)
+    assert {s.name for s in captured_snapshots} == {
+        gp_snapshot.name,
+        parent_snapshot.name,
+        child_snapshot.name,
+    }
+    assert sibling_snapshot.name not in {s.name for s in captured_snapshots}
+
+    # Failure status raises PlanError
+    mock_scheduler.audit.return_value = CompletionStatus.FAILURE
+    with pytest.raises(PlanError):
+        evaluator.visit_audit_only_run_stage(stage, plan)
