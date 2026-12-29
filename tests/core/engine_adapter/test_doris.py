@@ -329,6 +329,14 @@ def test_comments(make_mocked_engine_adapter: t.Callable):
     ]
 
 
+def test_clear_table_comment(make_mocked_engine_adapter: t.Callable):
+    adapter = make_mocked_engine_adapter(DorisEngineAdapter)
+
+    adapter._create_table_comment("test_table", None)
+
+    assert to_sql_calls(adapter) == ["ALTER TABLE `test_table` MODIFY COMMENT ''"]
+
+
 def test_create_index_noop_and_rename_table(make_mocked_engine_adapter: t.Callable):
     adapter = make_mocked_engine_adapter(DorisEngineAdapter)
     adapter.create_index("db.t", "idx_a", ("a",))

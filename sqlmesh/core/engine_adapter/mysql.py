@@ -116,11 +116,11 @@ class MySQLEngineAdapter(
         ]
 
     def _build_create_comment_table_exp(
-        self, table: exp.Table, table_comment: str, table_kind: str
+        self, table: exp.Table, table_comment: t.Optional[str], table_kind: str
     ) -> exp.Comment | str:
         table_sql = table.sql(dialect=self.dialect, identify=True)
 
-        truncated_comment = self._truncate_table_comment(table_comment)
+        truncated_comment = self._truncate_table_comment(table_comment or "")
         comment_sql = exp.Literal.string(truncated_comment).sql(dialect=self.dialect)
 
         return f"ALTER TABLE {table_sql} COMMENT = {comment_sql}"
