@@ -12,6 +12,7 @@ from sqlmesh.core.execution_observation import (
     action,
     console_observer_scope,
     execution_context_factory,
+    update_execution,
 )
 from sqlmesh.core.environment import EnvironmentNamingInfo, execute_environment_statements
 from sqlmesh.core.macros import RuntimeStage
@@ -256,9 +257,11 @@ class Scheduler:
             **kwargs,
         )
 
+        last_altered_ts = now_timestamp()
         self.state_sync.add_interval(
-            snapshot, start, end, is_dev=not is_deployable, last_altered_ts=now_timestamp()
+            snapshot, start, end, is_dev=not is_deployable, last_altered_ts=last_altered_ts
         )
+        update_execution(last_altered_ts=last_altered_ts)
         return audit_results
 
     def run(
@@ -463,9 +466,18 @@ class Scheduler:
         Returns:
             A tuple of errors and skipped intervals.
         """
-        with console_observer_scope(self.console):
-            execution_time = execution_time or now_timestamp()
-
+        execution_time = execution_time or now_timestamp()
+        with (
+            console_observer_scope(self.console),
+            action(
+                "schedule",
+                "execute",
+                environment_naming_info=environment_naming_info,
+                audit_only=audit_only,
+                is_restatement=is_restatement,
+                execution_time=execution_time,
+            ),
+        ):
             selected_snapshots = [self.snapshots[sid] for sid in (selected_snapshot_ids or set())]
             if not selected_snapshots:
                 selected_snapshots = list(merged_intervals)
@@ -478,13 +490,15 @@ class Scheduler:
             selected_snapshot_ids_set = {s.snapshot_id for s in selected_snapshots}
             snapshot_dag = full_dag.subdag(*selected_snapshot_ids_set)
 
-            batched_intervals = self.batch_intervals(
-                merged_intervals,
-                deployability_index,
-                environment_naming_info,
-                dag=snapshot_dag,
-                is_restatement=is_restatement,
-            )
+            with action("schedule", "batch", merged_intervals=merged_intervals):
+                batched_intervals = self.batch_intervals(
+                    merged_intervals,
+                    deployability_index,
+                    environment_naming_info,
+                    dag=snapshot_dag,
+                    is_restatement=is_restatement,
+                )
+                update_execution(batched_intervals=batched_intervals)
             self.console.start_evaluation_progress(
                 batched_intervals,
                 environment_naming_info,
@@ -652,6 +666,7 @@ class Scheduler:
                         raise_on_error=False,
                         context_factory=execution_context_factory(),
                     )
+                    update_execution(errors=errors, skipped_intervals=skipped_intervals)
                     self.console.stop_evaluation_progress(success=not errors)
 
                     skipped_snapshots = {
@@ -1034,32 +1049,42 @@ class Scheduler:
             # Capture intervals before signal check for display
             intervals_to_check = merge_intervals(intervals)
 
-            signal_start_ts = time.perf_counter()
+            with action(
+                "signal",
+                "check",
+                snapshot=snapshot,
+                signal_name=signal_name,
+                signal_idx=signal_idx,
+                check_intervals=intervals_to_check,
+            ):
+                signal_start_ts = time.perf_counter()
 
-            try:
-                intervals = check_ready_intervals(
-                    signals.prepared_python_env[signal_name],
-                    intervals,
-                    context,
-                    python_env=signals.python_env,
-                    dialect=snapshot.model.dialect,
-                    path=snapshot.model._path,
-                    snapshot=snapshot,
-                    kwargs=kwargs,
-                )
-            except SQLMeshError as e:
-                raise SignalEvalError(
-                    f"{e} '{signal_name}' for '{snapshot.model.name}' at {snapshot.model._path}"
-                )
+                try:
+                    intervals = check_ready_intervals(
+                        signals.prepared_python_env[signal_name],
+                        intervals,
+                        context,
+                        python_env=signals.python_env,
+                        dialect=snapshot.model.dialect,
+                        path=snapshot.model._path,
+                        snapshot=snapshot,
+                        kwargs=kwargs,
+                    )
+                except SQLMeshError as e:
+                    raise SignalEvalError(
+                        f"{e} '{signal_name}' for '{snapshot.model.name}' at {snapshot.model._path}"
+                    )
 
-            duration = time.perf_counter() - signal_start_ts
+                duration = time.perf_counter() - signal_start_ts
+                ready_intervals = merge_intervals(intervals)
+                update_execution(ready_intervals=ready_intervals)
 
             self.console.update_signal_progress(
                 snapshot=snapshot,
                 signal_name=signal_name,
                 signal_idx=signal_idx,
                 total_signals=len(signals.signals_to_kwargs),
-                ready_intervals=merge_intervals(intervals),
+                ready_intervals=ready_intervals,
                 check_intervals=intervals_to_check,
                 duration=duration,
             )
