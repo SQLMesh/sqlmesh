@@ -6,6 +6,7 @@ import typing as t
 import unittest
 import uuid
 import logging
+import re
 import textwrap
 from humanize import metric, naturalsize
 from itertools import zip_longest
@@ -444,6 +445,15 @@ class Console(
         self, snapshot: Snapshot, audit_only: bool = False
     ) -> None:
         """Starts the snapshot evaluation progress."""
+
+    def start_snapshot_evaluation_batch(
+        self, snapshot: Snapshot, interval: Interval, batch_idx: int
+    ) -> None:
+        """Starts progress for a snapshot evaluation batch.
+
+        Consoles without per-batch output can inherit this default no-op implementation.
+        """
+        pass
 
     @abc.abstractmethod
     def update_snapshot_evaluation_progress(
@@ -1097,6 +1107,64 @@ class TerminalConsole(Console):
             self.environment_naming_info = environment_naming_info
             self.default_catalog = default_catalog
 
+    def _print_evaluation_row(
+        self,
+        snapshot: Snapshot,
+        interval: Interval,
+        batch_idx: int,
+        status: str,
+        audit_only: bool = False,
+        num_audits_passed: int = 0,
+        num_audits_failed: int = 0,
+        execution_stats: t.Optional[QueryExecutionStats] = None,
+        soft_wrap: t.Optional[bool] = None,
+    ) -> None:
+        """Print one evaluation row (Running or completion) to the live console.
+
+        Both start and completion rows share this formatter so their columns align.
+        """
+        if not (
+            self.evaluation_total_progress
+            and self.evaluation_model_progress
+            and self.evaluation_progress_live
+        ):
+            return
+
+        total_batches = self.evaluation_model_batch_sizes[snapshot]
+        batch_num = str(batch_idx + 1).rjust(len(str(total_batches)))
+        batch = f"[{batch_num}/{total_batches}]".ljust(self.evaluation_column_widths["batch"])
+
+        display_name = snapshot.display_name(
+            self.environment_naming_info,
+            self.default_catalog if self.verbosity < Verbosity.VERY_VERBOSE else None,
+            dialect=self.dialect,
+        ).ljust(self.evaluation_column_widths["name"])
+
+        annotation = _create_evaluation_model_annotation(
+            snapshot,
+            _format_evaluation_model_interval(snapshot, interval),
+            execution_stats,
+        )
+        audits_str = ""
+        if num_audits_passed:
+            audits_str += f" {self.AUDIT_PASS_MARK}{num_audits_passed}"
+        if num_audits_failed:
+            audits_str += f" {self.AUDIT_FAIL_MARK}{num_audits_failed}"
+        audits_str = f", audits{audits_str}" if audits_str else ""
+        annotation_len = self.evaluation_column_widths["annotation"]
+        # don't adjust the annotation_len if we're using AUDIT_PADDING
+        annotation = f"\\[{annotation + audits_str}]".ljust(
+            annotation_len - 1 if num_audits_failed and self.AUDIT_PADDING == 0 else annotation_len
+        )
+
+        status_col = status.ljust(self.evaluation_column_widths["duration"])
+
+        msg = (
+            f"{f'{batch} ' if not audit_only else ''}{display_name}   {annotation}   {status_col}"
+        ).replace(self.AUDIT_PASS_MARK, self.GREEN_AUDIT_PASS_MARK)
+
+        self.evaluation_progress_live.console.print(msg, soft_wrap=soft_wrap)
+
     def start_snapshot_evaluation_progress(
         self, snapshot: Snapshot, audit_only: bool = False
     ) -> None:
@@ -1111,6 +1179,16 @@ class TerminalConsole(Console):
                 view_name=display_name,
                 total=self.evaluation_model_batch_sizes[snapshot],
             )
+
+    def start_snapshot_evaluation_batch(
+        self, snapshot: Snapshot, interval: Interval, batch_idx: int
+    ) -> None:
+        """Print a durable running row when no live progress bars are shown.
+
+        Rich draws live progress bars in terminals and in Jupyter, so the row is skipped there.
+        """
+        if not (self.console.is_terminal or self.console.is_jupyter):
+            self._print_evaluation_row(snapshot, interval, batch_idx, "Running", soft_wrap=True)
 
     def update_snapshot_evaluation_progress(
         self,
@@ -1131,42 +1209,21 @@ class TerminalConsole(Console):
             and self.evaluation_progress_live
         ):
             total_batches = self.evaluation_model_batch_sizes[snapshot]
-            batch_num = str(batch_idx + 1).rjust(len(str(total_batches)))
-            batch = f"[{batch_num}/{total_batches}]".ljust(self.evaluation_column_widths["batch"])
 
-            if duration_ms:
-                display_name = snapshot.display_name(
-                    self.environment_naming_info,
-                    self.default_catalog if self.verbosity < Verbosity.VERY_VERBOSE else None,
-                    dialect=self.dialect,
-                ).ljust(self.evaluation_column_widths["name"])
-
-                annotation = _create_evaluation_model_annotation(
-                    snapshot, _format_evaluation_model_interval(snapshot, interval), execution_stats
+            if duration_ms is not None:
+                duration = f"{(duration_ms / 1000.0):.2f}s"
+                self._print_evaluation_row(
+                    snapshot,
+                    interval,
+                    batch_idx,
+                    duration,
+                    audit_only=audit_only,
+                    num_audits_passed=num_audits_passed,
+                    num_audits_failed=num_audits_failed,
+                    execution_stats=execution_stats,
                 )
-                audits_str = ""
-                if num_audits_passed:
-                    audits_str += f" {self.AUDIT_PASS_MARK}{num_audits_passed}"
-                if num_audits_failed:
-                    audits_str += f" {self.AUDIT_FAIL_MARK}{num_audits_failed}"
-                audits_str = f", audits{audits_str}" if audits_str else ""
-                annotation_len = self.evaluation_column_widths["annotation"]
-                # don't adjust the annotation_len if we're using AUDIT_PADDING
-                annotation = f"\\[{annotation + audits_str}]".ljust(
-                    annotation_len - 1
-                    if num_audits_failed and self.AUDIT_PADDING == 0
-                    else annotation_len
-                )
-
-                duration = f"{(duration_ms / 1000.0):.2f}s".ljust(
-                    self.evaluation_column_widths["duration"]
-                )
-
-                msg = f"{f'{batch} ' if not audit_only else ''}{display_name}   {annotation}   {duration}".replace(
-                    self.AUDIT_PASS_MARK, self.GREEN_AUDIT_PASS_MARK
-                )
-
-                self.evaluation_progress_live.console.print(msg)
+            elif not audit_only:
+                self._print_evaluation_row(snapshot, interval, batch_idx, "Failed", soft_wrap=True)
 
             self.evaluation_total_progress.update(
                 self.evaluation_total_task or TaskID(0), refresh=True, advance=1
@@ -1174,10 +1231,7 @@ class TerminalConsole(Console):
 
             model_task_id = self.evaluation_model_tasks[snapshot.name]
             self.evaluation_model_progress.update(model_task_id, refresh=True, advance=1)
-            if (
-                self.evaluation_model_progress._tasks[model_task_id].completed >= total_batches
-                or audit_only
-            ):
+            if self.evaluation_model_progress._tasks[model_task_id].completed >= total_batches:
                 self.evaluation_model_progress.remove_task(model_task_id)
 
     def stop_evaluation_progress(self, success: bool = True) -> None:
@@ -3368,10 +3422,13 @@ class MarkdownConsole(CaptureTerminalConsole):
 
         if context_diff.has_environment_statements_changes and not no_diff:
             self._print("\nEnvironment statements:\n")
-            for _, diff in context_diff.environment_statements_diff(
+            for language, diff in context_diff.environment_statements_diff(
                 include_python_env=not context_diff.is_new_environment
             ):
-                self._print(diff)
+                if language == "sql":
+                    self._print_diff(diff)
+                else:
+                    self._print(diff)
 
     def show_model_difference_summary(
         self,
@@ -3488,12 +3545,8 @@ class MarkdownConsole(CaptureTerminalConsole):
                     diff_text = context_diff.text_diff(snapshot.name)
                     # sometimes there is no text_diff, like on a seed model where the data has been updated
                     if diff_text:
-                        diff_text = f"\n```diff\n{diff_text}\n```"
                         # these are part of a Markdown list, so indent them by 2 spaces to relate them to the current list item
-                        diff_text_indented = "\n".join(
-                            [f"  {line}" for line in diff_text.splitlines()]
-                        )
-                        self._print(diff_text_indented)
+                        self._print_diff(diff_text, indent="  ")
                     else:
                         if indirectly_modified_children:
                             self._print("\n")
@@ -3587,7 +3640,7 @@ class MarkdownConsole(CaptureTerminalConsole):
             else:
                 continue
 
-            self._print(f"```diff\n{context_diff.text_diff(snapshot.name)}\n```\n")
+            self._print_diff(context_diff.text_diff(snapshot.name))
             self._print("```\n")
             self._print(tree)
             self._print("\n```")
@@ -3710,6 +3763,15 @@ class MarkdownConsole(CaptureTerminalConsole):
         with self.console.capture() as capture:
             self.console.print(value, **kwargs)
         self._captured_outputs.append(capture.get())
+
+    def _print_diff(self, diff: str, indent: str = "") -> None:
+        longest_backticks = max((len(run) for run in re.findall(r"`+", diff)), default=0)
+        fence = "`" * max(3, longest_backticks + 1)
+        indented_diff = diff.replace("\n", f"\n{indent}")
+        block = f"{indent}\n{indent}{fence}diff\n{indent}{indented_diff}\n{indent}{fence}\n"
+        # Capture the Markdown source, since even literal Rich output expands tabs.
+        self._captured_outputs.append(block)
+        self.console.print(block, markup=False, emoji=False, soft_wrap=True, end="")
 
 
 class DatabricksMagicConsole(CaptureTerminalConsole):
@@ -3938,6 +4000,13 @@ class DebuggerTerminalConsole(TerminalConsole):
         self, snapshot: Snapshot, audit_only: bool = False
     ) -> None:
         self._write(f"{'Evaluating' if not audit_only else 'Auditing'} {snapshot.name}")
+
+    def start_snapshot_evaluation_batch(
+        self, snapshot: Snapshot, interval: Interval, batch_idx: int
+    ) -> None:
+        # The debugger console already logs the model start above and intentionally has no
+        # TerminalConsole progress state because it doesn't call TerminalConsole.__init__.
+        pass
 
     def update_snapshot_evaluation_progress(
         self,

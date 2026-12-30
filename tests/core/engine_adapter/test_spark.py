@@ -676,6 +676,7 @@ def test_scd_type_2_by_time(
 ), `joined` AS (
   SELECT
     `source`.`_exists` AS `_exists`,
+    `latest`.`_exists` AS `t__exists`,
     `latest`.`id` AS `t_id`,
     `latest`.`name` AS `t_name`,
     `latest`.`price` AS `t_price`,
@@ -692,6 +693,7 @@ def test_scd_type_2_by_time(
   UNION ALL
   SELECT
     `source`.`_exists` AS `_exists`,
+    `latest`.`_exists` AS `t__exists`,
     `latest`.`id` AS `t_id`,
     `latest`.`name` AS `t_name`,
     `latest`.`price` AS `t_price`,
@@ -709,10 +711,26 @@ def test_scd_type_2_by_time(
     `latest`.`_exists` IS NULL
 ), `updated_rows` AS (
   SELECT
-    COALESCE(`joined`.`t_id`, `joined`.`id`) AS `id`,
-    COALESCE(`joined`.`t_name`, `joined`.`name`) AS `name`,
-    COALESCE(`joined`.`t_price`, `joined`.`price`) AS `price`,
-    COALESCE(`joined`.`t_test_updated_at`, `joined`.`test_updated_at`) AS `test_updated_at`,
+    CASE
+      WHEN NOT `joined`.`t__exists` IS NULL
+      THEN `joined`.`t_id`
+      ELSE `joined`.`id`
+    END AS `id`,
+    CASE
+      WHEN NOT `joined`.`t__exists` IS NULL
+      THEN `joined`.`t_name`
+      ELSE `joined`.`name`
+    END AS `name`,
+    CASE
+      WHEN NOT `joined`.`t__exists` IS NULL
+      THEN `joined`.`t_price`
+      ELSE `joined`.`price`
+    END AS `price`,
+    CASE
+      WHEN NOT `joined`.`t__exists` IS NULL
+      THEN `joined`.`t_test_updated_at`
+      ELSE `joined`.`test_updated_at`
+    END AS `test_updated_at`,
     CASE
       WHEN `t_test_valid_from` IS NULL AND NOT `latest_deleted`.`_exists` IS NULL
       THEN CASE
@@ -826,6 +844,21 @@ def test_wap_publish(make_mocked_engine_adapter: t.Callable, mocker: MockerFixtu
             ),
             call(f"ALTER TABLE spark_catalog.{table_name} DROP BRANCH wap_{wap_id}"),
         ]
+    )
+
+
+def test_wap_discard(make_mocked_engine_adapter: t.Callable):
+    adapter = make_mocked_engine_adapter(SparkEngineAdapter)
+    adapter.connection.get_current_catalog.return_value = "spark_catalog"
+    adapter.spark.catalog.currentDatabase.return_value = "default"
+
+    table_name = "test_db.test_table"
+    wap_id = "test_wap_id"
+
+    adapter.wap_discard(table_name, wap_id)
+
+    adapter.cursor.execute.assert_called_once_with(
+        f"ALTER TABLE spark_catalog.{table_name} DROP BRANCH wap_{wap_id}"
     )
 
 

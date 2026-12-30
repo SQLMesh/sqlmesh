@@ -46,6 +46,19 @@ LOCAL_ONLY_COMMANDS = ("format",)
 OPTIONAL_LOCAL_COMMANDS = ("lint", "test")
 
 
+def _is_restate_arg(arg: str) -> bool:
+    """Whether ``arg`` is a ``--restate-model`` / ``-r`` option token.
+
+    Covers the four spellings Click accepts: ``--restate-model VALUE``,
+    ``--restate-model=VALUE``, ``-r VALUE`` and ``-rVALUE``.
+    """
+    if arg == "--restate-model" or arg.startswith("--restate-model="):
+        return True
+    if arg == "-r" or (arg.startswith("-r") and not arg.startswith("--")):
+        return True
+    return False
+
+
 class _SQLMeshGroup(click.Group):
     def parse_args(self, ctx: click.Context, args: t.List[str]) -> t.List[str]:
         rest = super().parse_args(ctx, args)
@@ -147,9 +160,17 @@ def cli(
         if ctx.invoked_subcommand in SKIP_LOAD_COMMANDS:
             load = False
 
-    # Unlike the other commands above, lint can scope its own load for multi-project contexts.
-    if ctx.invoked_subcommand == "lint":
+    # These commands can scope their own load for multi-project contexts.
+    if ctx.invoked_subcommand in ("lint", "render"):
         load = False
+
+    # `plan --restate-model` operates entirely against state, so a project with no
+    # local model definitions should still be allowed to run (parity with `run`).
+    # Local loading itself stays on so that backfill expansion, unit tests, and the
+    # linter continue to work when model files are present.
+    restating = ctx.invoked_subcommand == "plan" and any(
+        _is_restate_arg(arg) for arg in ctx.meta["subcommand_args"]
+    )
 
     configs = load_configs(config, Context.CONFIG_TYPE, paths, dotenv_path=dotenv)
     log_limit = list(configs.values())[0].log_limit
@@ -169,7 +190,7 @@ def cli(
             logger.exception("Failed to initialize SQLMesh context")
         raise
 
-    if load and not context.models:
+    if load and not context.models and not restating:
         raise click.ClickException(
             f"`{paths}` doesn't seem to have any models... cd into the proper directory or specify the path(s) with -p."
         )
@@ -290,6 +311,12 @@ Need help?
     help="The SQL dialect to render the query as.",
 )
 @click.option("--no-format", is_flag=True, help="Disable fancy formatting of the query.")
+@click.option(
+    "--use-project-index",
+    is_flag=True,
+    default=None,
+    help="Use the persistent project index to load and render only the target model and its upstream dependencies. Can also be enabled with render.use_project_index.",
+)
 @opt.format_options
 @click.pass_context
 @error_handler
@@ -303,19 +330,20 @@ def render(
     expand: t.Optional[t.Union[bool, t.Iterable[str]]] = None,
     dialect: t.Optional[str] = None,
     no_format: bool = False,
+    use_project_index: t.Optional[bool] = None,
     **format_kwargs: t.Any,
 ) -> None:
     """Render a model's query, optionally expanding referenced models."""
-    model = ctx.obj.get_model(model, raise_if_missing=True)
-
     rendered = ctx.obj.render(
         model,
         start=start,
         end=end,
         execution_time=execution_time,
         expand=expand,
+        use_project_index=use_project_index,
     )
 
+    model = ctx.obj.get_model(model, raise_if_missing=True)
     format_config = ctx.obj.config_for_node(model).format
     format_kwargs = {
         **format_config.generator_options,
@@ -1242,17 +1270,18 @@ def environments(obj: Context) -> None:
 
 
 @cli.command("lint")
+@click.argument("paths", nargs=-1)
 @click.option(
     "--models",
     "--model",
     multiple=True,
-    help="A model to lint. Multiple models can be linted. If no models are specified, every model will be linted.",
+    help="A model to lint. Multiple models can be linted. If no models or paths are specified, every model will be linted.",
 )
 @click.option(
     "--use-project-index",
     is_flag=True,
     default=None,
-    help="Use the persistent project index. With --model, only the selected models and their upstream dependencies are loaded, resolved, and validated, so errors in unrelated models are not reported. Without --model, every model is still loaded and linted. Can also be enabled with linter.use_project_index.",
+    help="Use the persistent project index. With --model or model file paths, only the selected models and their upstream dependencies are loaded, resolved, and validated, so errors in unrelated models are not reported. Without a selection, every model is still loaded and linted. Can also be enabled with linter.use_project_index.",
 )
 @click.option(
     "--local",
@@ -1265,13 +1294,18 @@ def environments(obj: Context) -> None:
 @cli_analytics
 def lint(
     obj: Context,
+    paths: t.Tuple[str, ...],
     models: t.Iterator[str],
     use_project_index: t.Optional[bool],
 ) -> None:
-    """Run the linter for the target model(s)."""
+    """Run the linter for the target model(s).
+
+    Models can be selected by name with --model, by model file path, or by both.
+    """
     obj.lint_models(
         models,
         use_project_index=use_project_index,
+        paths=paths,
     )
 
     if not obj.models:
