@@ -126,6 +126,9 @@ observed operation and can be absent when work exits early or fails.
 | `query` | `execute` | `engine` dialect string |
 
 `native_run_id` is the run ID that SQLMesh puts in its SQL correlation comments.
+`is_restatement` is true for the backfill of a plan that restates models, and is
+the value that signals receive. It stays false for auto restatements and for
+restatements passed directly to `Scheduler.run`.
 `last_altered_ts` is the value that SQLMesh records with the interval. It is
 absent for `audit_only` and when evaluation or a blocking audit fails.
 `definition_index` is the zero-based position of the audit on the snapshot, which
@@ -169,23 +172,27 @@ State database reads and writes made inside a plan or run also produce `query`
 events when they go through an engine adapter.
 
 SQL logging retains its existing behavior, including VALUES redaction for
-non-query expressions. For `query` events, the callback receives no SQL text,
-adapter objects, or warehouse query IDs. The `start` callback runs before SQL
-logging. Consumers can use that ordering to associate existing log entries with
-the invocation.
+non-query expressions. The facts of `query` events contain no SQL text, adapter
+objects, or warehouse query IDs. The `error` argument is the original exception,
+and some drivers include the failed statement and its literal values in the
+message, so treat errors as potentially sensitive before logging or storing them.
+The `start` callback runs before SQL logging. Consumers can use that ordering to
+associate existing log entries with the invocation.
 
 ### Plans, runs, and errors
 
 A plan evaluation reports `plan/evaluate`, which contains building the plan
 stages and every `stage` event. `Context.run` reports one `run/execute` for each
-attempt. When the target environment changes during an attempt, that attempt
-finishes with `CircuitBreakerError` and any next attempt is a new event with the
-same `native_run_id`. A run with nothing due has no `schedule` events.
+attempt. SQLMesh checks for changes to the target environment before each
+scheduled node. When a check finds one, that attempt finishes with
+`CircuitBreakerError` and any next attempt is a new event with the same
+`native_run_id`. A run with nothing due has no `schedule` events.
 
 The `error` argument of a `finish` callback is the exception that left the
 observed work. Failed models do not raise out of the scheduler, so a run with
-failed models finishes with `error=None` and a failure `completion_status`. The
-`errors` and `skipped_intervals` facts of `schedule/execute` report them.
+failed models finishes with `error=None` and a failure `completion_status`,
+unless later work such as an `after_all` statement raises. The `errors` and
+`skipped_intervals` facts of `schedule/execute` report them in both cases.
 
 The usual nesting, outermost first, is:
 
@@ -202,9 +209,9 @@ publication, and recording the interval, so it can succeed while its
 
 ### SQL expressions
 
-`query` events carry no SQL text. `materialize` and `audit` events carry the
-model's or audit's SQL expression as a SQLGlot object. It can contain literal
-values, so consumers decide whether to store it.
+The facts of `query` events contain no SQL text. `materialize` and `audit` events
+carry the model's or audit's SQL expression as a SQLGlot object. It can contain
+literal values, so consumers decide whether to store it.
 
 The `materialize` `query` is the SQL expression that SQLMesh hands to the
 materialization strategy, not the final statement that the engine receives. The
