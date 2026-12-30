@@ -1970,3 +1970,80 @@ def test_restatement_plan_outside_parent_date_range(init_and_plan_context: t.Cal
     ]
 
     context.apply(plan)
+
+
+def _write_full_model(models_dir: Path, name: str, query: str) -> None:
+    (models_dir / f"{name}.sql").write_text(f"MODEL (name test.{name}, kind FULL);\n{query};\n")
+
+
+def _restatement_context_with_deployed_a_and_b(tmp_path: Path) -> t.Tuple[Context, Path]:
+    """Deploys `a`, `b` (reads `a`) and an unrelated `other` to prod."""
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    _write_full_model(models_dir, "a", "SELECT 1 AS x")
+    _write_full_model(models_dir, "b", "SELECT x FROM test.a")
+    _write_full_model(models_dir, "other", "SELECT 1 AS x")
+
+    config = Config(model_defaults=ModelDefaultsConfig(dialect="duckdb"))
+    context = Context(paths=tmp_path, config=config)
+    context.plan(auto_apply=True, no_prompts=True)
+    return context, models_dir
+
+
+@pytest.mark.parametrize(
+    "selection, expected",
+    [
+        ("+test.a", {'"memory"."test"."a"', '"memory"."test"."b"'}),
+        ("test.other+", {'"memory"."test"."other"'}),
+    ],
+)
+def test_restatement_selection_ignores_local_dependency_cycle(
+    tmp_path: Path, selection: str, expected: t.Set[str]
+):
+    """
+    Locally deleting `b` and making `a` read `b` is cyclic only when local and deployed
+    definitions are merged. Restatement selection must use the deployed graph, so it neither
+    crashes on `+a` nor on a downstream selection of an unrelated model.
+    """
+    context, models_dir = _restatement_context_with_deployed_a_and_b(tmp_path)
+
+    (models_dir / "b.sql").unlink()
+    _write_full_model(models_dir, "a", "SELECT x FROM test.b")
+    context.load()
+
+    plan = context.plan_builder(restate_models=[selection]).build()
+
+    restated = {snapshot_id.name for snapshot_id in plan.restatements}
+    assert restated == expected
+
+
+def test_restatement_downstream_selection_excludes_undeployed_local_model(tmp_path: Path):
+    """
+    A new local model that reads a deployed model is not in the target environment, so a
+    downstream restatement selection (`b+`) must not select it or fail with "Model does not exist".
+    """
+    context, models_dir = _restatement_context_with_deployed_a_and_b(tmp_path)
+
+    _write_full_model(models_dir, "c", "SELECT x FROM test.b")
+    context.load()
+
+    plan = context.plan_builder(restate_models=["test.b+"]).build()
+
+    restated = {snapshot_id.name for snapshot_id in plan.restatements}
+    assert restated == {'"memory"."test"."b"'}
+
+
+def test_restatement_upstream_selection_follows_deployed_parent(tmp_path: Path):
+    """
+    Locally `b` no longer reads `a`, but the deployed `b` does. Restating `+b` must still select
+    the deployed parent `a`; the downstream restatement cascade never adds parents.
+    """
+    context, models_dir = _restatement_context_with_deployed_a_and_b(tmp_path)
+
+    _write_full_model(models_dir, "b", "SELECT 1 AS x")
+    context.load()
+
+    plan = context.plan_builder(restate_models=["+test.b"]).build()
+
+    restated = {snapshot_id.name for snapshot_id in plan.restatements}
+    assert restated == {'"memory"."test"."a"', '"memory"."test"."b"'}

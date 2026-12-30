@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from base64 import b64encode
 
+import pytest
+from jinja2 import UndefinedError
+
 from sqlmesh.utils import AttributeDict, yaml
 from sqlmesh.utils.jinja import (
     ENVIRONMENT,
@@ -10,6 +13,7 @@ from sqlmesh.utils.jinja import (
     MacroReference,
     MacroReturnVal,
     call_name,
+    extract_error_details,
     nodes,
 )
 
@@ -88,6 +92,24 @@ def test_macro_registry_render_private_macros():
 
     rendered = registry.build_environment().from_string("{{ package_a.macro_a_b() }}").render()
     assert rendered == "macro_a_a"
+
+
+def test_macro_registry_render_private_macro_calling_other_functions():
+    package_a = """
+{% macro macro_a_a(value) %}a{{ value }}{% endmacro %}
+
+{% macro _macro_a_b() %}{{ macro_a_a(1) }}-{{ range(3) | join(',') }}{% endmacro %}
+
+{% macro macro_a_c() %}{{ package_a._macro_a_b() }}{% endmacro %}
+"""
+
+    extractor = MacroExtractor()
+    registry = JinjaMacroRegistry()
+
+    registry.add_macros(extractor.extract(package_a), package="package_a")
+
+    rendered = registry.build_environment().from_string("{{ package_a.macro_a_c() }}").render()
+    assert rendered == "a1-0,1,2"
 
 
 def test_macro_registry_render_different_vars():
@@ -194,6 +216,62 @@ def test_macro_return():
         .render()
     )
     assert rendered == "[1, 2, 3]"
+
+
+def test_macro_return_recursive():
+    macros = """
+{% macro flatten(items) %}
+  {% set result = [] %}
+  {% for item in items %}
+    {% if item is iterable and item is not string %}
+      {% do result.extend(flatten(item)) %}
+    {% else %}
+      {% do result.append(item) %}
+    {% endif %}
+  {% endfor %}
+  {{ macro_return(result) }}
+{% endmacro %}
+"""
+
+    def macro_return(val):
+        raise MacroReturnVal(val)
+
+    extractor = MacroExtractor()
+    registry = JinjaMacroRegistry()
+
+    registry.add_macros(extractor.extract(macros))
+
+    rendered = (
+        registry.build_environment(macro_return=macro_return)
+        .from_string("{{ flatten([1, [2, 3], 4, [5, [6]]]) }}")
+        .render()
+    )
+    assert rendered == "[1, 2, 3, 4, 5, 6]"
+
+
+def test_macro_error_uses_macro_name():
+    registry = JinjaMacroRegistry()
+    registry.add_macros(MacroExtractor().extract("{% macro foo(a) %}{{ a }}{% endmacro %}"))
+
+    with pytest.raises(TypeError, match="macro 'foo' takes not more than 1 argument"):
+        registry.build_environment().from_string("{{ foo(1, 2) }}").render()
+
+
+def test_extract_error_details_private_macro():
+    package_a = "{% macro _macro_a() %}{{ undefined_macro() }}{% endmacro %}"
+
+    registry = JinjaMacroRegistry()
+    registry.add_macros(MacroExtractor().extract(package_a), package="package_a")
+
+    # extract_error_details reads the traceback of the exception being handled
+    try:
+        registry.build_environment().from_string("{{ package_a._macro_a() }}").render()
+    except UndefinedError as ex:
+        details = extract_error_details(ex)
+    else:
+        pytest.fail("Expected UndefinedError")
+
+    assert "in macro: '_macro_a'" in details
 
 
 def test_global_objs():
@@ -353,3 +431,41 @@ def test_builtin_b64decode_with_env_var(monkeypatch):
 
     config = yaml.load("password: \"{{ env_var('SNOWFLAKE_PW_B64') | b64decode }}\"")
     assert config == {"password": "super-secret-pw"}
+
+
+def test_macro_registry_data_hash_values_with_non_json_vars():
+    from datetime import date, datetime, timezone
+
+    macros = MacroExtractor().extract("{% macro m() %}1{% endmacro %}")
+
+    # dbt loads an unquoted YAML date such as `cutoff: 2024-01-02` as a `date` object.
+    registry = JinjaMacroRegistry(global_objs={"vars": {"cutoff": date(2024, 1, 2)}})
+    registry.add_macros(macros)
+    assert registry.data_hash_values[-1] == '{"vars": {"cutoff": "2024-01-02"}}'
+
+    # Saving a snapshot to state stores the date as a string. The hash must not change when the
+    # registry is loaded back, because migrations recompute fingerprints from stored snapshots.
+    reloaded = JinjaMacroRegistry.parse_raw(registry.json())
+    assert reloaded.global_objs["vars"]["cutoff"] == "2024-01-02"
+    assert reloaded.data_hash_values == registry.data_hash_values
+
+    # Datetimes are written by pydantic in ISO form (`T` separator, `Z` for UTC), which differs
+    # from `str()`, so they must hash to that same text.
+    for value, stored in [
+        (datetime(2024, 1, 2, 3, 4, 5), "2024-01-02T03:04:05"),
+        (datetime(2024, 1, 2, 3, 4, 5, tzinfo=timezone.utc), "2024-01-02T03:04:05Z"),
+    ]:
+        registry = JinjaMacroRegistry(global_objs={"vars": {"cutoff": value}})
+        registry.add_macros(macros)
+        reloaded = JinjaMacroRegistry.parse_raw(registry.json())
+        assert reloaded.global_objs["vars"]["cutoff"] == stored
+        assert reloaded.data_hash_values == registry.data_hash_values
+
+    # JSON-serializable globals produce the same values as before.
+    plain = JinjaMacroRegistry(global_objs={"vars": {"cutoff": "2024-01-02", "limit": 10}})
+    plain.add_macros(macros)
+    assert plain.data_hash_values == [
+        "m",
+        "{% macro m() %}1{% endmacro %}",
+        '{"vars": {"cutoff": "2024-01-02", "limit": 10}}',
+    ]

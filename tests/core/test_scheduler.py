@@ -1213,3 +1213,309 @@ def test_dag_upstream_dependency_caching_with_complex_diamond(mocker: MockerFixt
         expected_g_node: {expected_a_node},
         expected_h_node: {expected_a_node},
     }
+
+
+def test_snapshot_evaluation_progress_start_hooks(mocker: MockerFixture, make_snapshot) -> None:
+    """The model and batch progress hooks run before evaluate()."""
+    model = SqlModel(
+        name="test.hourly_model",
+        kind=IncrementalByTimeRangeKind(time_column=TimeColumn(column="ds")),
+        cron="@hourly",
+        query=parse_one("SELECT ds FROM tbl"),
+    )
+    snapshot = make_snapshot(model)
+    snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    mock_console = mocker.MagicMock()
+    mock_evaluator = mocker.MagicMock()
+    mock_evaluator.get_snapshots_to_create.return_value = []
+    mock_evaluator.adapter = mocker.MagicMock()
+
+    call_order: t.List[str] = []
+
+    def record_start(snapshot_arg: t.Any, **kwargs: t.Any) -> None:
+        call_order.append("start")
+
+    mock_console.start_snapshot_evaluation_progress.side_effect = record_start
+
+    def record_batch_start(snapshot_arg: t.Any, interval_arg: t.Any, batch_idx_arg: int) -> None:
+        call_order.append("batch_start")
+
+    mock_console.start_snapshot_evaluation_batch.side_effect = record_batch_start
+
+    interval = (to_timestamp("2026-07-17 13:00:00"), to_timestamp("2026-07-17 14:00:00"))
+
+    scheduler = Scheduler(
+        snapshots=[snapshot],
+        snapshot_evaluator=mock_evaluator,
+        state_sync=mocker.MagicMock(),
+        default_catalog=None,
+        console=mock_console,
+    )
+
+    def mock_evaluate(snapshot: t.Any, **kwargs: t.Any) -> t.List:
+        call_order.append("evaluate")
+        return []
+
+    mocker.patch.object(scheduler, "evaluate", side_effect=mock_evaluate)
+
+    merged_intervals = {snapshot: [interval]}
+    deployability_index = DeployabilityIndex.create([snapshot])
+
+    errors, skipped_intervals = scheduler.run_merged_intervals(
+        merged_intervals=merged_intervals,
+        deployability_index=deployability_index,
+        environment_naming_info=EnvironmentNamingInfo(),
+    )
+
+    assert not errors
+    assert not skipped_intervals
+
+    mock_console.start_snapshot_evaluation_progress.assert_called_once_with(
+        snapshot, audit_only=False
+    )
+
+    # The new optional hook receives the exact interval and zero-based batch index.
+    mock_console.start_snapshot_evaluation_batch.assert_called_once_with(
+        snapshot,
+        interval,
+        0,
+    )
+
+    # Both start hooks must run before evaluate.
+    assert call_order == ["start", "batch_start", "evaluate"], (
+        f"Unexpected call order: {call_order}"
+    )
+
+    # completion update runs after evaluation
+    mock_console.update_snapshot_evaluation_progress.assert_called_once()
+    assert mock_console.update_snapshot_evaluation_progress.call_args.kwargs["audit_only"] is False
+
+
+def test_snapshot_evaluation_progress_audit_only(mocker: MockerFixture, make_snapshot) -> None:
+    """Audit-only runs preserve audit semantics and never emit a running batch row."""
+    model = SqlModel(
+        name="test.audit_model",
+        kind=IncrementalByTimeRangeKind(time_column=TimeColumn(column="ds")),
+        cron="@hourly",
+        query=parse_one("SELECT ds FROM tbl"),
+    )
+    snapshot = make_snapshot(model)
+    snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    interval = (to_timestamp("2026-07-17 13:00:00"), to_timestamp("2026-07-17 14:00:00"))
+
+    console = mocker.MagicMock()
+    evaluator = mocker.MagicMock()
+    evaluator.get_snapshots_to_create.return_value = []
+    scheduler = Scheduler(
+        snapshots=[snapshot],
+        snapshot_evaluator=evaluator,
+        state_sync=mocker.MagicMock(),
+        default_catalog=None,
+        console=console,
+    )
+    mocker.patch.object(scheduler, "_audit_snapshot", return_value=[])
+
+    errors, skipped_intervals = scheduler.run_merged_intervals(
+        merged_intervals={snapshot: [interval]},
+        deployability_index=DeployabilityIndex.create([snapshot]),
+        environment_naming_info=EnvironmentNamingInfo(),
+        audit_only=True,
+    )
+
+    assert not errors
+    assert not skipped_intervals
+    console.start_snapshot_evaluation_progress.assert_called_once_with(snapshot, audit_only=True)
+    console.start_snapshot_evaluation_batch.assert_not_called()
+    console.update_snapshot_evaluation_progress.assert_called_once()
+    assert console.update_snapshot_evaluation_progress.call_args.kwargs["audit_only"] is True
+
+
+def test_snapshot_evaluation_failure_reports_no_duration(
+    mocker: MockerFixture, make_snapshot
+) -> None:
+    """Evaluation failures reach the console with no duration so it can print Failed."""
+    model = SqlModel(
+        name="test.failed_model",
+        kind=IncrementalByTimeRangeKind(time_column=TimeColumn(column="ds")),
+        cron="@hourly",
+        query=parse_one("SELECT ds FROM tbl"),
+    )
+    snapshot = make_snapshot(model)
+    snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    interval = (to_timestamp("2026-07-17 13:00:00"), to_timestamp("2026-07-17 14:00:00"))
+
+    console = mocker.MagicMock()
+    evaluator = mocker.MagicMock()
+    evaluator.get_snapshots_to_create.return_value = []
+    scheduler = Scheduler(
+        snapshots=[snapshot],
+        snapshot_evaluator=evaluator,
+        state_sync=mocker.MagicMock(),
+        default_catalog=None,
+        console=console,
+    )
+    mocker.patch.object(scheduler, "evaluate", side_effect=RuntimeError("evaluation failed"))
+
+    errors, _ = scheduler.run_merged_intervals(
+        merged_intervals={snapshot: [interval]},
+        deployability_index=DeployabilityIndex.create([snapshot]),
+        environment_naming_info=EnvironmentNamingInfo(),
+    )
+
+    assert len(errors) == 1
+    update_args = console.update_snapshot_evaluation_progress.call_args.args
+    assert update_args[:3] == (snapshot, interval, 0)
+    assert update_args[3] is None
+
+
+def test_scheduler_audit_selected_snapshots_and_no_interval_mutation(
+    mocker: MockerFixture, make_snapshot: t.Callable
+) -> None:
+    parent_model = load_sql_based_model(
+        parse(  # type: ignore
+            """
+            MODEL (
+                name db.parent,
+                kind FULL,
+                start '2023-01-01'
+            );
+            SELECT 1 AS id;
+            """
+        )
+    )
+    embedded_model = load_sql_based_model(
+        parse(  # type: ignore
+            """
+            MODEL (
+                name db.embedded_no_audits,
+                kind EMBEDDED
+            );
+            SELECT id FROM db.parent;
+            """
+        )
+    )
+    child_model = load_sql_based_model(
+        parse(  # type: ignore
+            """
+            MODEL (
+                name db.child,
+                kind INCREMENTAL_BY_TIME_RANGE (
+                    time_column ds
+                ),
+                start '2023-01-01',
+                audits (not_null(columns := [id]))
+            );
+            SELECT id, '2023-01-05'::DATE AS ds FROM db.embedded_no_audits;
+            """
+        )
+    )
+
+    parent_snapshot = make_snapshot(parent_model)
+    parent_snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    parent_snapshot.add_interval("2023-01-01", "2023-01-06")
+
+    embedded_snapshot = make_snapshot(
+        embedded_model,
+        nodes={parent_model.fqn: parent_model},
+    )
+    embedded_snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    child_snapshot = make_snapshot(
+        child_model,
+        nodes={
+            parent_model.fqn: parent_model,
+            embedded_model.fqn: embedded_model,
+        },
+    )
+    child_snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    child_snapshot.add_interval("2023-01-01", "2023-01-06")
+    child_snapshot.add_interval("2023-01-01", "2023-01-06", is_dev=True)
+
+    sibling_model = load_sql_based_model(
+        parse(  # type: ignore
+            """
+            MODEL (
+                name db.sibling,
+                kind FULL,
+                start '2023-01-01'
+            );
+            SELECT 1 AS id;
+            """
+        )
+    )
+    sibling_snapshot = make_snapshot(sibling_model)
+    sibling_snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    evaluator = mocker.MagicMock()
+    evaluator.get_snapshots_to_create.return_value = []
+    evaluator.audit.return_value = []
+    evaluator.execution_tracker.get_execution_stats.return_value = None
+
+    state_sync = mocker.MagicMock()
+
+    scheduler = Scheduler(
+        snapshots=[parent_snapshot, embedded_snapshot, child_snapshot, sibling_snapshot],
+        snapshot_evaluator=evaluator,
+        state_sync=state_sync,
+        default_catalog=None,
+    )
+
+    deployability_index = DeployabilityIndex.create(
+        [parent_snapshot, embedded_snapshot, child_snapshot, sibling_snapshot]
+    )
+
+    # Unselected FULL parent has depends_on_past=True; execution_time < start must not raise ValueError
+    early_status = scheduler.audit(
+        EnvironmentNamingInfo(name="dev"),
+        start="2023-01-05",
+        end="2023-01-06",
+        execution_time="2023-01-02",
+        selected_snapshots={child_snapshot.name},
+        deployability_index=deployability_index,
+        ignore_cron=True,
+    )
+    assert early_status.is_nothing_to_do
+
+    status = scheduler.audit(
+        EnvironmentNamingInfo(name="dev"),
+        start="2023-01-05",
+        end="2023-01-06",
+        execution_time="2023-01-07",
+        selected_snapshots={child_snapshot.name},
+        deployability_index=deployability_index,
+        ignore_cron=True,
+    )
+
+    assert status.is_success
+    evaluator.get_snapshots_to_create.assert_not_called()
+    evaluator.audit.assert_called_once()
+    audit_kwargs = evaluator.audit.call_args.kwargs
+    # Only the audited snapshot and its parents (including transitive embedded parents) are passed;
+    # unrelated sibling snapshots must be excluded.
+    assert set(audit_kwargs["snapshots"].keys()) == {
+        parent_snapshot.name,
+        embedded_snapshot.name,
+        child_snapshot.name,
+    }
+    assert sibling_snapshot.name not in audit_kwargs["snapshots"]
+
+    # Direct Scheduler.audit() with only a subset of snapshots (missing parents) must not raise KeyError
+    evaluator.audit.reset_mock()
+    subset_scheduler = Scheduler(
+        snapshots=[child_snapshot],
+        snapshot_evaluator=evaluator,
+        state_sync=state_sync,
+        default_catalog=None,
+    )
+    subset_status = subset_scheduler.audit(
+        EnvironmentNamingInfo(name="dev"),
+        start="2023-01-05",
+        end="2023-01-06",
+        execution_time="2023-01-07",
+        deployability_index=deployability_index,
+        ignore_cron=True,
+    )
+    assert subset_status.is_success
+    evaluator.get_snapshots_to_create.assert_not_called()
+    assert set(evaluator.audit.call_args.kwargs["snapshots"].keys()) == {child_snapshot.name}

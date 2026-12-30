@@ -2,6 +2,7 @@ import fs from 'fs-extra'
 import path from 'path'
 import {
   openProblemsView,
+  saveFile,
   SUSHI_SOURCE_PATH,
   waitForLoadedSQLMesh,
 } from './utils'
@@ -76,15 +77,29 @@ test('noselectstar quickfix', async ({ page, sharedCodeServer, tempDir }) => {
   const replaceSelectStar = quickFixMenu.getByRole('menuitem', {
     name: /Replace SELECT \* with/i,
   })
-  await replaceSelectStar.first().waitFor({ state: 'visible' })
-  await replaceSelectStar.first().click()
+  // VS Code can drop a click that lands right after the menu renders (for
+  // example while it re-renders to add AI actions), leaving the menu open.
+  // Retry the click until the menu closes.
+  await expect(async () => {
+    if (await quickFixMenu.isVisible()) {
+      await replaceSelectStar.first().click({ timeout: 5_000 })
+    }
+    await expect(quickFixMenu).toBeHidden({ timeout: 5_000 })
+  }).toPass({ timeout: 60_000 })
+  // The code action edits the open document. It stays unsaved until the
+  // editor writes it, so the on-disk assertion below would keep seeing
+  // SELECT * on a busy CI runner.
+  await saveFile(page)
 
   // Wait for the quick fix to be applied by polling the file content
   await expect
-    .poll(async () => {
-      const content = (await fs.readFile(modelPath)).toString('utf8')
-      return content.includes('SELECT *')
-    })
+    .poll(
+      async () => {
+        const content = (await fs.readFile(modelPath)).toString('utf8')
+        return content.includes('SELECT *')
+      },
+      { timeout: 15_000 },
+    )
     .toBeFalsy()
 
   // Assert that the model no longer contains SELECT * but SELECT id, customer_id, waiter_id, start_ts, end_ts, event_date
