@@ -2682,10 +2682,10 @@ class DorisConnectionConfig(ConnectionConfig):
         ssl_cert: Path to client certificate file for mutual TLS.
         ssl_key: Path to client private key file for mutual TLS.
         ssl_key_password: Passphrase for an encrypted `ssl_key`.
-        ssl_verify_cert: Whether to verify the server certificate.
+        ssl_verify_cert: Whether to verify the server certificate. Defaults to True when `ssl_ca` is set.
         ssl_verify_identity: Whether to verify the server hostname matches the certificate (requires `ssl_ca`).
         connect_timeout: Connection timeout in seconds. Default is 10.
-        read_timeout: Socket read timeout in seconds.
+        read_timeout: Socket read timeout in seconds. Must be longer than the slowest query, as PyMySQL drops the connection if a statement exceeds it.
         write_timeout: Socket write timeout in seconds.
         session_variables: Doris session variables applied on every newly opened cursor via
             `SET SESSION <var> = <value>`.
@@ -2770,8 +2770,9 @@ class DorisConnectionConfig(ConnectionConfig):
                 raise ConfigError(
                     "Cannot combine `ssl_verify_identity=True` with `ssl_verify_cert=False`."
                 )
-            if self.ssl_verify_cert is None:
-                self.ssl_verify_cert = True
+
+        if self.ssl_ca and self.ssl_ca.strip() and self.ssl_verify_cert is None:
+            self.ssl_verify_cert = True
 
         if self.session_variables:
             for var_name, value in self.session_variables.items():

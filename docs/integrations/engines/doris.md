@@ -35,7 +35,6 @@ gateways:
       # Optional PyMySQL / TLS / session settings:
       # charset: utf8mb4
       # connect_timeout: 10
-      # read_timeout: 60.0
       # write_timeout: 60.0
       # schema_change_timeout: 120.0
       # ssl_ca: /path/to/ca.pem
@@ -71,10 +70,10 @@ model_defaults:
 | `ssl_cert`              | Path to client certificate file (for mutual TLS)                              | string | `None`  |    N     |
 | `ssl_key`               | Path to client private key file (for mutual TLS)                              | string | `None`  |    N     |
 | `ssl_key_password`      | Passphrase for an encrypted `ssl_key`                                         | string | `None`  |    N     |
-| `ssl_verify_cert`       | Whether to verify the server certificate                                      |  bool  | `None`  |    N     |
+| `ssl_verify_cert`       | Whether to verify the server certificate (defaults to True when `ssl_ca` is set) |  bool  | `None`  |    N     |
 | `ssl_verify_identity`   | Whether to verify the server hostname matches the certificate (requires `ssl_ca`) |  bool  | `None`  |    N     |
 | `connect_timeout`       | Connection timeout in seconds                                                 |  int   | `10`    |    N     |
-| `read_timeout`          | Socket read timeout in seconds                                                | float  | `None`  |    N     |
+| `read_timeout`          | Socket read timeout in seconds (must be longer than the slowest query, as PyMySQL drops the connection while a statement is still running) | float  | `None`  |    N     |
 | `write_timeout`         | Socket write timeout in seconds                                               | float  | `None`  |    N     |
 | `schema_change_timeout` | Maximum seconds to wait for async Doris `ALTER TABLE` schema-change jobs      | float  | `60.0`  |    N     |
 | `session_variables`     | Map of session variable names to values applied via `SET SESSION <var> = ...` |  dict  | `None`  |    N     |

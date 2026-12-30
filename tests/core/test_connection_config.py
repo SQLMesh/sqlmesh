@@ -2872,6 +2872,31 @@ def test_doris_extended_connection_and_session_options(make_config):
             check_import=False,
         )
 
+    ca_only_cfg = make_config(
+        type="doris",
+        host="doris-fe",
+        user="admin",
+        ssl_ca="/etc/ssl/ca.pem",
+        check_import=False,
+    )
+    ca_only_kwargs = ca_only_cfg._connection_factory_with_kwargs.keywords
+    assert ca_only_cfg.ssl_verify_cert is True
+    assert ca_only_kwargs["ssl_ca"] == "/etc/ssl/ca.pem"
+    assert ca_only_kwargs["ssl_verify_cert"] is True
+
+    ca_no_verify_cfg = make_config(
+        type="doris",
+        host="doris-fe",
+        user="admin",
+        ssl_ca="/etc/ssl/ca.pem",
+        ssl_verify_cert=False,
+        check_import=False,
+    )
+    ca_no_verify_kwargs = ca_no_verify_cfg._connection_factory_with_kwargs.keywords
+    assert ca_no_verify_cfg.ssl_verify_cert is False
+    assert ca_no_verify_kwargs["ssl_ca"] == "/etc/ssl/ca.pem"
+    assert ca_no_verify_kwargs["ssl_verify_cert"] is False
+
     verify_identity_cfg = make_config(
         type="doris",
         host="doris-fe",
