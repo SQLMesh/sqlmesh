@@ -14,6 +14,7 @@ from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlmesh.cicd.config import CICDBotConfig
 from sqlmesh.core import constants as c
 from sqlmesh.core.console import get_console
+from sqlmesh.core.config.audit_results import AuditResultsConfig
 from sqlmesh.core.config.common import (
     EnvironmentSuffixTarget,
     TableNamingConvention,
@@ -194,6 +195,7 @@ class Config(BaseConfig):
     after_all: t.Optional[t.List[str]] = None
     linter: LinterConfig = LinterConfig()
     janitor: JanitorConfig = JanitorConfig()
+    audit_results: AuditResultsConfig = AuditResultsConfig()
     cache_dir: t.Optional[str] = None
     dbt: t.Optional[DbtConfig] = None
 
@@ -215,6 +217,8 @@ class Config(BaseConfig):
         "before_all": UpdateStrategy.EXTEND,
         "after_all": UpdateStrategy.EXTEND,
         "linter": UpdateStrategy.NESTED_UPDATE,
+        "janitor": UpdateStrategy.NESTED_UPDATE,
+        "audit_results": UpdateStrategy.NESTED_UPDATE,
         "dbt": UpdateStrategy.NESTED_UPDATE,
     }
 

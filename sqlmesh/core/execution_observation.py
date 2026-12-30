@@ -119,14 +119,44 @@ def execution_context_factory() -> t.Optional[t.Callable[[], contextvars.Context
 
 
 @contextlib.contextmanager
-def console_observer_scope(console: t.Any) -> t.Iterator[None]:
+def console_observer_scope(
+    console: t.Any, additional_observer: t.Optional[Observer] = None
+) -> t.Iterator[None]:
     """Resolve once at the outer boundary; an explicit None scope disables hooks."""
     if _scoped.get():
-        yield
+        if additional_observer is None:
+            yield
+            return
+        current_observer = _observer.get()
+
+        def nested_combined(
+            phase: t.Literal["start", "finish"],
+            metadata: t.Mapping[str, t.Any],
+            error: t.Optional[BaseException],
+        ) -> None:
+            if current_observer is not None:
+                _notify(current_observer, phase, metadata, error)
+            _notify(additional_observer, phase, metadata, error)
+
+        with observer_scope(nested_combined):
+            yield
         return
     try:
         observer = console.get_execution_observer()
     except Exception:
         observer = None
+    if additional_observer is not None:
+        console_observer = observer
+
+        def combined(
+            phase: t.Literal["start", "finish"],
+            metadata: t.Mapping[str, t.Any],
+            error: t.Optional[BaseException],
+        ) -> None:
+            if console_observer is not None:
+                _notify(console_observer, phase, metadata, error)
+            _notify(additional_observer, phase, metadata, error)
+
+        observer = combined
     with observer_scope(observer):
         yield

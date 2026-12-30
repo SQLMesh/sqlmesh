@@ -10,9 +10,9 @@ from sqlmesh.core import constants as c
 from sqlmesh.core.console import Console, get_console
 from sqlmesh.core.execution_observation import (
     action,
-    console_observer_scope,
     execution_context_factory,
 )
+from sqlmesh.core.audit_results import AuditResultsRecorder, audit_results_scope
 from sqlmesh.core.environment import EnvironmentNamingInfo, execute_environment_statements
 from sqlmesh.core.macros import RuntimeStage
 from sqlmesh.core.model.definition import AuditResult
@@ -127,6 +127,7 @@ class Scheduler:
         max_workers: int = 1,
         console: t.Optional[Console] = None,
         notification_target_manager: t.Optional[NotificationTargetManager] = None,
+        audit_results_recorder: t.Optional[AuditResultsRecorder] = None,
     ):
         self.state_sync = state_sync
         self.snapshots = {s.snapshot_id: s for s in snapshots}
@@ -139,6 +140,7 @@ class Scheduler:
         self.notification_target_manager = (
             notification_target_manager or NotificationTargetManager()
         )
+        self.audit_results_recorder = audit_results_recorder
 
     def merged_missing_intervals(
         self,
@@ -463,7 +465,10 @@ class Scheduler:
         Returns:
             A tuple of errors and skipped intervals.
         """
-        with console_observer_scope(self.console):
+        if self.audit_results_recorder:
+            self.audit_results_recorder.environment = environment_naming_info.name
+            self.audit_results_recorder.is_dev = environment_naming_info.name.lower() != c.PROD
+        with audit_results_scope(self.console, self.audit_results_recorder):
             execution_time = execution_time or now_timestamp()
 
             selected_snapshots = [self.snapshots[sid] for sid in (selected_snapshot_ids or set())]
