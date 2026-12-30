@@ -2917,6 +2917,152 @@ def test_insert_into_scd_type_2_by_column(
     adapter_mock.columns.assert_called_once_with(snapshot.table_name())
 
 
+@pytest.mark.parametrize(
+    "kind_sql,adapter_method",
+    [
+        ("SCD_TYPE_2_BY_TIME (unique_key id", "scd_type_2_by_time"),
+        ("SCD_TYPE_2_BY_COLUMN (unique_key id, columns *", "scd_type_2_by_column"),
+    ],
+)
+@pytest.mark.parametrize(
+    "preserve_rows,intervals,has_rows,expected_truncate,expect_table_has_rows_call",
+    [
+        (False, [], True, True, False),
+        (True, [], True, False, True),
+        (True, [], False, True, True),
+        (
+            True,
+            [(to_timestamp("2024-01-01"), to_timestamp("2024-01-02"))],
+            True,
+            False,
+            False,
+        ),
+    ],
+)
+def test_scd_type_2_preserve_rows_on_first_insert(
+    adapter_mock,
+    make_snapshot,
+    kind_sql: str,
+    adapter_method: str,
+    preserve_rows: bool,
+    intervals: Intervals,
+    has_rows: bool,
+    expected_truncate: bool,
+    expect_table_has_rows_call: bool,
+) -> None:
+    evaluator = SnapshotEvaluator(adapter_mock)
+    preserve_clause = ", preserve_rows_on_first_insert TRUE" if preserve_rows else ""
+    model = load_sql_based_model(
+        parse(  # type: ignore
+            f"""
+            MODEL (
+                name test_schema.test_model,
+                kind {kind_sql}{preserve_clause})
+            );
+
+            SELECT id::int, name::string, updated_at::timestamp FROM tbl;
+            """
+        )
+    )
+
+    snapshot = make_snapshot(model)
+    snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    snapshot.intervals = intervals
+
+    adapter_mock.columns.return_value = {
+        "id": exp.DataType.build("INT"),
+        "name": exp.DataType.build("STRING"),
+        "updated_at": exp.DataType.build("TIMESTAMP"),
+        "valid_from": exp.DataType.build("TIMESTAMP"),
+        "valid_to": exp.DataType.build("TIMESTAMP"),
+    }
+    adapter_mock.table_has_rows.return_value = has_rows
+
+    evaluator.evaluate(
+        snapshot,
+        start="2020-01-01",
+        end="2020-01-02",
+        execution_time="2020-01-02",
+        snapshots={},
+    )
+
+    scd_mock = getattr(adapter_mock, adapter_method)
+    scd_mock.assert_called_once()
+    assert scd_mock.call_args.kwargs["truncate"] is expected_truncate
+    if expect_table_has_rows_call:
+        adapter_mock.table_has_rows.assert_called_once_with(snapshot.table_name())
+    else:
+        adapter_mock.table_has_rows.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "kind_sql,adapter_method",
+    [
+        (
+            "SCD_TYPE_2_BY_TIME (unique_key id, preserve_rows_on_first_insert TRUE)",
+            "scd_type_2_by_time",
+        ),
+        (
+            "SCD_TYPE_2_BY_COLUMN (unique_key id, columns *, preserve_rows_on_first_insert TRUE)",
+            "scd_type_2_by_column",
+        ),
+    ],
+)
+def test_scd_type_2_preserve_rows_on_first_insert_lazy_dev_clone(
+    adapter_mock,
+    make_snapshot,
+    kind_sql: str,
+    adapter_method: str,
+) -> None:
+    evaluator = SnapshotEvaluator(adapter_mock)
+    model = load_sql_based_model(
+        parse(  # type: ignore
+            f"""
+            MODEL (
+                name test_schema.test_model,
+                kind {kind_sql}
+            );
+
+            SELECT id::int, name::string, updated_at::timestamp FROM tbl;
+            """
+        )
+    )
+
+    snapshot = make_snapshot(model)
+    snapshot.categorize_as(SnapshotChangeCategory.BREAKING, forward_only=True)
+    snapshot.previous_versions = snapshot.all_versions
+    deployability_index = DeployabilityIndex.none_deployable()
+
+    table_columns = {
+        "id": exp.DataType.build("INT"),
+        "name": exp.DataType.build("STRING"),
+        "updated_at": exp.DataType.build("TIMESTAMP"),
+        "valid_from": exp.DataType.build("TIMESTAMP"),
+        "valid_to": exp.DataType.build("TIMESTAMP"),
+    }
+    adapter_mock.SUPPORTS_CLONING = True
+    adapter_mock.table_exists.side_effect = lambda t: t == snapshot.table_name()
+    adapter_mock.get_alter_operations.return_value = []
+    adapter_mock.columns.return_value = table_columns
+    adapter_mock.table_has_rows.return_value = True
+
+    evaluator.evaluate(
+        snapshot,
+        start="2020-01-01",
+        end="2020-01-02",
+        execution_time="2020-01-02",
+        snapshots={},
+        deployability_index=deployability_index,
+    )
+
+    adapter_mock.clone_table.assert_called_once()
+    adapter_mock.table_has_rows.assert_called_once_with(snapshot.table_name(is_deployable=False))
+    scd_mock = getattr(adapter_mock, adapter_method)
+    scd_mock.assert_called_once()
+    assert scd_mock.call_args.kwargs["truncate"] is False
+    assert scd_mock.call_args.kwargs["target_table"] == snapshot.table_name(is_deployable=False)
+
+
 def test_create_incremental_by_unique_key_updated_at_exp(adapter_mock, make_snapshot):
     evaluator = SnapshotEvaluator(adapter_mock)
     model = load_sql_based_model(

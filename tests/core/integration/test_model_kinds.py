@@ -29,6 +29,7 @@ from sqlmesh.core.model import (
     load_sql_based_model,
 )
 from sqlmesh.core.plan import SnapshotIntervals
+from sqlmesh.core.snapshot import SnapshotChangeCategory
 from sqlmesh.utils.date import to_date, to_timestamp
 from sqlmesh.utils.pydantic import validate_string
 from tests.conftest import SushiDataValidator
@@ -2530,6 +2531,315 @@ def test_scd_type_2_regular_run_with_offset(init_and_plan_context: t.Callable):
         assert restated_data.iloc[0]["region"] == "ANZ"
         assert str(restated_data.iloc[0]["valid_from"]) == "1970-01-01 00:00:00"
         assert pd.isna(restated_data.iloc[0]["valid_to"])
+
+
+@pytest.mark.parametrize("invalidate_hard_deletes", [False, True])
+def test_scd_type_2_by_column_preserve_rows_on_first_insert(
+    tmp_path: Path, invalidate_hard_deletes: bool
+) -> None:
+    models_path = tmp_path / "models"
+    models_path.mkdir()
+    source_path = models_path / "source.sql"
+    scd_path = models_path / "scd.sql"
+
+    source_path.write_text(
+        """
+        MODEL (
+            name test.source_data,
+            kind FULL
+        );
+        SELECT id::INT AS id, val::TEXT AS val
+        FROM VALUES (1, 'a'), (2, 'b') AS t(id, val);
+        """
+    )
+    scd_path.write_text(
+        f"""
+        MODEL (
+            name test.scd_model,
+            kind SCD_TYPE_2_BY_COLUMN (
+                unique_key id,
+                columns [val],
+                execution_time_as_valid_from false,
+                disable_restatement false,
+                invalidate_hard_deletes {str(invalidate_hard_deletes).lower()},
+                preserve_rows_on_first_insert true
+            ),
+            cron '@daily'
+        );
+        SELECT id, val FROM test.source_data;
+        """
+    )
+
+    config = Config(
+        gateways={"": GatewayConfig(connection=DuckDBConnectionConfig())},
+        model_defaults=ModelDefaultsConfig(dialect="duckdb", start="2023-12-31"),
+    )
+    query = (
+        "SELECT id, val, valid_from, valid_to FROM memory.test.scd_model ORDER BY id, valid_from"
+    )
+
+    with time_machine.travel("2024-01-01 00:00:00 UTC", tick=False):
+        ctx = Context(paths=tmp_path, config=config)
+        ctx.plan("prod", auto_apply=True, no_prompts=True, skip_tests=True)
+
+        initial_df = ctx.engine_adapter.fetchdf(query)
+        assert len(initial_df) == 2
+        assert [str(ts) for ts in initial_df["valid_from"]] == [
+            "1970-01-01 00:00:00",
+            "1970-01-01 00:00:00",
+        ]
+        assert initial_df["valid_to"].isna().all()
+
+    with time_machine.travel("2024-01-02 00:00:00 UTC", tick=False):
+        source_path.write_text(
+            """
+            MODEL (
+                name test.source_data,
+                kind FULL
+            );
+            SELECT id::INT AS id, val::TEXT AS val
+            FROM VALUES (1, 'a2'), (2, 'b') AS t(id, val);
+            """
+        )
+        ctx.load()
+        ctx.plan(
+            "prod",
+            auto_apply=True,
+            no_prompts=True,
+            skip_tests=True,
+            categorizer_config=CategorizerConfig.all_full(),
+        )
+        ctx.run()
+
+        second_df = ctx.engine_adapter.fetchdf(query)
+        assert len(second_df) == 3
+
+    with time_machine.travel("2024-01-03 00:00:00 UTC", tick=False):
+        # Rolling-window source drops id=1, updates id=2, and introduces new id=3
+        source_path.write_text(
+            """
+            MODEL (
+                name test.source_data,
+                kind FULL
+            );
+            SELECT id::INT AS id, val::TEXT AS val
+            FROM VALUES (2, 'b2'), (3, 'c') AS t(id, val);
+            """
+        )
+        ctx.load()
+        ctx.plan(
+            "prod",
+            auto_apply=True,
+            no_prompts=True,
+            skip_tests=True,
+            categorizer_config=CategorizerConfig.all_full(),
+        )
+        # Re-evaluate with empty intervals (is_first_insert=True) against populated physical table
+        plan = ctx.plan_builder("prod", skip_tests=True, restate_models=["test.scd_model"]).build()
+        ctx.apply(plan)
+
+        final_df = ctx.engine_adapter.fetchdf(query)
+        assert len(final_df) == 5
+
+        id1_rows = final_df[final_df["id"] == 1].reset_index(drop=True)
+        assert len(id1_rows) == 2
+        assert id1_rows.iloc[0]["val"] == "a"
+        assert str(id1_rows.iloc[0]["valid_from"]) == "1970-01-01 00:00:00"
+        assert str(id1_rows.iloc[0]["valid_to"]) == "2024-01-02 00:00:00"
+        assert id1_rows.iloc[1]["val"] == "a2"
+        assert str(id1_rows.iloc[1]["valid_from"]) == "2024-01-02 00:00:00"
+        if invalidate_hard_deletes:
+            assert str(id1_rows.iloc[1]["valid_to"]) == "2024-01-03 00:00:00"
+        else:
+            assert pd.isna(id1_rows.iloc[1]["valid_to"])
+
+        id2_rows = final_df[final_df["id"] == 2].reset_index(drop=True)
+        assert len(id2_rows) == 2
+        assert id2_rows.iloc[0]["val"] == "b"
+        assert str(id2_rows.iloc[0]["valid_from"]) == "1970-01-01 00:00:00"
+        assert str(id2_rows.iloc[0]["valid_to"]) == "2024-01-03 00:00:00"
+        assert id2_rows.iloc[1]["val"] == "b2"
+        assert str(id2_rows.iloc[1]["valid_from"]) == "2024-01-03 00:00:00"
+        assert pd.isna(id2_rows.iloc[1]["valid_to"])
+
+        id3_rows = final_df[final_df["id"] == 3].reset_index(drop=True)
+        assert len(id3_rows) == 1
+        assert id3_rows.iloc[0]["val"] == "c"
+        assert str(id3_rows.iloc[0]["valid_from"]) == "2024-01-03 00:00:00"
+        assert pd.isna(id3_rows.iloc[0]["valid_to"])
+
+
+def test_scd_type_2_by_time_preserve_rows_on_first_insert(tmp_path: Path) -> None:
+    models_path = tmp_path / "models"
+    models_path.mkdir()
+    source_path = models_path / "source.sql"
+    scd_path = models_path / "scd_time.sql"
+
+    source_path.write_text(
+        """
+        MODEL (
+            name test.source_data,
+            kind FULL
+        );
+        SELECT id::INT AS id, val::TEXT AS val, updated_at::TIMESTAMP AS updated_at
+        FROM VALUES (1, 'a', '2024-01-01 00:00:00') AS t(id, val, updated_at);
+        """
+    )
+    scd_path.write_text(
+        """
+        MODEL (
+            name test.scd_time_model,
+            kind SCD_TYPE_2_BY_TIME (
+                unique_key id,
+                updated_at_name updated_at,
+                disable_restatement false,
+                invalidate_hard_deletes false,
+                preserve_rows_on_first_insert true
+            ),
+            cron '@daily'
+        );
+        SELECT id, val, updated_at FROM test.source_data;
+        """
+    )
+
+    config = Config(
+        gateways={"": GatewayConfig(connection=DuckDBConnectionConfig())},
+        model_defaults=ModelDefaultsConfig(dialect="duckdb", start="2023-12-31"),
+    )
+    query = "SELECT id, val, valid_from, valid_to FROM memory.test.scd_time_model ORDER BY id, valid_from"
+
+    with time_machine.travel("2024-01-01 00:00:00 UTC", tick=False):
+        ctx = Context(paths=tmp_path, config=config)
+        ctx.plan("prod", auto_apply=True, no_prompts=True, skip_tests=True)
+
+    with time_machine.travel("2024-01-02 00:00:00 UTC", tick=False):
+        source_path.write_text(
+            """
+            MODEL (
+                name test.source_data,
+                kind FULL
+            );
+            SELECT id::INT AS id, val::TEXT AS val, updated_at::TIMESTAMP AS updated_at
+            FROM VALUES (1, 'a2', '2024-01-02 00:00:00') AS t(id, val, updated_at);
+            """
+        )
+        ctx.load()
+        ctx.plan(
+            "prod",
+            auto_apply=True,
+            no_prompts=True,
+            skip_tests=True,
+            categorizer_config=CategorizerConfig.all_full(),
+        )
+        ctx.run()
+
+    with time_machine.travel("2024-01-03 00:00:00 UTC", tick=False):
+        source_path.write_text(
+            """
+            MODEL (
+                name test.source_data,
+                kind FULL
+            );
+            SELECT id::INT AS id, val::TEXT AS val, updated_at::TIMESTAMP AS updated_at
+            FROM VALUES (2, 'b', '2024-01-03 00:00:00') AS t(id, val, updated_at);
+            """
+        )
+        ctx.load()
+        ctx.plan(
+            "prod",
+            auto_apply=True,
+            no_prompts=True,
+            skip_tests=True,
+            categorizer_config=CategorizerConfig.all_full(),
+        )
+        plan = ctx.plan_builder(
+            "prod", skip_tests=True, restate_models=["test.scd_time_model"]
+        ).build()
+        ctx.apply(plan)
+
+        final_df = ctx.engine_adapter.fetchdf(query)
+        assert len(final_df) == 3
+        assert final_df.iloc[0]["val"] == "a"
+        assert str(final_df.iloc[0]["valid_from"]) == "1970-01-01 00:00:00"
+        assert str(final_df.iloc[0]["valid_to"]) == "2024-01-02 00:00:00"
+        assert final_df.iloc[1]["val"] == "a2"
+        assert str(final_df.iloc[1]["valid_from"]) == "2024-01-02 00:00:00"
+        assert pd.isna(final_df.iloc[1]["valid_to"])
+        assert final_df.iloc[2]["id"] == 2
+        assert final_df.iloc[2]["val"] == "b"
+
+
+@time_machine.travel("2024-01-02 00:00:00 UTC", tick=False)
+def test_scd_type_2_preserve_rows_on_first_insert_metadata_only_plan(tmp_path: Path) -> None:
+    models_path = tmp_path / "models"
+    models_path.mkdir()
+    source_path = models_path / "source.sql"
+    scd_path = models_path / "scd.sql"
+
+    source_path.write_text(
+        """
+        MODEL (
+            name test.source_data,
+            kind FULL
+        );
+        SELECT 1 AS id, 'a' AS val;
+        """
+    )
+    scd_path.write_text(
+        """
+        MODEL (
+            name test.scd_model,
+            kind SCD_TYPE_2_BY_COLUMN (
+                unique_key id,
+                columns [val]
+            ),
+            cron '@daily'
+        );
+        SELECT id, val FROM test.source_data;
+        """
+    )
+
+    config = Config(
+        gateways={"": GatewayConfig(connection=DuckDBConnectionConfig())},
+        model_defaults=ModelDefaultsConfig(dialect="duckdb", start="2024-01-01"),
+    )
+    ctx = Context(paths=tmp_path, config=config)
+    plan = ctx.plan(auto_apply=True, no_prompts=True)
+    original_snapshot = ctx.snapshots['"memory"."test"."scd_model"']
+    assert plan.directly_modified == {
+        ctx.snapshots['"memory"."test"."source_data"'].snapshot_id,
+        original_snapshot.snapshot_id,
+    }
+
+    rows_before = ctx.engine_adapter.fetchall("SELECT id, val FROM memory.test.scd_model")
+    assert rows_before == [(1, "a")]
+
+    scd_path.write_text(
+        """
+        MODEL (
+            name test.scd_model,
+            kind SCD_TYPE_2_BY_COLUMN (
+                unique_key id,
+                columns [val],
+                preserve_rows_on_first_insert true
+            ),
+            cron '@daily'
+        );
+        SELECT id, val FROM test.source_data;
+        """
+    )
+    ctx.load()
+    plan = ctx.plan(auto_apply=True, no_prompts=True)
+    assert plan.has_changes
+
+    new_snapshot = ctx.snapshots['"memory"."test"."scd_model"']
+    assert new_snapshot.version == original_snapshot.version
+    assert new_snapshot.snapshot_id != original_snapshot.snapshot_id
+    assert new_snapshot.change_category == SnapshotChangeCategory.METADATA
+    assert plan.directly_modified == set()
+    assert plan.metadata_updated == {new_snapshot.snapshot_id}
+    assert not plan.missing_intervals
+    assert ctx.engine_adapter.fetchall("SELECT id, val FROM memory.test.scd_model") == [(1, "a")]
 
 
 def test_seed_model_metadata_update_does_not_trigger_backfill(tmp_path: Path):

@@ -1,7 +1,7 @@
 # type: ignore
 import typing as t
 from datetime import datetime
-from unittest.mock import call
+from unittest.mock import PropertyMock, call
 
 import pandas as pd  # noqa: TID253
 import pytest
@@ -13,7 +13,11 @@ from sqlglot.helper import ensure_list
 from sqlmesh.core import dialect as d
 from sqlmesh.core.dialect import normalize_model_name
 from sqlmesh.core.engine_adapter import EngineAdapter, EngineAdapterWithIndexSupport
-from sqlmesh.core.engine_adapter.shared import InsertOverwriteStrategy, DataObject
+from sqlmesh.core.engine_adapter.bigquery import BigQueryEngineAdapter
+from sqlmesh.core.engine_adapter.clickhouse import ClickhouseEngineAdapter
+from sqlmesh.core.engine_adapter.mssql import MSSQLEngineAdapter
+from sqlmesh.core.engine_adapter.shared import CatalogSupport, InsertOverwriteStrategy, DataObject
+from sqlmesh.core.engine_adapter.spark import SparkEngineAdapter
 from sqlmesh.core.schema_diff import SchemaDiffer, TableAlterOperation, NestedSupport
 from sqlmesh.utils import columns_to_types_to_struct
 from sqlmesh.utils.date import to_ds
@@ -211,6 +215,73 @@ def test_table_exists(make_mocked_engine_adapter: t.Callable):
     adapter.cursor.execute.side_effect = RuntimeError("error")
     assert not adapter.table_exists("test_table")
     adapter.cursor.execute.assert_called_once_with('DESCRIBE "test_table"')
+
+
+def test_table_has_rows(make_mocked_engine_adapter: t.Callable, mocker: MockerFixture):
+    adapter = make_mocked_engine_adapter(EngineAdapter)
+    adapter.cursor.fetchall.return_value = [(1,)]
+    assert adapter.table_has_rows("tbl") is True
+    adapter.cursor.execute.assert_called_once_with('SELECT 1 FROM "tbl" LIMIT 1')
+
+    adapter.cursor.reset_mock()
+    adapter.cursor.fetchall.return_value = []
+    assert adapter.table_has_rows("tbl") is False
+    adapter.cursor.execute.assert_called_once_with('SELECT 1 FROM "tbl" LIMIT 1')
+
+    adapter.cursor.reset_mock()
+    adapter.cursor.fetchall.return_value = [(1,)]
+    assert adapter.table_has_rows(exp.to_table("db.tbl")) is True
+    adapter.cursor.execute.assert_called_once_with('SELECT 1 FROM "db"."tbl" LIMIT 1')
+
+    adapter.cursor.reset_mock()
+    adapter.cursor.execute.side_effect = RuntimeError("permission denied")
+    with pytest.raises(RuntimeError, match="permission denied"):
+        adapter.table_has_rows("tbl")
+
+    mssql_adapter = make_mocked_engine_adapter(MSSQLEngineAdapter)
+    mocker.patch.object(
+        MSSQLEngineAdapter,
+        "catalog_support",
+        new_callable=PropertyMock(return_value=CatalogSupport.FULL_SUPPORT),
+    )
+    mssql_adapter.cursor.fetchall.return_value = [(1,)]
+    assert mssql_adapter.table_has_rows("[db].[dbo].[tbl]") is True
+    mssql_adapter.cursor.execute.assert_called_once_with("SELECT TOP 1 1 FROM [db].[dbo].[tbl];")
+
+    tsql_adapter = make_mocked_engine_adapter(EngineAdapter, dialect="tsql")
+    tsql_adapter.cursor.fetchall.return_value = [(1,)]
+    assert tsql_adapter.table_has_rows("tbl") is True
+    tsql_adapter.cursor.execute.assert_called_once_with("SELECT TOP 1 1 FROM [tbl]")
+
+    spark_adapter = make_mocked_engine_adapter(SparkEngineAdapter)
+    spark_adapter.cursor.fetchall.return_value = [(1,)]
+    assert spark_adapter.table_has_rows("cat.db.tbl.`branch_wap_1234`") is True
+    spark_adapter.cursor.execute.assert_called_once_with(
+        "SELECT 1 FROM `cat`.`db`.`tbl`.`branch_wap_1234` LIMIT 1"
+    )
+
+    bq_adapter = make_mocked_engine_adapter(BigQueryEngineAdapter)
+    bq_execute_mock = mocker.patch.object(bq_adapter, "_execute")
+    bq_adapter._query_data = iter([(1,)])
+    assert bq_adapter.table_has_rows("`my-proj`.`my_ds`.`my_tbl`") is True
+    assert bq_execute_mock.call_args[0][0] == "SELECT 1 FROM `my-proj`.`my_ds`.`my_tbl` LIMIT 1"
+
+    bq_adapter._query_data = iter([])
+    assert bq_adapter.table_has_rows("`my-proj`.`my_ds`.`my_tbl`") is False
+
+    ch_adapter = make_mocked_engine_adapter(
+        ClickhouseEngineAdapter, default_catalog="__clickhouse__"
+    )
+    ch_adapter.cursor.fetchall.return_value = []
+    assert ch_adapter.table_has_rows('"__clickhouse__"."db"."tbl"') is False
+    ch_adapter.cursor.execute.assert_called_once_with('SELECT 1 FROM "db"."tbl" LIMIT 1')
+
+    oracle_adapter = make_mocked_engine_adapter(EngineAdapter, dialect="oracle")
+    oracle_adapter.cursor.fetchall.return_value = [(1,)]
+    assert oracle_adapter.table_has_rows("tbl") is True
+    oracle_adapter.cursor.execute.assert_called_once_with(
+        'SELECT 1 FROM "tbl" FETCH FIRST 1 ROWS ONLY'
+    )
 
 
 def test_insert_overwrite_by_time_partition(make_mocked_engine_adapter: t.Callable):
