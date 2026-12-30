@@ -1241,13 +1241,14 @@ This is the most accurate representation of the menu based on the source data pr
 
 ### Shared Configuration Options
 
-| Name                    | Description                                                                                                                                                                                                                                                                                                       | Type                      |
-|-------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------|
-| unique_key              | Unique key used for identifying rows between source and target                                                                                                                                                                                                                                                    | List of strings or string |
-| valid_from_name         | The name of the `valid_from` column to create in the target table. Default: `valid_from`                                                                                                                                                                                                                          | string                    |
-| valid_to_name           | The name of the `valid_to` column to create in the target table. Default: `valid_to`                                                                                                                                                                                                                              | string                    |
-| invalidate_hard_deletes | If set to `true`, when a record is missing from the source table it will be marked as invalid. Default: `false`                                                                                                                                                                                                   | bool                      |
-| batch_size              | The maximum number of intervals that can be evaluated in a single backfill task. If this is `None`, all intervals will be processed as part of a single task. See [Processing Source Table with Historical Data](#processing-source-table-with-historical-data) for more info on this use case. (Default: `None`) | int                       |
+| Name                          | Description                                                                                                                                                                                                                                                                                                       | Type                      |
+|-------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------|
+| unique_key                    | Unique key used for identifying rows between source and target                                                                                                                                                                                                                                                    | List of strings or string |
+| valid_from_name               | The name of the `valid_from` column to create in the target table. Default: `valid_from`                                                                                                                                                                                                                          | string                    |
+| valid_to_name                 | The name of the `valid_to` column to create in the target table. Default: `valid_to`                                                                                                                                                                                                                              | string                    |
+| invalidate_hard_deletes       | If set to `true`, when a record is missing from the source table it will be marked as invalid. Default: `false`                                                                                                                                                                                                   | bool                      |
+| preserve_rows_on_first_insert | If set to `true`, existing rows in an already-populated physical table are preserved and diffed during first insert instead of truncating the table. See [Preserving Rows on First Insert](#preserving-rows-on-first-insert) for more info. Default: `false`                                                     | bool                      |
+| batch_size                    | The maximum number of intervals that can be evaluated in a single backfill task. If this is `None`, all intervals will be processed as part of a single task. See [Processing Source Table with Historical Data](#processing-source-table-with-historical-data) for more info on this use case. (Default: `None`) | int                       |
 
 !!! tip "Important"
 
@@ -1433,6 +1434,29 @@ GROUP BY
   id
 ```
 
+### Preserving Rows on First Insert
+
+By default, when SQLMesh evaluates an SCD Type 2 model on a first insert (`is_first_insert`, when the snapshot is evaluated with empty intervals), it truncates the target physical table and loads all records with `valid_from` set to `1970-01-01 00:00:00`.
+
+For accumulating history tables fed by rolling-window or snapshot-only upstream sources (where older records are no longer present in the source to backfill from scratch), truncating an already-populated physical table can permanently erase captured history. A first insert against an already-populated physical table can occur during state resets, deterministic forward-only physical version reuse, dev clones, failed audit retries, or `--effective-from` / `novde` plans.
+
+Setting `preserve_rows_on_first_insert` to `true` (available for both `SCD_TYPE_2_BY_TIME` / `SCD_TYPE_2` and `SCD_TYPE_2_BY_COLUMN`) instructs SQLMesh to check whether the target physical table already contains rows before truncating:
+
+```sql linenums="1" hl_lines="5"
+MODEL (
+  name db.menu_items,
+  kind SCD_TYPE_2_BY_TIME (
+    unique_key id,
+    preserve_rows_on_first_insert true
+  )
+);
+```
+
+- **Populated physical table:** When evaluated with empty intervals (`is_first_insert`), if the target physical table already contains at least one row, truncation is skipped and existing rows (both closed historical rows and active rows) are preserved and diffed against the source query.
+- **Empty or newly created table:** If the target physical table is brand new or empty, SQLMesh still truncates/initializes normally and preserves initial-load `valid_from = 1970-01-01 00:00:00` epoch semantics (including for `SCD_TYPE_2_BY_COLUMN` when `execution_time_as_valid_from` is `false`, and for `SCD_TYPE_2_BY_TIME` when `updated_at_as_valid_from` is `false`).
+- **Metadata-only change:** Enabling `preserve_rows_on_first_insert` only affects model metadata, so existing snapshots keep their deterministic forward-only physical table version.
+- **Restatement behavior:** When `preserve_rows_on_first_insert` is `true`, even if `disable_restatement` is set to `false` and intervals are cleared via restatement, existing rows in the physical table are preserved and re-diffed rather than wiped. To perform a destructive reset or full rebuild, set `preserve_rows_on_first_insert` to `false` (or remove it) before restating, or drop/truncate the physical table.
+
 ### Reset SCD Type 2 Model (clearing history)
 
 SCD Type 2 models are designed by default to protect the data that has been captured because it is not possible to recreate the history once it has been lost.
@@ -1455,6 +1479,10 @@ Then you will want to [restate the model](../plans.md#restatement-plans).
 ```bash
 sqlmesh plan --restate-model db.menu_items
 ```
+
+!!! note
+
+    If `preserve_rows_on_first_insert` is set to `true`, restating the model (clearing intervals) still preserves existing rows in the physical table instead of wiping history. To perform a destructive full rebuild, set `preserve_rows_on_first_insert` to `false` (or remove it) before restating, or drop/truncate the physical table.
 
 !!! warning
 
