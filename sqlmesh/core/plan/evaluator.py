@@ -249,6 +249,9 @@ class BuiltInPlanEvaluator(PlanEvaluator):
             return
 
         scheduler = self.create_scheduler(stage.all_snapshots.values(), self.snapshot_evaluator)
+        if scheduler.audit_results_recorder:
+            scheduler.audit_results_recorder.job_type = "plan"
+            scheduler.audit_results_recorder.job_id = plan.plan_id
         errors, _ = scheduler.run_merged_intervals(
             merged_intervals=stage.snapshot_to_intervals,
             deployability_index=stage.deployability_index,
@@ -303,6 +306,9 @@ class BuiltInPlanEvaluator(PlanEvaluator):
 
         # If there are any snapshots to be audited, we'll reuse the scheduler's internals to audit them
         scheduler = self.create_scheduler(snapshots, self.snapshot_evaluator)
+        if scheduler.audit_results_recorder:
+            scheduler.audit_results_recorder.job_type = "plan"
+            scheduler.audit_results_recorder.job_id = plan.plan_id
         completion_status = scheduler.audit(
             plan.environment,
             plan.start,

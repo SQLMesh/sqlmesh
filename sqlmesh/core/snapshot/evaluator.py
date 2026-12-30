@@ -640,7 +640,7 @@ class SnapshotEvaluator:
                 # when run on only a subset of data, so we switch all audits to non blocking and the user can decide if they still want to proceed
                 force_non_blocking = True
 
-        for audit, audit_args in audits_with_args:
+        for definition_index, (audit, audit_args) in enumerate(audits_with_args):
             if force_non_blocking:
                 # remove any blocking indicator on the model itself
                 audit_args.pop("blocking", None)
@@ -650,7 +650,18 @@ class SnapshotEvaluator:
             # Observe before calling _audit: query exceptions need a terminal
             # event even when no AuditResult exists. Preserve completed audits
             # before later aggregate handling or WAP publication can fail.
-            with action("audit", "audit", audit_name=audit.name) as observation:
+            with action(
+                "audit",
+                "audit",
+                audit_name=audit.name,
+                definition_index=definition_index,
+                snapshot=snapshot,
+                audit_args=dict(audit_args),
+                blocking=audit_args.get("blocking", audit.blocking),
+                start=start,
+                end=end,
+                execution_time=execution_time,
+            ) as observation:
                 audit_result = self._audit(
                     audit=audit,
                     audit_args=audit_args,
@@ -1489,6 +1500,10 @@ class SnapshotEvaluator:
         else:
             raise SQLMeshError("Expected model or standalone audit. {snapshot}: {audit}")
 
+        # Preserve the rendered query even if executing it raises. The audit
+        # completion observer can then record useful diagnostics without
+        # depending on an AuditResult being returned.
+        update_execution(query=query)
         count, *_ = adapter.fetchone(
             select("COUNT(*)").from_(query.subquery("audit")),
             quote_identifiers=True,
