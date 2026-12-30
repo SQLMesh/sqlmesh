@@ -590,7 +590,9 @@ def copy_to_temp_path(tmp_path: Path) -> t.Callable:
                 # /E:      Copy subdirectories, including empty directories
                 # /COPY:D  Copy "data" only. In particular, this avoids copying auditing information, which can throw
                 #          an error like "ERROR : You do not have the Manage Auditing user right"
-                robocopy_cmd = f"robocopy {src} {dst} /E /COPY:D"
+                # /XD .cache: Skip cache dirs, as copytree does below. Tests running in parallel can write
+                #          to the source's cache while robocopy reads it, failing the copy.
+                robocopy_cmd = f"robocopy {src} {dst} /E /COPY:D /XD .cache"
                 exit_code = os.system(robocopy_cmd)
 
                 # exit code reference: https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/robocopy#exit-return-codes

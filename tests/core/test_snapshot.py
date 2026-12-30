@@ -515,6 +515,26 @@ def test_missing_intervals_end_bounded_with_ignore_cron(make_snapshot):
     ]
 
 
+@time_machine.travel("2023-01-02 20:30:00 UTC", tick=False)
+def test_missing_intervals_cron_with_hour_range(make_snapshot):
+    snapshot = make_snapshot(
+        SqlModel(
+            name="test_model",
+            kind=IncrementalByTimeRangeKind(time_column=TimeColumn(column="ds")),
+            cron="0 9-17 * * *",
+            query=parse_one("SELECT 1, ds FROM name"),
+        )
+    )
+
+    # The last run was due at 17:00 and the next one is due at 09:00 the following day
+    now = "2023-01-02 20:30:00"
+    assert snapshot.node.cron_floor(now) == to_datetime("2023-01-02 17:00:00")
+    assert snapshot.missing_intervals("2023-01-02 15:00:00", now) == [
+        (to_timestamp("2023-01-02 15:00:00"), to_timestamp("2023-01-02 16:00:00")),
+        (to_timestamp("2023-01-02 16:00:00"), to_timestamp("2023-01-02 17:00:00")),
+    ]
+
+
 def test_missing_intervals_past_end_date_with_lookback(make_snapshot):
     snapshot: Snapshot = make_snapshot(  # type: ignore
         SqlModel(
@@ -1907,6 +1927,66 @@ def test_categorize_change_sql_additive_projection_edge_cases(make_snapshot):
             SnapshotChangeCategory.NON_BREAKING,
             id="union-order-by-ordinal-append",
         ),
+        pytest.param(
+            "SELECT a FROM t ORDER BY ALL LIMIT 1",
+            "SELECT b, a FROM t ORDER BY ALL LIMIT 1",
+            None,
+            id="order-by-all",
+        ),
+        pytest.param(
+            "SELECT a FROM t ORDER BY ALL LIMIT 1",
+            "SELECT a, b FROM t ORDER BY ALL LIMIT 1",
+            SnapshotChangeCategory.NON_BREAKING,
+            id="order-by-all-append",
+        ),
+        pytest.param(
+            "SELECT a FROM x UNION ALL SELECT a FROM y ORDER BY ALL LIMIT 1",
+            "SELECT b, a FROM x UNION ALL SELECT b, a FROM y ORDER BY ALL LIMIT 1",
+            None,
+            id="union-order-by-all",
+        ),
+        pytest.param(
+            "SELECT 1 AS a FROM t",
+            "SELECT 1 AS a, COUNT(*) AS n FROM t",
+            None,
+            id="first-aggregate",
+        ),
+        pytest.param(
+            "SELECT 1 AS a FROM t",
+            "SELECT 1 AS a, SUM(SUM(b)) OVER () AS n FROM t",
+            None,
+            id="first-aggregate-inside-window",
+        ),
+        pytest.param(
+            "SELECT a FROM (SELECT 1 AS a FROM t) AS x",
+            "SELECT a FROM (SELECT 1 AS a, COUNT(*) AS n FROM t) AS x",
+            None,
+            id="derived-table-first-aggregate",
+        ),
+        pytest.param(
+            "SELECT MAX(a) AS a FROM t",
+            "SELECT MAX(a) AS a, COUNT(*) AS n FROM t",
+            SnapshotChangeCategory.NON_BREAKING,
+            id="another-aggregate",
+        ),
+        pytest.param(
+            "SELECT a FROM t GROUP BY a",
+            "SELECT a, COUNT(*) AS n FROM t GROUP BY a",
+            SnapshotChangeCategory.NON_BREAKING,
+            id="grouped-aggregate",
+        ),
+        pytest.param(
+            "SELECT a FROM t",
+            "SELECT a, COUNT(*) FILTER (WHERE b) OVER () AS n FROM t",
+            SnapshotChangeCategory.NON_BREAKING,
+            id="window-aggregate",
+        ),
+        pytest.param(
+            "SELECT a FROM t",
+            "SELECT a, (SELECT COUNT(*) FROM u) AS n FROM t",
+            SnapshotChangeCategory.NON_BREAKING,
+            id="scalar-subquery-aggregate",
+        ),
     ],
 )
 def test_categorize_change_sql_nested_projection_additions(
@@ -1916,11 +1996,15 @@ def test_categorize_change_sql_nested_projection_additions(
     expected,
 ):
     config = CategorizerConfig(sql=AutoCategorizationMode.SEMI)
-    old_snapshot = make_snapshot(SqlModel(name="a", query=parse_one(previous_query)))
+    old_snapshot = make_snapshot(
+        SqlModel(name="a", dialect="duckdb", query=parse_one(previous_query, dialect="duckdb"))
+    )
 
     assert (
         categorize_change(
-            new=make_snapshot(SqlModel(name="a", query=parse_one(this_query))),
+            new=make_snapshot(
+                SqlModel(name="a", dialect="duckdb", query=parse_one(this_query, dialect="duckdb"))
+            ),
             old=old_snapshot,
             config=config,
         )

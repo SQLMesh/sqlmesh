@@ -320,7 +320,8 @@ class TableAlterChangeClusterKeyOperation(TableAlterClusterByOperation):
 
     @property
     def _alter_actions(self) -> t.List[exp.Expr]:
-        return [exp.Cluster(expressions=self.cluster_key_expressions)]
+        # SQLGlot >=30.14 Cluster drops parentheses and emits a leading space.
+        return [exp.ClusterProperty(expressions=self.cluster_key_expressions)]
 
     @property
     def cluster_key_expressions(self) -> t.List[exp.Expr]:
