@@ -787,6 +787,23 @@ def test_duckdb_shared(make_config, caplog, kwargs1, kwargs2, shared_adapter):
         assert "Creating new DuckDB adapter" in caplog.messages[1]
 
 
+@pytest.mark.parametrize(
+    "database,expected",
+    [
+        ("test.duckdb", "test"),
+        ("my.data.duckdb", "my"),
+        ("/tmp/my.data.duckdb", "my"),
+        (".hidden.duckdb", "hidden"),
+        ("test", "test"),
+        (":memory:", "memory"),
+    ],
+)
+def test_duckdb_get_catalog(make_config, database, expected):
+    config = make_config(type="duckdb", database=database)
+    assert isinstance(config, DuckDBConnectionConfig)
+    assert config.get_catalog() == expected
+
+
 def test_duckdb_attach_catalog(make_config):
     config = make_config(
         type="duckdb",

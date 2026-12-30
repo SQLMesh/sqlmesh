@@ -529,8 +529,11 @@ class BaseDuckDBConnectionConfig(ConnectionConfig):
 
     def get_catalog(self) -> t.Optional[str]:
         if self.database:
-            # Remove `:` from the database name in order to handle if `:memory:` is passed in
-            return pathlib.Path(self.database.replace(":memory:", "memory")).stem
+            # Remove `:` from the database name in order to handle if `:memory:` is passed in.
+            # DuckDB names the catalog after the part of the file name before the
+            # first dot, so `my.data.duckdb` attaches as `my`, not `my.data`.
+            name = pathlib.Path(self.database.replace(":memory:", "memory")).name
+            return name.lstrip(".").split(".", 1)[0]
         if self.catalogs:
             return list(self.catalogs)[0]
         return None
