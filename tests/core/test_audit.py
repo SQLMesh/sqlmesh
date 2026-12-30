@@ -1699,3 +1699,18 @@ def test_audit_default_named_this_env_is_not_overwritten_by_fallback(standalone)
     # Without a default or argument of its own, the audit sees the environment name
     audit.defaults.pop("this_env")
     assert "'dev_x' = 'never'" in render(**environment)
+
+
+def test_standalone_audit_description_is_not_checked():
+    # The check that rejects silently blanked descriptions (#6289) applies to models only, so a
+    # standalone audit keeps the previous conversion.
+    audit = load_audit(
+        parse(
+            "AUDIT (name a, standalone TRUE, dialect bigquery, "
+            "description 'first half' 'second half'); SELECT 1",
+            default_dialect="bigquery",
+        ),
+        dialect="bigquery",
+    )
+    assert isinstance(audit, StandaloneAudit)
+    assert audit.description == ""

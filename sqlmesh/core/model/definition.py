@@ -12,6 +12,7 @@ from pydantic import Field
 from sqlglot import exp
 from sqlglot.helper import seq_get
 from sqlglot.optimizer.qualify_columns import quote_identifiers
+from sqlglot.optimizer.scope import find_all_in_scope
 from sqlglot.optimizer.simplify import gen
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.schema import MappingSchema, nested_set
@@ -2919,8 +2920,10 @@ def _list_of_calls_to_exp(value: t.List[t.Tuple[str, t.Dict[str, t.Any]]]) -> ex
 
 def _has_ordinal_references(query: exp.Query) -> bool:
     order = query.args.get("order")
+    # ORDER BY ALL sorts by every projection from left to right, so it depends on positions too.
     if order and any(
-        isinstance(ob.this, exp.Literal) and ob.this.is_number for ob in order.expressions
+        (isinstance(ob.this, exp.Literal) and ob.this.is_number) or ob.this == exp.var("ALL")
+        for ob in order.expressions
     ):
         return True
     group = query.args.get("group")
@@ -2969,13 +2972,33 @@ def _added_projection_preserves_cardinality(projection: exp.Expr) -> bool:
     )
 
 
+def _has_aggregate(projections: t.List[exp.Expr]) -> bool:
+    """Return whether any projection aggregates the rows of its own SELECT.
+
+    Aggregates in nested subqueries and those used as window functions don't change how many rows
+    the SELECT returns.
+    """
+    for projection in projections:
+        for aggregate in find_all_in_scope(projection, exp.AggFunc):
+            node: exp.Expr = aggregate
+            while isinstance(
+                node.parent, (exp.Filter, exp.IgnoreNulls, exp.RespectNulls, exp.WithinGroup)
+            ):
+                node = node.parent
+            if not (isinstance(node.parent, exp.Window) and node.arg_key == "this"):
+                return True
+
+    return False
+
+
 def _projections_only_safely_added(previous_query: exp.Select, this_query: exp.Select) -> bool:
     """Return whether a SELECT's projections differ only through safe additions.
 
     Every previous projection must occur unchanged and in the same order in the current list.
-    Unmatched current projections are additions, subject to the UDTF cardinality check. Additions
-    before an existing projection are unsafe when the query uses ordinal GROUP BY or ORDER BY
-    references because they can change which output those ordinals address.
+    Unmatched current projections are additions, subject to the UDTF cardinality check. The first
+    aggregate in a query without GROUP BY is unsafe because it collapses the result to one row.
+    Additions before an existing projection are unsafe when the query uses ordinal GROUP BY or
+    ORDER BY references because they can change which output those ordinals address.
     """
     previous_projections = previous_query.expressions
     this_projections = this_query.expressions
@@ -3005,6 +3028,13 @@ def _projections_only_safely_added(previous_query: exp.Select, this_query: exp.S
     for index in range(this_index, len(this_projections)):
         if not _added_projection_preserves_cardinality(this_projections[index]):
             return False
+
+    if (
+        not this_query.args.get("group")
+        and _has_aggregate(this_projections)
+        and not _has_aggregate(previous_projections)
+    ):
+        return False
 
     # Be conservative about every addition placed before an existing projection when ordinals are
     # present. Determining whether a particular ordinal was shifted would couple this comparison
