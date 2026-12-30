@@ -1971,7 +1971,7 @@ class FabricConnectionConfig(MSSQLConnectionConfig):
     driver: t.Literal["pyodbc", "mssql-python"] = "pyodbc"
     workspace_id: str
     tenant_id: str
-    autocommit: t.Optional[bool] = True
+    autocommit: t.Optional[bool] = False
 
     @property
     def _engine_adapter(self) -> t.Type[EngineAdapter]:
