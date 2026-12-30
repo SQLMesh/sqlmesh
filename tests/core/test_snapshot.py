@@ -2035,6 +2035,48 @@ def test_categorize_change_sql_additive_projection_edge_cases(make_snapshot):
             SnapshotChangeCategory.NON_BREAKING,
             id="using-join-addition",
         ),
+        pytest.param(
+            "WITH s AS (SELECT id FROM t), r AS (SELECT COLUMNS(*) FROM s) SELECT r.id FROM r NATURAL JOIN u",
+            "WITH s AS (SELECT id, v FROM t), r AS (SELECT COLUMNS(*) FROM s) SELECT r.id FROM r NATURAL JOIN u",
+            None,
+            id="natural-join-columns-star-addition",
+        ),
+        pytest.param(
+            "WITH s AS (SELECT id FROM t) SELECT r.id FROM LATERAL (SELECT * FROM s) AS r NATURAL JOIN u",
+            "WITH s AS (SELECT id, v FROM t) SELECT r.id FROM LATERAL (SELECT * FROM s) AS r NATURAL JOIN u",
+            None,
+            id="natural-join-lateral-addition",
+        ),
+        pytest.param(
+            "WITH s AS (SELECT id FROM t) SELECT a.id FROM a CROSS JOIN (s NATURAL JOIN u)",
+            "WITH s AS (SELECT id, v FROM t) SELECT a.id FROM a CROSS JOIN (s NATURAL JOIN u)",
+            None,
+            id="parenthesized-natural-join-addition",
+        ),
+        pytest.param(
+            "WITH s AS (SELECT id FROM t) SELECT u.id FROM u NATURAL SEMI JOIN s",
+            "WITH s AS (SELECT id, v FROM t) SELECT u.id FROM u NATURAL SEMI JOIN s",
+            None,
+            id="natural-semi-join-addition",
+        ),
+        pytest.param(
+            "WITH s AS (SELECT id FROM t) SELECT u.id FROM u NATURAL ANTI JOIN s",
+            "WITH s AS (SELECT id, v FROM t) SELECT u.id FROM u NATURAL ANTI JOIN s",
+            None,
+            id="natural-anti-join-addition",
+        ),
+        pytest.param(
+            "WITH s AS (SELECT id FROM t), r AS (SELECT u.* FROM u CROSS JOIN s) SELECT r.id FROM r NATURAL JOIN w",
+            "WITH s AS (SELECT id, v FROM t), r AS (SELECT u.* FROM u CROSS JOIN s) SELECT r.id FROM r NATURAL JOIN w",
+            SnapshotChangeCategory.NON_BREAKING,
+            id="natural-join-qualified-star-of-other-source",
+        ),
+        pytest.param(
+            "WITH s AS (SELECT id FROM t) SELECT a.id FROM a NATURAL JOIN b CROSS JOIN s",
+            "WITH s AS (SELECT id, v FROM t) SELECT a.id FROM a NATURAL JOIN b CROSS JOIN s",
+            SnapshotChangeCategory.NON_BREAKING,
+            id="addition-joined-after-natural-join",
+        ),
     ],
 )
 def test_categorize_change_sql_nested_projection_additions(

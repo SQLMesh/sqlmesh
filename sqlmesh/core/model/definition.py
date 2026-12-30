@@ -12,7 +12,7 @@ from pydantic import Field
 from sqlglot import exp
 from sqlglot.helper import seq_get
 from sqlglot.optimizer.qualify_columns import quote_identifiers
-from sqlglot.optimizer.scope import Scope, find_all_in_scope, traverse_scope
+from sqlglot.optimizer.scope import find_all_in_scope
 from sqlglot.optimizer.simplify import gen
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.schema import MappingSchema, nested_set
@@ -3102,40 +3102,107 @@ def _natural_join_reads_added_columns(query: exp.Query, extended_selects: t.Set[
     """Return whether a NATURAL JOIN reads a source that has added columns.
 
     A NATURAL JOIN matches rows on every column name its sides share, so an added column that
-    shares a name with a column on the other side becomes part of the join condition. Columns can
-    reach the join through any number of nested SELECT * queries and set operations. The other
-    side's columns aren't always known, so any added column that reaches the join is treated as
-    unsafe.
+    shares a name with a column on the other side becomes part of the join condition. The inputs
+    of a join are the sources before it in its FROM clause or parenthesized join, and the source
+    it joins. Added columns can reach them through CTEs, subqueries, LATERAL subqueries, set
+    operations and wildcard projections such as `*`, `s.*` or DuckDB's `COLUMNS(*)`. The other
+    side's columns aren't always known, so any added column that reaches the join counts.
+
+    CTEs are matched by name without regard to scope, which can only report more inputs that
+    have added columns, never fewer.
 
     Args:
         query: The query to check.
         extended_selects: The ids of the SELECT nodes in the query that had projections added.
     """
-    if not any(join.method == "NATURAL" for join in query.find_all(exp.Join)):
+    natural_joins = [join for join in query.find_all(exp.Join) if join.method == "NATURAL"]
+    if not natural_joins:
         return False
 
-    def outputs_added_columns(scope: Scope) -> bool:
-        return (
-            id(scope.expression) in extended_selects
-            or any(outputs_added_columns(branch) for branch in scope.union_scopes)
-            or (
-                scope.expression.is_star
-                and any(
-                    isinstance(source, Scope) and outputs_added_columns(source)
-                    for _, source in scope.selected_sources.values()
-                )
-            )
-        )
+    ctes = {cte.alias_or_name: cte.this for cte in query.find_all(exp.CTE)}
+    visiting: t.Set[int] = set()
 
-    return any(
-        any(join.method == "NATURAL" for join in scope.expression.args.get("joins") or [])
-        and any(
-            isinstance(source, Scope) and outputs_added_columns(source)
-            for _, source in scope.selected_sources.values()
-        )
-        for scope in traverse_scope(query)
-        if isinstance(scope.expression, exp.Select)
-    )
+    def query_outputs_added_columns(node: t.Optional[exp.Expr]) -> bool:
+        while isinstance(node, (exp.Subquery, exp.Paren, exp.Lateral)):
+            node = node.this
+        if node is None or id(node) in visiting:
+            return False
+        if isinstance(node, exp.SetOperation):
+            return query_outputs_added_columns(node.left) or query_outputs_added_columns(node.right)
+        if not isinstance(node, exp.Select):
+            return False
+        if id(node) in extended_selects:
+            return True
+
+        visiting.add(id(node))
+        try:
+            sources = projected_sources(node)
+            for projection in node.expressions:
+                projection = projection.unalias()
+                if isinstance(projection, (exp.Star, exp.Columns)):
+                    if any(source_outputs_added_columns(source) for source in sources):
+                        return True
+                elif isinstance(projection, exp.Column) and projection.is_star:
+                    if any(
+                        source.alias_or_name == projection.table
+                        and source_outputs_added_columns(source)
+                        for source in sources
+                    ):
+                        return True
+            return False
+        finally:
+            visiting.discard(id(node))
+
+    def projected_sources(select: exp.Select) -> t.List[exp.Expr]:
+        # The right side of a SEMI or ANTI join filters rows but projects no columns.
+        from_ = select.args.get("from_")
+        return [
+            *([from_.this] if from_ else []),
+            *(
+                join.this
+                for join in select.args.get("joins") or []
+                if join.kind not in ("SEMI", "ANTI")
+            ),
+        ]
+
+    def source_outputs_added_columns(source: exp.Expr, with_joins: bool = True) -> bool:
+        if isinstance(source, exp.Table):
+            if with_joins and any(
+                source_outputs_added_columns(join.this)
+                for join in source.args.get("joins") or []
+                if join.kind not in ("SEMI", "ANTI")
+            ):
+                return True
+            return (
+                not source.args.get("db")
+                and source.name in ctes
+                and query_outputs_added_columns(ctes[source.name])
+            )
+        return query_outputs_added_columns(source)
+
+    for join in natural_joins:
+        parent = join.parent
+        if parent is None:
+            continue
+        joins = parent.args.get("joins") or []
+        # Matched by identity: an identical join elsewhere in the list compares equal.
+        preceding = joins[: next((i for i, other in enumerate(joins) if other is join), 0)]
+        if isinstance(parent, exp.Select):
+            from_ = parent.args.get("from_")
+            left = [(from_.this, True)] if from_ else []
+        else:
+            # A parenthesized join such as `(s NATURAL JOIN u)` hangs its joins off its first table.
+            left = [(parent, False)]
+        inputs = [
+            *left,
+            *((other.this, True) for other in preceding if other.kind not in ("SEMI", "ANTI")),
+            # The joined source decides which rows match even for a SEMI or ANTI join.
+            (join.this, True),
+        ]
+        if any(source_outputs_added_columns(source, with_joins) for source, with_joins in inputs):
+            return True
+
+    return False
 
 
 def _single_expr_or_tuple(values: t.Sequence[exp.Expr]) -> exp.Expr | exp.Tuple:
