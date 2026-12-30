@@ -120,7 +120,7 @@ observed operation and can be absent when work exits early or fails.
 | `signal` | `check` | `snapshot`, `signal_name`, `signal_idx`, `check_intervals`; `ready_intervals` at finish if the check returns |
 | `model` | `evaluate`, `audit_only` | `snapshot`, `interval`, `batch_index`, `execution_time`, `audit_only`; `last_altered_ts` once the interval is recorded |
 | `snapshot` | `evaluate` | `snapshot` |
-| `physical` | `create`, `materialize`, `schema_migration` | `snapshot`; `target` when known; `creating` for materialization; `existed` for schema migration when known |
+| `physical` | `create`, `materialize`, `schema_migration` | `snapshot`; `target` when known; `creating` for materialization; `existed` for schema migration when known; `query` for materialization, described below |
 | `virtual` | `promote`, `demote` | `snapshot`; `target` when known; `source_table` for promotion when known |
 | `audit` | `audit` | `audit_name`, `snapshot`, `definition_index`, `start`, `end`; `blocking` and `query` once known; `audit_result` at finish if produced |
 | `query` | `execute` | `engine` dialect string |
@@ -202,11 +202,18 @@ publication, and recording the interval, so it can succeed while its
 
 ### SQL expressions
 
-`query` events carry no SQL text. `audit` events carry the rendered audit
-query, without the surrounding `COUNT(*)`, as a SQLGlot expression. It can contain
-literal values, so consumers decide whether to store it. SQLMesh can adjust
-identifier quoting on the expression in place, so copy or render what you need
-inside the callback.
+`query` events carry no SQL text. `materialize` and `audit` events carry the
+model's or audit's SQL expression as a SQLGlot object. It can contain literal
+values, so consumers decide whether to store it.
+
+The `materialize` `query` is the SQL expression that SQLMesh hands to the
+materialization strategy, not the final statement that the engine receives. The
+strategy can skip the write, for example for a view that already exists, so its
+presence does not prove that it ran. If a Python model yields several
+expressions, only the first one handed to the strategy is reported. It is absent
+for DataFrames and seeds. SQLMesh can adjust identifier quoting on the expression
+in place, so copy or render what you need inside the callback. The audit `query`
+is the rendered audit query without the surrounding `COUNT(*)`.
 
 ## Worker context
 

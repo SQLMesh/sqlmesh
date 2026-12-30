@@ -1073,6 +1073,8 @@ class SnapshotEvaluator:
                     time_like_to_str(end),
                     target_table_name,
                 )
+                if isinstance(query_or_df, exp.Expr):
+                    update_execution(query=query_or_df)
                 evaluation_strategy.insert(
                     table_name=target_table_name,
                     query_or_df=query_or_df,

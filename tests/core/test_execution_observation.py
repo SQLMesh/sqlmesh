@@ -1047,6 +1047,50 @@ def test_late_facts_stay_on_their_own_snapshot_when_models_overlap(tmp_path, moc
         assert facts["model"]["last_altered_ts"] == written[name]
         assert facts["audit"]["blocking"] is blocking[name]
         assert f"db__{name}__" in facts["audit"]["query"].sql()
+        assert f"'{name}' AS" in facts["physical"]["query"].sql()
+
+
+def test_materialize_query_renders_the_same_sql_at_finish(tmp_path, mocker):
+    from sqlmesh.core.snapshot.evaluator import FullRefreshStrategy
+
+    context, _, _ = _project(tmp_path, mocker)
+    handed_over, at_finish = [], []
+    insert = FullRefreshStrategy.insert
+
+    def record(strategy, table_name, query_or_df, *args, **kwargs):
+        handed_over.append(query_or_df.sql("duckdb"))
+        insert(strategy, table_name, query_or_df, *args, **kwargs)
+
+    mocker.patch.object(FullRefreshStrategy, "insert", record)
+
+    def observer(phase, facts, error):
+        if phase == "finish" and facts["action"] == "materialize" and "query" in facts:
+            at_finish.append(facts["query"].sql("duckdb"))
+
+    with observer_scope(observer):
+        _apply(context)
+
+    assert len(handed_over) == 2
+    assert at_finish == handed_over
+
+
+def test_materialize_query_is_reported_for_a_view_that_is_not_recreated(tmp_path, mocker):
+    from sqlmesh.core.engine_adapter import DuckDBEngineAdapter
+
+    mocker.patch.object(DuckDBEngineAdapter, "HAS_VIEW_BINDING", True)
+    context, observer, _ = _project(
+        tmp_path, mocker, {"models/child.sql": "MODEL (name db.child, kind VIEW); SELECT 1 AS v"}
+    )
+    _apply(context)
+    create_view = mocker.spy(DuckDBEngineAdapter, "create_view")
+    observer.events.clear()
+
+    assert context.run("prod", execution_time=_tomorrow()).is_success
+
+    create_view.assert_not_called()
+    [(facts, error)] = _model_events(observer, "physical", "materialize", "child")
+    assert error is None
+    assert facts["query"].sql() == 'SELECT 1 AS "v"'
 
 
 def _model_events(observer, kind, name, model):
@@ -1112,9 +1156,12 @@ def test_query_failure_reaches_snapshot_model_and_materialize(tmp_path, mocker):
 
     [(_, evaluation_error)] = _model_events(observer, "snapshot", "evaluate", "parent")
     [(facts, model_error)] = _model_events(observer, "model", "evaluate", "parent")
-    [(_, materialize_error)] = _model_events(observer, "physical", "materialize", "parent")
+    [(materialize, materialize_error)] = _model_events(
+        observer, "physical", "materialize", "parent"
+    )
     assert evaluation_error is model_error is materialize_error is not None
     assert "last_altered_ts" not in facts
+    assert "raw" in materialize["query"].sql()
 
 
 def test_audit_only_has_no_last_altered_ts(tmp_path, mocker):
@@ -1137,3 +1184,74 @@ def test_audit_only_has_no_last_altered_ts(tmp_path, mocker):
     events = _events(observer, "model", "audit_only")
     assert events
     assert all(error is None and "last_altered_ts" not in facts for facts, error in events)
+
+
+def test_materialize_query_is_only_reported_for_sql_expressions(tmp_path, mocker):
+    context, observer, _ = _project(
+        tmp_path,
+        mocker,
+        {
+            "models/frame.py": (
+                "import pandas as pd\n"
+                "from sqlmesh import model\n\n\n"
+                "@model('db.frame', kind='FULL', columns={'v': 'int'})\n"
+                "def execute(context, **kwargs):\n"
+                "    return pd.DataFrame({'v': [1]})\n"
+            ),
+            "models/seeded.sql": (
+                "MODEL (name db.seeded, kind SEED (path '../seeds/seeded.csv'), columns (v INT))"
+            ),
+            "seeds/seeded.csv": "v\n1\n",
+        },
+    )
+
+    _apply(context)
+
+    [(parent, _)] = _model_events(observer, "physical", "materialize", "parent")
+    assert "raw" in parent["query"].sql()
+    for name in ("frame", "seeded"):
+        [(facts, error)] = _model_events(observer, "physical", "materialize", name)
+        assert error is None
+        assert "query" not in facts
+
+
+def test_materialize_query_is_the_rendered_object_and_sql_is_unchanged(
+    duck_conn, mocker, make_snapshot
+):
+    from sqlglot import parse_one
+
+    from sqlmesh.core.engine_adapter import DuckDBEngineAdapter
+    from sqlmesh.core.model import FullKind, SqlModel
+    from sqlmesh.core.snapshot import SnapshotChangeCategory, SnapshotEvaluator
+
+    snapshot = make_snapshot(
+        SqlModel(name="test.model", kind=FullKind(), query=parse_one("SELECT 1 AS a"))
+    )
+    snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    evaluator = SnapshotEvaluator(DuckDBEngineAdapter(lambda: duck_conn))
+    # The evaluator works on its own copy of the adapter.
+    adapter = evaluator.adapter
+    adapter.create_schema("sqlmesh__test")
+    evaluator.create([snapshot], {})
+    execute = mocker.spy(adapter, "_execute")
+    replace_query = mocker.spy(adapter, "replace_query")
+
+    observer = Observer()
+    statements = []
+    for scope_observer in (None, observer):
+        execute.reset_mock()
+        replace_query.reset_mock()
+        with observer_scope(scope_observer):
+            evaluator.evaluate(
+                snapshot,
+                start="2024-01-01",
+                end="2024-01-01",
+                execution_time="2024-01-02",
+                snapshots={},
+                target_table_exists=True,
+            )
+        statements.append(execute.call_args_list)
+
+    assert statements[0] and statements[0] == statements[1]
+    [(facts, _)] = _events(observer, "physical", "materialize")
+    assert facts["query"] is replace_query.call_args.args[1]
