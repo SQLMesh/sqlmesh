@@ -1560,6 +1560,17 @@ class EngineAdapter:
         except Exception:
             return False
 
+    def table_has_rows(self, table_name: TableName) -> bool:
+        """Returns True if the given table contains at least one row."""
+        return bool(
+            self.fetchall(
+                exp.select(exp.Literal.number(1))
+                .from_(exp.to_table(table_name, dialect=self.dialect))
+                .limit(1),
+                quote_identifiers=True,
+            )
+        )
+
     def delete_from(self, table_name: TableName, where: t.Union[str, exp.Expr]) -> None:
         self.execute(exp.delete(table_name, where))
 
