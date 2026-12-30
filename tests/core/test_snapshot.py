@@ -1987,6 +1987,54 @@ def test_categorize_change_sql_additive_projection_edge_cases(make_snapshot):
             SnapshotChangeCategory.NON_BREAKING,
             id="scalar-subquery-aggregate",
         ),
+        pytest.param(
+            "WITH s AS (SELECT t.id FROM t), u AS (SELECT * FROM t) SELECT s.id FROM s NATURAL JOIN u",
+            "WITH s AS (SELECT t.id, t.v FROM t), u AS (SELECT * FROM t) SELECT s.id FROM s NATURAL JOIN u",
+            None,
+            id="natural-join-cte-addition",
+        ),
+        pytest.param(
+            "WITH s AS (SELECT id FROM t), u AS (SELECT id FROM t) SELECT s.id FROM s NATURAL JOIN u",
+            "WITH s AS (SELECT id FROM t), u AS (SELECT id, v FROM t) SELECT s.id FROM s NATURAL JOIN u",
+            None,
+            id="natural-join-right-side-addition",
+        ),
+        pytest.param(
+            "SELECT s.id FROM (SELECT id FROM t) AS s NATURAL JOIN u",
+            "SELECT s.id FROM (SELECT id, v FROM t) AS s NATURAL JOIN u",
+            None,
+            id="natural-join-derived-table-addition",
+        ),
+        pytest.param(
+            "WITH s AS (SELECT id FROM t), r AS (SELECT * FROM s) SELECT r.id FROM r NATURAL JOIN u",
+            "WITH s AS (SELECT id, v FROM t), r AS (SELECT * FROM s) SELECT r.id FROM r NATURAL JOIN u",
+            None,
+            id="natural-join-star-over-cte-addition",
+        ),
+        pytest.param(
+            "WITH s AS (SELECT id FROM t UNION ALL SELECT id FROM w) SELECT s.id FROM s NATURAL JOIN u",
+            "WITH s AS (SELECT id, v FROM t UNION ALL SELECT id, v FROM w) SELECT s.id FROM s NATURAL JOIN u",
+            None,
+            id="natural-join-union-all-addition",
+        ),
+        pytest.param(
+            "WITH s AS (SELECT id FROM t), r AS (SELECT id FROM s) SELECT r.id FROM r NATURAL JOIN u",
+            "WITH s AS (SELECT id, v FROM t), r AS (SELECT id FROM s) SELECT r.id FROM r NATURAL JOIN u",
+            SnapshotChangeCategory.NON_BREAKING,
+            id="natural-join-addition-not-selected",
+        ),
+        pytest.param(
+            "SELECT s.id FROM s NATURAL JOIN u",
+            "SELECT s.id, u.v FROM s NATURAL JOIN u",
+            SnapshotChangeCategory.NON_BREAKING,
+            id="natural-join-outer-projection-addition",
+        ),
+        pytest.param(
+            "WITH s AS (SELECT id FROM t) SELECT s.id FROM s JOIN u USING (id)",
+            "WITH s AS (SELECT id, v FROM t) SELECT s.id FROM s JOIN u USING (id)",
+            SnapshotChangeCategory.NON_BREAKING,
+            id="using-join-addition",
+        ),
     ],
 )
 def test_categorize_change_sql_nested_projection_additions(
@@ -2009,6 +2057,38 @@ def test_categorize_change_sql_nested_projection_additions(
             config=config,
         )
         is expected
+    )
+
+
+def test_categorize_change_sql_natural_join_addition_full_mode(make_snapshot):
+    # An added column can become part of a NATURAL JOIN condition and change which rows match.
+    config = CategorizerConfig(sql=AutoCategorizationMode.FULL)
+    old_snapshot = make_snapshot(
+        SqlModel(
+            name="a",
+            dialect="duckdb",
+            query=parse_one(
+                "WITH s AS (SELECT t.id FROM t), u AS (SELECT * FROM t) "
+                "SELECT s.id FROM s NATURAL JOIN u",
+                dialect="duckdb",
+            ),
+        )
+    )
+    new_snapshot = make_snapshot(
+        SqlModel(
+            name="a",
+            dialect="duckdb",
+            query=parse_one(
+                "WITH s AS (SELECT t.id, t.v FROM t), u AS (SELECT * FROM t) "
+                "SELECT s.id FROM s NATURAL JOIN u",
+                dialect="duckdb",
+            ),
+        )
+    )
+
+    assert (
+        categorize_change(new=new_snapshot, old=old_snapshot, config=config)
+        == SnapshotChangeCategory.BREAKING
     )
 
 
