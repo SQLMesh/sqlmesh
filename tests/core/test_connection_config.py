@@ -2452,7 +2452,7 @@ def test_mssql_mssql_python_connection_negative_timezone_offset():
 
 
 def test_fabric_connection_config_defaults(make_config):
-    """Test Fabric connection config defaults to pyodbc and autocommit=True."""
+    """Test Fabric connection config defaults to pyodbc and autocommit=False."""
     config = make_config(
         type="fabric",
         host="localhost",
@@ -2462,12 +2462,30 @@ def test_fabric_connection_config_defaults(make_config):
     )
     assert isinstance(config, FabricConnectionConfig)
     assert config.driver == "pyodbc"
-    assert config.autocommit is True
+    assert config.autocommit is False
+    assert config._extra_engine_config["autocommit"] is False
 
-    # Ensure it creates the FabricEngineAdapter
+    # Ensure it creates the FabricEngineAdapter with transaction support enabled.
     from sqlmesh.core.engine_adapter.fabric import FabricEngineAdapter
 
-    assert isinstance(config.create_engine_adapter(), FabricEngineAdapter)
+    adapter = config.create_engine_adapter()
+    assert isinstance(adapter, FabricEngineAdapter)
+    assert adapter.SUPPORTS_TRANSACTIONS is True
+
+
+def test_fabric_connection_config_can_enable_autocommit(make_config):
+    """Explicit autocommit=True remains supported for backward compatibility."""
+    config = make_config(
+        type="fabric",
+        host="localhost",
+        workspace_id="test-workspace-id",
+        tenant_id="test-tenant-id",
+        autocommit=True,
+        check_import=False,
+    )
+    assert isinstance(config, FabricConnectionConfig)
+    assert config.autocommit is True
+    assert config._extra_engine_config["autocommit"] is True
 
 
 def test_fabric_pyodbc_connection_config_parameter_validation(make_config):

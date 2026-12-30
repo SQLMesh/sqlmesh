@@ -362,3 +362,27 @@ You can disable collection of anonymized usage information with these methods:
 SQLMesh by default uses all of your cores when loading models and snapshots. It takes advantage of `fork` which is not available on Windows. The default is to use the same number of workers as cores on your machine if fork is available.
 
 You can override this setting by setting the environment variable `MAX_FORK_WORKERS`. A value of 1 will disable forking and load things sequentially.
+
+### Audit results
+
+Audit execution summaries can optionally be persisted to a warehouse table. The
+feature is disabled by default. When enabled, SQLMesh records one summary row
+for each observed audit execution; it does not store failing rows.
+
+```yaml
+audit_results:
+  enabled: true
+  gateway: warehouse # defaults to the selected gateway
+  table: sqlmesh.audit_results
+  retention: 4 weeks
+  include_query: true
+  include_args: true
+  include_error_message: true
+  fail_on_error: false
+```
+
+Set `include_query`, `include_args`, or `include_error_message` to `false` to
+avoid persisting potentially sensitive audit details. With `fail_on_error: false`,
+a persistence error is raised only when the workload itself succeeded; an
+existing workload exception is preserved and the persistence error is attached
+to it as a note.

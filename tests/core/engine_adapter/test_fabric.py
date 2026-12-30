@@ -250,7 +250,7 @@ def _fabric_adapter_from_config(mocker: MockerFixture, **config: t.Any) -> Fabri
 
 @pytest.mark.parametrize(
     ("config", "transactional"),
-    [({}, False), ({"autocommit": True}, False), ({"autocommit": False}, True)],
+    [({}, True), ({"autocommit": True}, False), ({"autocommit": False}, True)],
 )
 def test_transactions_follow_autocommit_setting(
     mocker: MockerFixture, config: t.Dict[str, t.Any], transactional: bool
