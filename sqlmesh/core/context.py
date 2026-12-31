@@ -1855,7 +1855,15 @@ class GenericContext(BaseContext, t.Generic[C]):
             for fqn, model in (env_models_for_restate or self._models).items():
                 restate_dag.add(fqn, model.depends_on)
             restate_selector = self._new_selector(models=restate_models_combined, dag=restate_dag)
-            expanded_restate_models = restate_selector.expand_model_selections(restate_models)
+            if always_include_local_changes:
+                expanded_restate_models = restate_selector.expand_model_selections(restate_models)
+            else:
+                expanded_restate_models = set()
+                for selection in restate_models:
+                    matches = restate_selector.expand_model_selections([selection])
+                    # Skip undeployed local models that a selection matched along with deployed ones.
+                    # If it matched nothing else, keep them so that the plan reports them as missing.
+                    expanded_restate_models |= (matches & env_models_for_restate.keys()) or matches
 
         if (restate_models is not None and not expanded_restate_models) or (
             backfill_models is not None and not backfill_models and not selected_deletion_fqns

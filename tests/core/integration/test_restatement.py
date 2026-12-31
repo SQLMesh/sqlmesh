@@ -38,6 +38,7 @@ from sqlmesh.core.snapshot import (
 from sqlmesh.utils.date import to_timestamp
 from sqlmesh.utils.errors import (
     ConflictingPlanError,
+    PlanError,
 )
 from tests.core.integration.utils import add_projection_to_model
 
@@ -2047,3 +2048,39 @@ def test_restatement_upstream_selection_follows_deployed_parent(tmp_path: Path):
 
     restated = {snapshot_id.name for snapshot_id in plan.restatements}
     assert restated == {'"memory"."test"."a"', '"memory"."test"."b"'}
+
+
+@pytest.mark.parametrize("selection", ["test.*", "tag:shared", "^test.other"])
+def test_restatement_broad_selection_skips_undeployed_local_model(tmp_path: Path, selection: str):
+    """
+    Locally renaming `a` leaves a new model that is not in the target environment. A wildcard, tag
+    or negated selection that also matches it must restate only the deployed models.
+    """
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    tagged = "MODEL (name test.{name}, kind FULL, tags (shared));\nSELECT 1 AS x;\n"
+    (models_dir / "a.sql").write_text(tagged.format(name="a"))
+    (models_dir / "b.sql").write_text(tagged.format(name="b"))
+    context = Context(
+        paths=tmp_path, config=Config(model_defaults=ModelDefaultsConfig(dialect="duckdb"))
+    )
+    context.plan(auto_apply=True, no_prompts=True)
+
+    (models_dir / "a.sql").write_text(tagged.format(name="a_renamed"))
+    context.load()
+
+    plan = context.plan_builder(restate_models=[selection]).build()
+
+    restated = {snapshot_id.name for snapshot_id in plan.restatements}
+    assert restated == {'"memory"."test"."a"', '"memory"."test"."b"'}
+
+
+@pytest.mark.parametrize("selections", [["test.c"], ["test.a", "test.c"]])
+def test_restatement_of_undeployed_model_by_name_fails(tmp_path: Path, selections: t.List[str]):
+    context, models_dir = _restatement_context_with_deployed_a_and_b(tmp_path)
+
+    _write_full_model(models_dir, "c", "SELECT x FROM test.b")
+    context.load()
+
+    with pytest.raises(PlanError, match=r"Cannot restate model .*\"c\".* Model does not exist"):
+        context.plan_builder(restate_models=selections).build()
