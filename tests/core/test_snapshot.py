@@ -535,6 +535,24 @@ def test_missing_intervals_cron_with_hour_range(make_snapshot):
     ]
 
 
+def test_missing_intervals_start_after_last_cron_tick(make_snapshot):
+    snapshot = make_snapshot(
+        SqlModel(
+            name="test_model",
+            kind=IncrementalByTimeRangeKind(time_column="ds"),
+            cron="@weekly",
+            start="2024-01-01",
+            query=parse_one("SELECT 1, ds FROM name"),
+        )
+    )
+
+    assert snapshot.missing_intervals("2024-01-01", "2024-01-04", "2024-01-04") == []
+
+    missing = snapshot.missing_intervals("2024-01-01", "2024-01-07", "2024-01-07")
+    assert missing[0][0] == to_timestamp("2024-01-01")
+    assert missing[-1][1] == to_timestamp("2024-01-07")
+
+
 def test_missing_intervals_past_end_date_with_lookback(make_snapshot):
     snapshot: Snapshot = make_snapshot(  # type: ignore
         SqlModel(
