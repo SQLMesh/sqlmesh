@@ -23,7 +23,7 @@ from pydantic import model_validator, ValidationError
 from sqlmesh.core import constants as c
 from sqlmesh.core import dialect as d
 from sqlmesh.core.console import get_console
-from sqlmesh.core.audit import ModelAudit, load_audit
+from sqlmesh.core.audit import ModelAudit, load_audit, StandaloneAudit
 from sqlmesh.core.model.common import ParsableSql
 from sqlmesh.core.config import (
     Config,
@@ -10346,6 +10346,25 @@ def test_resolve_tables_only_maps_referenced_snapshots(
         f'"sqlmesh__db"."db__m2__{m2_version}" AS "m2"',
         f'"sqlmesh__DB"."DB__M3__{m3_version}" AS "m3"',
     }
+
+
+def test_resolve_tables_ignores_standalone_audit_names(make_snapshot: t.Callable):
+    """The name of a standalone audit isn't a table name, so it may not be possible to parse it."""
+    parent = load_sql_based_model(d.parse("MODEL (name db.parent); SELECT 1 AS c"))
+    parent_snapshot = make_snapshot(parent)
+    parent_snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    audit_snapshot = make_snapshot(
+        StandaloneAudit(name='customer"audit', query=parse_one("SELECT 1 AS c"))
+    )
+    audit_snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    child = load_sql_based_model(d.parse("MODEL (name db.child); SELECT c FROM db.parent"))
+    query = child.render_query_or_raise(
+        snapshots={parent.fqn: parent_snapshot, audit_snapshot.name: audit_snapshot}
+    )
+    assert [table.name for table in query.find_all(exp.Table)] == [
+        f"db__parent__{parent_snapshot.version}"
+    ]
 
 
 def test_table_mapping_normalized_keys():

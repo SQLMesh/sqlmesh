@@ -136,7 +136,9 @@ def _referenced_snapshots(
     return [
         snapshot
         for snapshot in snapshots.values()
-        if _normalize_snapshot_name(snapshot.name, dialect, strategy) in referenced
+        # The name of a standalone audit isn't a table name, and may not be possible to parse
+        if snapshot.is_model
+        and _normalize_snapshot_name(snapshot.name, dialect, strategy) in referenced
     ]
 
 
