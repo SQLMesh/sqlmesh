@@ -33,6 +33,13 @@ class DuckDBEngineAdapter(LogicalMergeMixin, GetCurrentCatalogFromFunctionMixin,
         "parameterized_type_defaults": {
             exp.DataType.build("DECIMAL", dialect=DIALECT).this: [(18, 3), (0,)],
         },
+        # VARCHAR, CHAR, BPCHAR, STRING and TEXT are one type in DuckDB, and all of these names parse
+        # to TEXT: https://duckdb.org/docs/lts/sql/data_types/text
+        # SQLGlot types string functions and literals as VARCHAR, so the key is that type itself. It
+        # can't be built from the dialect string, because "VARCHAR" parses to TEXT here.
+        "type_synonyms": {
+            exp.DataType.Type.VARCHAR: exp.DataType.build("TEXT", dialect=DIALECT),
+        },
     }
     COMMENT_CREATION_TABLE = CommentCreationTable.COMMENT_COMMAND_ONLY
     COMMENT_CREATION_VIEW = CommentCreationView.COMMENT_COMMAND_ONLY

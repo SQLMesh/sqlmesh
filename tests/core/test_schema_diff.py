@@ -2014,6 +2014,31 @@ def test_snowflake_string_synonyms_are_not_a_type_change(current_type: str, new_
     assert operations == []
 
 
+@pytest.mark.parametrize("type_name", ["TEXT", "VARCHAR", "STRING"])
+def test_duckdb_string_synonyms_are_not_a_type_change(type_name: str):
+    # These names all parse to TEXT in the DuckDB dialect. VARCHAR built without a dialect is the
+    # type SQLGlot gives string functions and literals
+    differ = get_schema_differ("duckdb")
+    text = exp.DataType.build(type_name, dialect="duckdb")
+    varchar = exp.DataType.build("VARCHAR")
+    assert differ.compare_columns("apply_to_table", {"name": text}, {"name": varchar}) == []
+    assert differ.compare_columns("apply_to_table", {"name": varchar}, {"name": text}) == []
+
+
+def test_duckdb_string_synonyms_real_type_change():
+    # INT is a different type in DuckDB, so the VARCHAR synonym must not match it
+    differ = get_schema_differ("duckdb")
+    operations = differ.compare_columns(
+        "apply_to_table",
+        {"name": exp.DataType.build("VARCHAR")},
+        {"name": exp.DataType.build("INT")},
+    )
+    assert [op.expression.sql(dialect="duckdb") for op in operations] == [
+        "ALTER TABLE apply_to_table DROP COLUMN name",
+        "ALTER TABLE apply_to_table ADD COLUMN name INT",
+    ]
+
+
 def test_ignore_destructive_edge_cases():
     """Test edge cases for ignore_destructive behavior."""
     schema_differ = SchemaDiffer(support_positional_add=True)
