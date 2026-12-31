@@ -11,7 +11,7 @@ import time_machine
 from pytest_mock.plugin import MockerFixture
 from sqlglot import exp
 
-from sqlmesh.core import constants as c, renderer
+from sqlmesh.core import analytics, constants as c, renderer
 from sqlmesh.core.config import EnvironmentSuffixTarget
 from sqlmesh.core.dialect import parse_one
 from sqlmesh.core.engine_adapter import create_engine_adapter
@@ -2922,7 +2922,7 @@ def test_first_migration_failure(duck_conn, mocker: MockerFixture, tmp_path) -> 
     mocker.patch.object(state_sync.migrator, "_migrate_rows", side_effect=Exception("mocked error"))
     with pytest.raises(
         SQLMeshError,
-        match="SQLMesh migration failed.",
+        match=r"SQLMesh migration failed: mocked error",
     ):
         state_sync.migrate()
     assert not state_sync.engine_adapter.table_exists(state_sync.snapshot_state.snapshots_table)
@@ -2931,6 +2931,69 @@ def test_first_migration_failure(duck_conn, mocker: MockerFixture, tmp_path) -> 
     )
     assert not state_sync.engine_adapter.table_exists(state_sync.version_state.versions_table)
     assert not state_sync.engine_adapter.table_exists(state_sync.interval_state.intervals_table)
+
+
+def test_migration_failure_with_rollback_failure(
+    duck_conn, mocker: MockerFixture, tmp_path, caplog
+) -> None:
+    """On an existing state whose backups are unusable, a failed migration must
+    surface the rollback failure too: console warning, log record, and the
+    rollback error folded into the raised message."""
+    state_sync = EngineAdapterStateSync(
+        create_engine_adapter(lambda: duck_conn, "duckdb"),
+        schema=c.SQLMESH,
+        cache_dir=tmp_path / c.CACHE,
+    )
+    mocker.patch.object(state_sync.migrator, "_migrate_rows", side_effect=Exception("mocked error"))
+    # Simulate an existing state: schema_version != 0, so rollback() takes the
+    # restore-from-backups branch, while the backup tables don't exist and it
+    # raises instead of cleaning up.
+    mocker.patch.object(
+        state_sync.migrator.version_state,
+        "get_versions",
+        return_value=Versions(schema_version=1),
+    )
+    mocker.patch.object(
+        state_sync.migrator, "_apply_migrations", return_value=["pending_migration"]
+    )
+    warning = mocker.spy(state_sync.migrator.console, "log_warning")
+    with pytest.raises(
+        SQLMeshError,
+        match=r"SQLMesh migration failed: mocked error\. Rolling back to the previous state also failed: There are no prior migrations to roll back to\.",
+    ):
+        state_sync.migrate()
+    warning.assert_any_call(
+        "Migration rollback failed, state may be partially migrated. Check the logs."
+    )
+    assert "Migration rollback failed." in caplog.text
+    assert not state_sync.engine_adapter.table_exists(state_sync.snapshot_state.snapshots_table)
+    assert not state_sync.engine_adapter.table_exists(
+        state_sync.environment_state.environments_table
+    )
+    assert not state_sync.engine_adapter.table_exists(state_sync.version_state.versions_table)
+    assert not state_sync.engine_adapter.table_exists(state_sync.interval_state.intervals_table)
+
+
+@pytest.mark.parametrize("reporting_error", [None, RuntimeError("reporting failed")])
+def test_migration_failure_after_update_versions(
+    duck_conn, mocker: MockerFixture, tmp_path, reporting_error: t.Optional[Exception]
+) -> None:
+    state_sync = EngineAdapterStateSync(
+        create_engine_adapter(lambda: duck_conn, "duckdb"),
+        schema=c.SQLMESH,
+        cache_dir=tmp_path / c.CACHE,
+    )
+    # Reporting a failure can itself fail. The first exception must survive either way.
+    original_error = RuntimeError("mocked error")
+    on_migration_end = mocker.patch.object(
+        analytics.collector,
+        "on_migration_end",
+        side_effect=[original_error, reporting_error],
+    )
+    with pytest.raises(SQLMeshError, match=r"SQLMesh migration failed: mocked error") as exc_info:
+        state_sync.migrate()
+    assert on_migration_end.call_count == 2
+    assert exc_info.value.__cause__ is original_error
 
 
 def test_migrate_rows(state_sync: EngineAdapterStateSync, mocker: MockerFixture) -> None:
