@@ -19,9 +19,8 @@ from __future__ import annotations
 import contextlib
 import logging
 import typing as t
-from pathlib import Path
 from datetime import datetime
-
+from pathlib import Path
 
 from sqlmesh.core.console import Console, get_console
 from sqlmesh.core.engine_adapter import EngineAdapter
@@ -45,6 +44,8 @@ from sqlmesh.core.state_sync.base import (
     StateSync,
     Versions,
 )
+from sqlmesh.core.state_sync.checkpoint import RefreshCheckpoint
+from sqlmesh.core.state_sync.db.checkpoint import CheckpointState
 from sqlmesh.core.state_sync.common import (
     EnvironmentsChunk,
     SnapshotsChunk,
@@ -95,8 +96,10 @@ class EngineAdapterStateSync(StateSync):
         self.environment_state = EnvironmentState(engine_adapter, schema=schema)
         self.snapshot_state = SnapshotState(engine_adapter, schema=schema, cache_dir=cache_dir)
         self.version_state = VersionState(engine_adapter, schema=schema)
+        self.checkpoint_state = CheckpointState(engine_adapter, schema)
         self.migrator = StateMigrator(
             engine_adapter,
+            checkpoint_table=self.checkpoint_state.table,
             version_state=self.version_state,
             snapshot_state=self.snapshot_state,
             environment_state=self.environment_state,
@@ -313,6 +316,23 @@ class EngineAdapterStateSync(StateSync):
     def nodes_exist(self, names: t.Iterable[str], exclude_external: bool = False) -> t.Set[str]:
         return self.snapshot_state.nodes_exist(names, exclude_external)
 
+    @transactional()
+    def delete_refresh_checkpoints(self, target: str) -> None:
+        self.checkpoint_state.delete_target(target)
+
+    def get_refresh_checkpoint(self, target: str) -> t.Optional[RefreshCheckpoint]:
+        return self.checkpoint_state.get(target)
+
+    @transactional()
+    def update_refresh_checkpoint(
+        self,
+        environment: str,
+        target: str,
+        expected: t.Optional[RefreshCheckpoint],
+        checkpoint: t.Optional[RefreshCheckpoint],
+    ) -> None:
+        self.checkpoint_state.update(environment, target, expected, checkpoint)
+
     def remove_state(self, including_backup: bool = False) -> None:
         """Removes the state store objects."""
         for table in (
@@ -321,6 +341,7 @@ class EngineAdapterStateSync(StateSync):
             self.environment_state.environments_table,
             self.environment_state.environment_statements_table,
             self.interval_state.intervals_table,
+            self.checkpoint_state.table,
             self.version_state.versions_table,
         ):
             self.engine_adapter.drop_table(table)

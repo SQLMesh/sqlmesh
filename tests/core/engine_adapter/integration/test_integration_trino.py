@@ -82,3 +82,49 @@ def test_macros_in_physical_properties(
         p for p in parsed_create_sql.find_all(exp.Property) if "sorted_by" in p.sql(dialect="trino")
     )
     assert sorted_by_property.sql(dialect="trino") == "sorted_by=ARRAY['col_a ASC NULLS FIRST']"
+
+
+def test_iceberg_partition_move(ctx: TestContext, engine_adapter: TrinoEngineAdapter):
+    from sqlmesh.core.table_changes import ChangeWindow
+
+    if "iceberg" not in ctx.gateway:
+        pytest.skip("Requires the Iceberg connector")
+
+    schema = ctx.schema()
+    engine_adapter.create_schema(schema)
+    name = f"{schema}.partition_move"
+    engine_adapter.execute(
+        f"CREATE TABLE {name} WITH (partitioning = ARRAY['day_id']) AS SELECT 1 AS day_id, 42 AS id"
+    )
+    reader = engine_adapter.iceberg_change_reader()
+    before = reader.current_version(name)
+    engine_adapter.execute(f"UPDATE {name} SET day_id = 2 WHERE id = 42")
+    after = reader.current_version(name)
+    changes = reader.discover(ChangeWindow(name, "day_id", before, after))
+    assert changes.partitions == {1, 2}
+    pinned = engine_adapter.pin_iceberg_snapshot(exp.to_table(name), before)
+    row = engine_adapter.fetchone(exp.select("day_id").from_(pinned))
+    assert row and row[0] == 1
+    row = engine_adapter.fetchone(exp.select("day_id").from_(name))
+    assert row and row[0] == 2
+
+
+def test_iceberg_partition_replace(ctx: TestContext, engine_adapter: TrinoEngineAdapter):
+    if "iceberg" not in ctx.gateway:
+        pytest.skip("Requires the Iceberg connector")
+    schema = ctx.schema()
+    engine_adapter.create_schema(schema)
+    target = f"{schema}.orders_target"
+    source = f"{schema}.orders_source"
+    engine_adapter.execute(
+        f"CREATE TABLE {target} WITH (partitioning = ARRAY['day_id']) AS "
+        "SELECT * FROM (VALUES (1,1),(1,2),(2,3),(3,4)) r(day_id, id)"
+    )
+    engine_adapter.execute(
+        f"CREATE TABLE {source} AS SELECT * FROM (VALUES (2,5),(2,6),(3,7),(4,8)) r(day_id,id)"
+    )
+    query = exp.select("day_id", "id").from_(source)
+    for _ in range(2):
+        engine_adapter.replace_iceberg_partitions(target, query, "day_id", {1, 2, 4})
+        rows = engine_adapter.fetchall(f"SELECT day_id, id FROM {target} ORDER BY 1, 2")
+        assert [tuple(row) for row in rows] == [(2, 5), (2, 6), (3, 4), (4, 8)]

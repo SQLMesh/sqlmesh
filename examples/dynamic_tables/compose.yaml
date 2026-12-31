@@ -1,0 +1,44 @@
+name: sqlmesh-dynamic-demo
+services:
+  state:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: demo
+      POSTGRES_DB: sqlmesh
+    ports: ["127.0.0.1:15432:5432"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 3s
+      retries: 30
+  minio:
+    image: bitnamilegacy/minio@sha256:451fe6858cb770cc9d0e77ba811ce287420f781c7c1b806a386f6896471a349c
+    environment:
+      MINIO_ROOT_USER: demo
+      MINIO_ROOT_PASSWORD: demo-secret
+      MINIO_DEFAULT_BUCKETS: warehouse
+    ports: ["127.0.0.1:19000:9000"]
+  rest:
+    image: tabulario/iceberg-rest:1.6.0
+    depends_on:
+      state:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    environment:
+      AWS_ACCESS_KEY_ID: demo
+      AWS_SECRET_ACCESS_KEY: demo-secret
+      AWS_REGION: us-east-1
+      CATALOG_URI: jdbc:postgresql://state:5432/sqlmesh
+      CATALOG_JDBC_USER: postgres
+      CATALOG_JDBC_PASSWORD: demo
+      CATALOG_WAREHOUSE: s3://warehouse/
+      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+      CATALOG_S3_ENDPOINT: http://minio:9000
+      CATALOG_S3_PATH__STYLE__ACCESS: "true"
+    ports: ["127.0.0.1:18181:8181"]
+  trino:
+    image: trinodb/trino:475
+    depends_on: [rest]
+    ports: ["127.0.0.1:18081:8080"]
+    volumes:
+      - ./iceberg.properties:/etc/trino/catalog/iceberg.properties:ro

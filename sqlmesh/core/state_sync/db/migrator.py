@@ -62,6 +62,7 @@ class StateMigrator:
         snapshot_state: SnapshotState,
         environment_state: EnvironmentState,
         interval_state: IntervalState,
+        checkpoint_table: exp.Table,
         console: t.Optional[Console] = None,
     ):
         self.engine_adapter = engine_adapter
@@ -71,12 +72,14 @@ class StateMigrator:
         self.environment_state = environment_state
         self.interval_state = interval_state
 
+        self.checkpoint_table = checkpoint_table
         self._state_tables = [
             self.snapshot_state.snapshots_table,
             self.environment_state.environments_table,
             self.version_state.versions_table,
         ]
         self._optional_state_tables = [
+            checkpoint_table,
             self.interval_state.intervals_table,
             self.snapshot_state.auto_restatements_table,
             self.environment_state.environment_statements_table,
@@ -156,6 +159,10 @@ class StateMigrator:
             for optional_table in self._optional_state_tables:
                 if self.engine_adapter.table_exists(_backup_table_name(optional_table)):
                     self._restore_table(optional_table, _backup_table_name(optional_table))
+
+            # Pre-103 state has no checkpoint backup. Never reuse later refreshes on upgrade.
+            if self.version_state.get_versions().schema_version < 103:
+                self.engine_adapter.drop_table(self.checkpoint_table)
 
         logger.info("Migration rollback successful.")
 
