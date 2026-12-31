@@ -11,6 +11,7 @@ from sqlmesh.core.macros import RuntimeStage
 from sqlmesh.core.model import load_sql_based_model
 from sqlmesh.core.model.definition import AuditResult, SqlModel
 from sqlmesh.core.model.kind import (
+    EmbeddedKind,
     IncrementalByTimeRangeKind,
     IncrementalByUniqueKeyKind,
     TimeColumn,
@@ -1367,6 +1368,43 @@ def test_snapshot_evaluation_failure_reports_no_duration(
     update_args = console.update_snapshot_evaluation_progress.call_args.args
     assert update_args[:3] == (snapshot, interval, 0)
     assert update_args[3] is None
+
+
+def test_scheduler_passes_non_parent_embedded_snapshots_to_audits_only(
+    mocker: MockerFixture, make_snapshot: t.Callable
+) -> None:
+    embedded_snapshot = make_snapshot(
+        SqlModel(name="db.embedded", kind=EmbeddedKind(), query=parse_one("SELECT 1 AS id"))
+    )
+    sibling_snapshot = make_snapshot(SqlModel(name="db.sibling", query=parse_one("SELECT 1 AS id")))
+    target_snapshot = make_snapshot(SqlModel(name="db.target", query=parse_one("SELECT 1 AS id")))
+    snapshots = [embedded_snapshot, sibling_snapshot, target_snapshot]
+    for snapshot in snapshots:
+        snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    evaluator = mocker.MagicMock()
+    evaluator.audit.return_value = []
+    scheduler = Scheduler(
+        snapshots=snapshots,
+        snapshot_evaluator=evaluator,
+        state_sync=mocker.MagicMock(),
+        default_catalog=None,
+    )
+
+    scheduler.evaluate(
+        target_snapshot,
+        start="2023-01-01",
+        end="2023-01-01",
+        execution_time="2023-01-02",
+        deployability_index=DeployabilityIndex.all_deployable(),
+        batch_index=0,
+    )
+
+    assert set(evaluator.evaluate.call_args.kwargs["snapshots"]) == {target_snapshot.name}
+    assert set(evaluator.audit.call_args.kwargs["snapshots"]) == {
+        target_snapshot.name,
+        embedded_snapshot.name,
+    }
 
 
 def test_scheduler_audit_selected_snapshots_and_no_interval_mutation(

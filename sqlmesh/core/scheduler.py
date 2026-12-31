@@ -133,6 +133,13 @@ class Scheduler:
         self.snapshots = {s.snapshot_id: s for s in snapshots}
         self.snapshots_by_name = {snapshot.name: snapshot for snapshot in self.snapshots.values()}
         self.snapshot_per_version = _resolve_one_snapshot_per_version(self.snapshots.values())
+        # Audits may reference embedded models which aren't parents of the audited model. These
+        # must be available for expansion when rendering, otherwise their logical names are used.
+        self._embedded_snapshots_by_name = {
+            name: snapshot
+            for name, snapshot in self.snapshots_by_name.items()
+            if snapshot.is_embedded
+        }
         self.default_catalog = default_catalog
         self.snapshot_evaluator = snapshot_evaluator
         self.max_workers = max_workers
@@ -251,7 +258,7 @@ class Scheduler:
             start=start,
             end=end,
             execution_time=execution_time,
-            snapshots=snapshots,
+            snapshots={**self._embedded_snapshots_by_name, **snapshots},
             deployability_index=deployability_index,
             wap_id=wap_id,
             **kwargs,
@@ -586,6 +593,7 @@ class Scheduler:
 
                         if audit_only:
                             audit_snapshots = {
+                                **self._embedded_snapshots_by_name,
                                 snapshot.name: snapshot,
                                 **{
                                     self.snapshots[p_id].name: self.snapshots[p_id]

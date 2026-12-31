@@ -635,6 +635,112 @@ def test_audit_only_embedded_parent(tmp_path: Path):
     context.plan("prod", no_prompts=True, auto_apply=True)
 
 
+@pytest.mark.parametrize("environment", ["prod", "dev"])
+@pytest.mark.parametrize("embedded_id, expected_count", [(1, 0), (2, 1)])
+def test_audit_only_embedded_model_referenced_only_by_audit(
+    tmp_path: Path,
+    mocker: MockerFixture,
+    environment: str,
+    embedded_id: int,
+    expected_count: int,
+):
+    """The audit references a (nested) embedded model which the audited model's query does not."""
+    _write_files(
+        tmp_path,
+        {
+            "audits/matches_parent.sql": _MATCHES_PARENT_AUDIT,
+            "models/emb_base.sql": f"""
+                MODEL (name test.emb_base, kind EMBEDDED);
+                SELECT {embedded_id} AS id
+            """,
+            "models/emb_mid.sql": """
+                MODEL (name test.emb_mid, kind EMBEDDED);
+                SELECT id FROM test.emb_base
+            """,
+            "models/other.sql": """
+                MODEL (name test.other, kind FULL);
+                SELECT 1 AS id
+            """,
+            "models/emb_unrelated.sql": """
+                MODEL (name test.emb_unrelated, kind EMBEDDED);
+                SELECT id FROM test.other
+            """,
+            "models/target.sql": """
+                MODEL (name test.target, kind FULL);
+                SELECT 1 AS id
+            """,
+        },
+    )
+
+    context = Context(paths=tmp_path, config=Config())
+    context.plan("prod", no_prompts=True, auto_apply=True)
+
+    _write_files(
+        tmp_path,
+        {
+            "models/target.sql": """
+                MODEL (
+                    name test.target,
+                    kind FULL,
+                    audits (matches_parent(parent_model := test.emb_mid))
+                );
+                SELECT 1 AS id
+            """,
+        },
+    )
+    context.load()
+
+    audit_stage_spy = mocker.spy(BuiltInPlanEvaluator, "visit_audit_only_run_stage")
+    backfill_stage_spy = mocker.spy(BuiltInPlanEvaluator, "visit_backfill_stage")
+    audit_spy = mocker.spy(SnapshotEvaluator, "_audit")
+
+    if expected_count:
+        with pytest.raises(PlanError):
+            context.plan(environment, no_prompts=True, auto_apply=True)
+    else:
+        context.plan(environment, no_prompts=True, auto_apply=True)
+
+    assert audit_stage_spy.call_count == 1
+    assert all(not call.args[1].snapshot_to_intervals for call in backfill_stage_spy.call_args_list)
+    # The audit query ran against the embedded model's data, as opposed to failing to execute.
+    assert audit_spy.spy_return.count == expected_count
+
+
+@pytest.mark.parametrize("embedded_source", ["test.source", "test.target"])
+def test_backfill_audit_embedded_model_referenced_only_by_audit(
+    tmp_path: Path, mocker: MockerFixture, embedded_source: str
+):
+    """The embedded model selects from a parent of the audited model, or from the audited model."""
+    _write_files(
+        tmp_path,
+        {
+            "audits/matches_parent.sql": _MATCHES_PARENT_AUDIT,
+            "models/source.sql": """
+                MODEL (name test.source, kind FULL);
+                SELECT 1 AS id
+            """,
+            "models/emb.sql": f"""
+                MODEL (name test.emb, kind EMBEDDED);
+                SELECT id FROM {embedded_source}
+            """,
+            "models/target.sql": """
+                MODEL (
+                    name test.target,
+                    kind FULL,
+                    audits (matches_parent(parent_model := test.emb))
+                );
+                SELECT id FROM test.source
+            """,
+        },
+    )
+
+    context = Context(paths=tmp_path, config=Config())
+    audit_spy = mocker.spy(SnapshotEvaluator, "_audit")
+    context.plan("prod", no_prompts=True, auto_apply=True)
+
+    assert audit_spy.spy_return.count == 0
+
+
 def test_audit_only_preserves_incremental_by_unique_key_historical_rows(
     tmp_path: Path, mocker: MockerFixture
 ):
