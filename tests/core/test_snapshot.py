@@ -1987,6 +1987,50 @@ def test_categorize_change_sql_additive_projection_edge_cases(make_snapshot):
             SnapshotChangeCategory.NON_BREAKING,
             id="scalar-subquery-aggregate",
         ),
+        pytest.param(
+            "WITH x AS (SELECT id FROM t) SELECT id FROM (SELECT * FROM x UNION SELECT * FROM x) AS q",
+            "WITH x AS (SELECT id, v FROM t) SELECT id FROM (SELECT * FROM x UNION SELECT * FROM x) AS q",
+            None,
+            id="star-union-cte-addition",
+        ),
+        pytest.param(
+            "WITH x AS (SELECT id FROM t) SELECT id FROM (SELECT * FROM x EXCEPT SELECT * FROM x) AS q",
+            "WITH x AS (SELECT id, v FROM t) SELECT id FROM (SELECT * FROM x EXCEPT SELECT * FROM x) AS q",
+            None,
+            id="star-except-cte-addition",
+        ),
+        pytest.param(
+            "WITH x AS (SELECT id FROM t) SELECT id FROM (SELECT * FROM x UNION ALL SELECT * FROM x) AS q",
+            "WITH x AS (SELECT id, v FROM t) SELECT id FROM (SELECT * FROM x UNION ALL SELECT * FROM x) AS q",
+            None,
+            id="star-union-all-cte-addition",
+        ),
+        pytest.param(
+            "WITH x AS (SELECT id FROM t) SELECT id FROM (SELECT * FROM x GROUP BY ALL) AS q",
+            "WITH x AS (SELECT id, v FROM t) SELECT id FROM (SELECT * FROM x GROUP BY ALL) AS q",
+            None,
+            id="star-group-by-all-cte-addition",
+        ),
+        pytest.param(
+            "WITH x AS (SELECT id FROM t) SELECT id FROM (SELECT * FROM x) AS q",
+            "WITH x AS (SELECT id, v FROM t) SELECT id FROM (SELECT * FROM x) AS q",
+            SnapshotChangeCategory.NON_BREAKING,
+            id="star-cte-addition-without-set-operation",
+        ),
+        pytest.param(
+            "SELECT id FROM (SELECT * FROM t UNION SELECT * FROM u) AS q",
+            "SELECT id, 1 AS marker FROM (SELECT * FROM t UNION SELECT * FROM u) AS q",
+            SnapshotChangeCategory.NON_BREAKING,
+            id="outer-addition-above-star-union",
+        ),
+        pytest.param(
+            "WITH x AS (SELECT id FROM t), y AS (SELECT * FROM t UNION SELECT * FROM u) "
+            "SELECT x.id FROM x JOIN y ON x.id = y.id",
+            "WITH x AS (SELECT id, v FROM t), y AS (SELECT * FROM t UNION SELECT * FROM u) "
+            "SELECT x.id FROM x JOIN y ON x.id = y.id",
+            SnapshotChangeCategory.NON_BREAKING,
+            id="cte-addition-beside-star-union",
+        ),
     ],
 )
 def test_categorize_change_sql_nested_projection_additions(
