@@ -114,8 +114,8 @@ def test_expand_metrics():
 
     metric_d = metrics["d"]
     assert metric_d.expression.sql() == "c + 1"
-    assert metric_d.expanded.sql() == "SUM(model.x) AS a / COUNT(DISTINCT model.y) AS b + 1"
-    assert metric_d.formula.sql() == "a / b + 1 AS d"
+    assert metric_d.expanded.sql() == "(SUM(model.x) AS a / COUNT(DISTINCT model.y) AS b) + 1"
+    assert metric_d.formula.sql() == "(a / b) + 1 AS d"
 
     assert metric_d.aggs == {
         d.parse_one("SUM(model.x) AS a"): ("model", ()),
@@ -162,3 +162,39 @@ def test_get_measure_and_dim_tables():
     # A column that only appears in the ORDER BY clause cannot be the measure.
     with pytest.raises(ConfigError, match="Could not infer a measures table"):
         _get_measure_and_dim_tables(d.parse_one("ARRAY_AGG(1 ORDER BY b.y)"))
+
+
+def test_expand_metrics_keeps_precedence():
+    metas = {}
+    for expression in d.parse(
+        """
+    METRIC (name a, expression SUM(model.a));
+    METRIC (name b, expression SUM(model.b));
+    METRIC (name c, expression SUM(model.c));
+    METRIC (name total, expression a + b);
+    METRIC (name ratio, expression c / total);
+    """
+    ):
+        meta = load_metric_ddl(expression, dialect="")
+        metas[meta.name] = meta
+
+    ratio = expand_metrics(metas)["ratio"]
+    assert ratio.expanded.sql() == "SUM(model.c) AS c / (SUM(model.a) AS a + SUM(model.b) AS b)"
+    assert ratio.formula.sql() == "c / (a + b) AS ratio"
+
+
+def test_expand_metric_that_only_references_another_metric():
+    metas = {}
+    for expression in d.parse(
+        """
+    METRIC (name a, expression SUM(model.a));
+    METRIC (name renamed, expression a);
+    """
+    ):
+        meta = load_metric_ddl(expression, dialect="")
+        metas[meta.name] = meta
+
+    renamed = expand_metrics(metas)["renamed"]
+    assert renamed.expanded.sql() == "SUM(model.a) AS a"
+    assert renamed.formula.sql() == "a AS renamed"
+    assert list(renamed.aggs.values()) == [("model", ())]

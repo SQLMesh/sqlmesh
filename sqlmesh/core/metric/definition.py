@@ -124,12 +124,19 @@ class MetricMeta(PydanticModel, frozen=True):
             )
 
         if metric_refs:
-            expanded = self.expression.copy()
-            for column in expanded.find_all(exp.Column):
-                metric = metric_refs.get(column)
 
-                if metric:
-                    column.replace(metric.expanded.copy())
+            def expand_ref(node: exp.Expr) -> exp.Expr:
+                ref_metric = metric_refs.get(node) if isinstance(node, exp.Column) else None
+                if not ref_metric:
+                    return node
+
+                ref_expanded = ref_metric.expanded.copy()
+                # Without parentheses, c / total would become c / a + b when total is a + b
+                if node.parent and isinstance(ref_expanded, exp.Binary):
+                    return exp.paren(ref_expanded, copy=False)
+                return ref_expanded
+
+            expanded = self.expression.transform(expand_ref)
         else:
             expanded = exp.alias_(self.expression, self.name)
 
