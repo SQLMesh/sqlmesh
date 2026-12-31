@@ -329,3 +329,33 @@ def test_delete_expired_snapshots_common_function_batching(
     # Verify all snapshots were deleted in the end
     remaining = state_sync.get_snapshots(snapshots)
     assert len(remaining) == 0
+
+
+def test_dynamic_checkpoint_cleanup_after_drop(state_sync, make_snapshot, mocker):
+    from sqlmesh.core.model import DynamicTableKind
+    from sqlmesh.core.state_sync.checkpoint import RefreshCheckpoint
+
+    snapshot = make_snapshot(
+        SqlModel(name="db.out", kind=DynamicTableKind(), query=parse_one("SELECT id FROM db.src"))
+    )
+    snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    snapshot.ttl = "in 10 seconds"
+    snapshot.updated_ts = now_timestamp() - 20000
+    state_sync.push_snapshots([snapshot])
+    target = snapshot.table_name()
+    checkpoint = RefreshCheckpoint("v1", (("db.src", "day", "1"),))
+    state_sync.update_refresh_checkpoint("prod", target, None, checkpoint)
+    evaluator = mocker.Mock()
+
+    def cleanup(target_snapshots, on_complete):
+        assert any(not task.dev_table_only for task in target_snapshots)
+        assert state_sync.get_refresh_checkpoint(target) == checkpoint
+        on_complete(target)
+
+    evaluator.cleanup.side_effect = RuntimeError("drop failed")
+    assert delete_expired_snapshots(state_sync, evaluator, current_ts=now_timestamp())
+    assert state_sync.get_refresh_checkpoint(target) == checkpoint
+
+    evaluator.cleanup.side_effect = cleanup
+    assert not delete_expired_snapshots(state_sync, evaluator, current_ts=now_timestamp())
+    assert state_sync.get_refresh_checkpoint(target) is None
