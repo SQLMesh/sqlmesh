@@ -10,6 +10,8 @@ from sqlglot.helper import seq_get
 from tenacity import retry, wait_fixed, stop_after_attempt, retry_if_result
 
 from sqlmesh.core.dialect import schema_, to_schema
+from sqlmesh.core.engine_adapter.iceberg import TrinoIcebergReader
+from sqlmesh.core.table_changes import DynamicTableSupport
 from sqlmesh.core.engine_adapter.mixins import (
     GetCurrentCatalogFromFunctionMixin,
     HiveMetastoreTablePropertiesMixin,
@@ -144,6 +146,36 @@ class TrinoEngineAdapter(
             yield
         finally:
             self.execute("RESET SESSION AUTHORIZATION")
+
+    def dynamic_table_support(self, target: str, sources: t.Iterable[str]) -> DynamicTableSupport:
+        tables = list(sources)
+        for name in [target, *tables]:
+            table = exp.to_table(name, dialect=self.dialect)
+            connector = self.get_catalog_type_from_table(table)
+            if connector.lower() != "iceberg":
+                return DynamicTableSupport(
+                    unsupported_reason=f"{name} uses the {connector} connector, expected Iceberg"
+                )
+        if not tables:
+            return DynamicTableSupport(unsupported_reason="no physical input tables")
+        return DynamicTableSupport(
+            reader=self.iceberg_change_reader(),
+            pin=self.pin_iceberg_snapshot,
+        )
+
+    def iceberg_change_reader(self) -> TrinoIcebergReader:
+        return TrinoIcebergReader(self)
+
+    def pin_iceberg_snapshot(self, table: exp.Table, version: str) -> exp.Table:
+        """Return a pinned copy, preserving aliases on the rendered source."""
+        if table.args.get("version"):
+            raise SQLMeshError("Source already specifies a version")
+        pinned = table.copy()
+        pinned.set(
+            "version",
+            exp.Version(this="VERSION", kind="AS OF", expression=exp.Literal.number(int(version))),
+        )
+        return pinned
 
     def replace_query(
         self,

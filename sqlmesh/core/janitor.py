@@ -164,11 +164,24 @@ def delete_expired_snapshots(
             len(batch.expired_snapshot_ids),
             end_info,
         )
+        dynamic_targets = {
+            task.snapshot.table_name(is_deployable=deployable)
+            for task in batch.cleanup_tasks
+            if task.snapshot.is_dynamic_table
+            for deployable in ([False] if task.dev_table_only else [False, True])
+        }
+
+        def on_drop(target: str) -> None:
+            if target in dynamic_targets:
+                state_sync.delete_refresh_checkpoints(target)
+            if console:
+                console.update_cleanup_progress(target)
+
         cleanup_succeeded = True
         try:
             snapshot_evaluator.cleanup(
                 target_snapshots=batch.cleanup_tasks,
-                on_complete=console.update_cleanup_progress if console else None,
+                on_complete=on_drop,
             )
         except Exception as failed_drops:
             message = f"Failed to clean up: {failed_drops}"
