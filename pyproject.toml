@@ -79,6 +79,7 @@ dev = [
     "google-cloud-bigquery",
     "google-cloud-bigquery-storage",
     "httpx2",
+    "jsonschema>=4.18",
     "mypy~=1.13.0",
     "numpy",
     "pandas-stubs",
