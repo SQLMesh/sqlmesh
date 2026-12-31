@@ -1084,6 +1084,32 @@ def test_macro_union(assert_exp_eq, macro_evaluator: MacroEvaluator):
     assert_exp_eq(macro_evaluator.transform(parse_one(sql)), expected_sql)
 
 
+@pytest.mark.parametrize(
+    "dialect, column, projection",
+    [
+        ("duckdb", "a", "CAST(a AS INT) AS a"),
+        ("duckdb", "first name", 'CAST("first name" AS INT) AS "first name"'),
+        ("bigquery", "b-c", "CAST(`b-c` AS INT64) AS `b-c`"),
+        ("snowflake", "A", "CAST(A AS INT) AS A"),
+        ("snowflake", "lower", 'CAST("lower" AS INT) AS "lower"'),
+    ],
+)
+def test_union_quotes_columns(dialect: str, column: str, projection: str):
+    schema = MappingSchema(dialect=dialect, normalize=False)
+    tables = [d.normalize_model_name(name, None, dialect) for name in ("foo", "bar")]
+    for table in tables:
+        schema.add_table(table, {column: "INT"}, dialect=dialect)
+
+    evaluator = MacroEvaluator(dialect, schema=schema)
+    query = evaluator.transform(d.parse_one("SELECT * FROM (@UNION('all', foo, bar))", dialect))
+
+    assert isinstance(query, exp.Query)
+    assert (
+        query.sql(dialect)
+        == f"SELECT * FROM (SELECT {projection} FROM foo UNION ALL SELECT {projection} FROM bar)"
+    )
+
+
 def test_resolve_template_literal():
     parsed_sql = parse_one(
         "@resolve_template('s3://data-bucket/prod/@{catalog_name}/@{schema_name}/@{table_name}')"

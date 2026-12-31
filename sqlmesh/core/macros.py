@@ -1165,11 +1165,18 @@ def union(
         )
     }
 
-    projections = [
-        exp.cast(column, type_, dialect=evaluator.dialect).as_(column)
-        for column, type_ in evaluator.columns_to_types(tables[0]).items()
-        if column in columns
-    ]
+    projections = []
+    for column, column_type in evaluator.columns_to_types(tables[0]).items():
+        if column in columns:
+            identifier = exp.to_identifier(column)
+            # Quote names that the engine would otherwise resolve to a different column
+            if normalize_identifiers(identifier.copy(), dialect=evaluator.dialect).name != column:
+                identifier.set("quoted", True)
+            projections.append(
+                exp.cast(exp.column(identifier), column_type, dialect=evaluator.dialect).as_(
+                    identifier
+                )
+            )
 
     # Skip the union if condition is False
     if condition == False:
