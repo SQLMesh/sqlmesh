@@ -1,5 +1,8 @@
 # SQLMesh Visual Studio Code Extension
 
+> [!WARNING]
+> The SQLMesh VSCode extension is deprecated and will be removed in a future version.
+
 **Transform your data engineering workflow with intelligent SQL development and powerful lineage visualization.**
 
 ## Overview
