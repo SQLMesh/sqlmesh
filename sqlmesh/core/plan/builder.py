@@ -16,7 +16,11 @@ from sqlmesh.core.config import (
 )
 from sqlmesh.core.context_diff import ContextDiff
 from sqlmesh.core.environment import EnvironmentNamingInfo
-from sqlmesh.core.plan.common import should_force_rebuild, is_breaking_kind_change
+from sqlmesh.core.plan.common import (
+    should_force_rebuild,
+    is_breaking_kind_change,
+    calculate_start_override_per_model,
+)
 from sqlmesh.core.plan.definition import (
     Plan,
     SnapshotMapping,
@@ -103,6 +107,9 @@ class PlanBuilder:
             environment state, or to use whatever snapshots are in the current environment state even if
             the environment is not finalized.
         start_override_per_model: A mapping of model FQNs to target start dates.
+            Used when min_intervals is zero.
+        min_intervals: Derive target starts from the current plan bounds to cover at least
+            this many intervals per model, replacing any static start map.
         end_override_per_model: A mapping of model FQNs to target end dates.
         ignore_cron: Whether to ignore the node's cron schedule when computing missing intervals.
         explain: Whether to explain the plan instead of applying it.
@@ -146,6 +153,7 @@ class PlanBuilder:
         console: t.Optional[PlanBuilderConsole] = None,
         user_provided_flags: t.Optional[t.Dict[str, UserProvidedFlags]] = None,
         selected_models: t.Optional[t.Set[str]] = None,
+        min_intervals: int = 0,
     ):
         self._context_diff = context_diff
         self._no_gaps = no_gaps
@@ -167,6 +175,7 @@ class PlanBuilder:
         self._ensure_finalized_snapshots = ensure_finalized_snapshots
         self._ignore_cron = ignore_cron
         self._start_override_per_model = start_override_per_model
+        self._min_intervals = min_intervals
         self._end_override_per_model = end_override_per_model
         self._environment_ttl = environment_ttl
         self._categorizer_config = categorizer_config or CategorizerConfig()
@@ -183,7 +192,11 @@ class PlanBuilder:
         # ref: https://github.com/SQLMesh/sqlmesh/pull/4702#discussion_r2140696156
         self._execution_time = execution_time
 
-        self._backfill_models = backfill_models
+        self._backfill_models = (
+            set(backfill_models)
+            if min_intervals and backfill_models is not None
+            else backfill_models
+        )
         self._end = end or default_end
         self._default_start = default_start
         self._apply = apply
@@ -322,11 +335,28 @@ class PlanBuilder:
         self._categorize_snapshots(dag, indirectly_modified)
         self._adjust_snapshot_intervals()
 
+        # Explicit ends bypass production caps for both minimum starts and missing intervals.
+        end_override_per_model = None if self.override_end else self._end_override_per_model
+        start_override_per_model = self._start_override_per_model
+        if self._min_intervals:
+            # Backfill selections can include local models absent from the plan.
+            start_override_per_model = calculate_start_override_per_model(
+                self._min_intervals,
+                self.start if self.override_start else self._default_start,
+                self.end,
+                self.execution_time,
+                set(self._backfill_models).intersection(self._model_fqn_to_snapshot)
+                if self._backfill_models is not None
+                else None,
+                self._model_fqn_to_snapshot,
+                end_override_per_model,
+            )
+
         deployability_index = (
             DeployabilityIndex.create(
                 self._context_diff.snapshots.values(),
                 start=self._start,
-                start_override_per_model=self._start_override_per_model,
+                start_override_per_model=start_override_per_model,
             )
             if self._is_dev
             else DeployabilityIndex.all_deployable()
@@ -337,12 +367,6 @@ class PlanBuilder:
             earliest_interval_start(self._context_diff.snapshots.values(), self.execution_time),
         )
         models_to_backfill = self._build_models_to_backfill(dag, restatements)
-
-        end_override_per_model = self._end_override_per_model
-        if end_override_per_model and self.override_end:
-            # If the end date was provided explicitly by a user, then interval end for each individual
-            # model should be ignored.
-            end_override_per_model = None
 
         # this deliberately uses the passed in self._execution_time and not self.execution_time cached property
         # the reason is because that there can be a delay between the Plan being built and the Plan being actually run,
@@ -372,7 +396,7 @@ class PlanBuilder:
             selected_models_to_restate=self._restate_models,
             restatements=restatements,
             restate_all_snapshots=self._restate_all_snapshots,
-            start_override_per_model=self._start_override_per_model,
+            start_override_per_model=start_override_per_model,
             end_override_per_model=end_override_per_model,
             selected_models_to_backfill=self._backfill_models,
             models_to_backfill=models_to_backfill,

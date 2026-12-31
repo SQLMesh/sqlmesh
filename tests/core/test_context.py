@@ -36,12 +36,14 @@ from sqlmesh.core.config import (
     SnowflakeConnectionConfig,
 )
 from sqlmesh.core.context import Context
-from sqlmesh.core.console import create_console, get_console
+from sqlmesh.core.context_diff import ContextDiff
+from sqlmesh.core.console import create_console, get_console, PlanBuilderConsole
 from sqlmesh.core.dialect import parse, schema_
 from sqlmesh.core.engine_adapter.duckdb import DuckDBEngineAdapter
 from sqlmesh.core.environment import Environment, EnvironmentNamingInfo, EnvironmentStatements
 from sqlmesh.core.loader import SqlMeshLoader
-from sqlmesh.core.plan.definition import Plan
+from sqlmesh.core.plan.definition import Plan, UserProvidedFlags
+from sqlmesh.core.plan import PlanBuilder
 from sqlmesh.core.macros import MacroEvaluator, RuntimeStage
 from sqlmesh.core.model import load_sql_based_model, model, SqlModel, Model, update_model_schemas
 from sqlmesh.core.model.common import ParsableSql
@@ -53,6 +55,7 @@ from sqlmesh.core.state_sync.cache import CachingStateSync
 from sqlmesh.core.state_sync.db import EngineAdapterStateSync
 from sqlmesh.utils.connection_pool import SingletonConnectionPool, ThreadLocalSharedConnectionPool
 from sqlmesh.utils.date import (
+    TimeLike,
     make_inclusive_end,
     now,
     to_date,
@@ -4257,6 +4260,455 @@ def test_table_diff_ignores_extra_args(sushi_context: Context):
         show_sample=True,
         some_tcloud_option=1_000,
     )
+
+
+@pytest.mark.slow
+@time_machine.travel("2026-12-09 00:00:00", tick=False)
+@pytest.mark.parametrize(
+    "restate, expected_start, expected_end",
+    [
+        pytest.param(True, "2026-12-07", "2026-12-08", id="restatement"),
+        pytest.param(False, "2026-12-08", "2026-12-09", id="ignore_local_changes"),
+    ],
+)
+def test_plan_min_intervals_wildcard_excludes_undeployed_models(
+    tmp_path: Path, restate: bool, expected_start: str, expected_end: str
+):
+    context = Context(
+        paths=tmp_path,
+        config=Config(model_defaults=ModelDefaultsConfig(dialect="duckdb")),
+    )
+    try:
+        deployed = context.upsert_model(
+            load_sql_based_model(
+                parse("""
+                    MODEL (
+                        name deployed,
+                        kind INCREMENTAL_BY_TIME_RANGE (time_column ds),
+                        start '2026-01-01',
+                        cron '@daily'
+                    );
+                    SELECT 1 AS value, @start_ds AS ds;
+                """),
+                dialect="duckdb",
+            )
+        )
+        snapshots = list(context.plan_builder(skip_tests=True).build().snapshots.values())
+        context.state_sync.push_snapshots(snapshots)
+        context.state_sync.add_interval(snapshots[0], "2026-01-01", "2026-12-07")
+        for environment in ("prod", "dev"):
+            context.state_sync.promote(
+                Environment(
+                    name=environment,
+                    snapshots=[snapshot.table_info for snapshot in snapshots],
+                    start_at="2026-01-01",
+                    plan_id=f"deployed_{environment}",
+                ),
+                no_gaps_snapshot_names=set(),
+            )
+        local_added = context.upsert_model(
+            load_sql_based_model(
+                parse("""
+                    MODEL (
+                        name local_added,
+                        kind INCREMENTAL_BY_TIME_RANGE (time_column ds),
+                        start '2026-01-01',
+                        cron '@daily'
+                    );
+                    SELECT value, ds FROM deployed;
+                """),
+                dialect="duckdb",
+            )
+        )
+
+        plan = context.plan_builder(
+            "prod" if restate else "dev",
+            start="2026-12-07",
+            end=None if restate else "2026-12-09 00:00:00",
+            restate_models=["deployed"] if restate else None,
+            always_include_local_changes=None if restate else False,
+            backfill_models=["*"],
+            min_intervals=1,
+            skip_tests=True,
+        ).build()
+
+        assert {snapshot.name for snapshot in plan.snapshots.values()} == {deployed.fqn}
+        assert plan.models_to_backfill == {deployed.fqn}
+        assert set(plan.start_override_per_model or {}) == {deployed.fqn}
+        assert not plan.is_selected_for_backfill(local_added.fqn)
+        assert {snapshot.name for snapshot in plan.environment.snapshots} == {deployed.fqn}
+        assert {
+            plan.snapshots[i.snapshot_id].name: i.merged_intervals for i in plan.missing_intervals
+        } == {deployed.fqn: [(to_timestamp(expected_start), to_timestamp(expected_end))]}
+    finally:
+        context.close()
+
+
+@pytest.fixture
+def stale_production_context(tmp_path: Path) -> t.Iterator[Context]:
+    context = Context(
+        paths=tmp_path,
+        config=Config(model_defaults=ModelDefaultsConfig(dialect="duckdb")),
+    )
+    for name, query in {
+        "staged": "SELECT 1 AS value, @start_ds AS ds",
+        "financial": "SELECT value, ds FROM staged",
+        "ofo": "SELECT 1 AS value, @start_ds AS ds",
+    }.items():
+        context.upsert_model(
+            load_sql_based_model(
+                parse(f"""
+                MODEL (
+                    name {name},
+                    kind INCREMENTAL_BY_TIME_RANGE (time_column ds),
+                    start '2026-01-01',
+                    cron '@daily'
+                );
+                {query};
+                """),
+                dialect="duckdb",
+            )
+        )
+
+    snapshots = list(context.plan_builder(skip_tests=True).build().snapshots.values())
+    context.state_sync.push_snapshots(snapshots)
+    context.state_sync.promote(
+        Environment(
+            name="prod",
+            snapshots=[snapshot.table_info for snapshot in snapshots],
+            start_at="2026-01-01",
+            plan_id="stale_production",
+        ),
+        no_gaps_snapshot_names=set(),
+    )
+    for snapshot in snapshots:
+        assert isinstance(snapshot.model, SqlModel)
+        model_query = snapshot.model.query
+        assert isinstance(model_query, exp.Select)
+        context.state_sync.add_interval(
+            snapshot,
+            "2026-01-01",
+            "2026-01-25" if snapshot.model.name == "financial" else "2026-12-08",
+        )
+        context.upsert_model(
+            snapshot.name,
+            query_=ParsableSql(sql=model_query.select("2 AS new_column").sql()),
+        )
+
+    try:
+        yield context
+    finally:
+        context.close()
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    "end, expected_start",
+    [
+        pytest.param(None, "2026-01-25", id="production_frontier"),
+        pytest.param("2026-12-09 00:00:00", "2026-12-08", id="explicit_timestamp_end"),
+        pytest.param(date(2026, 12, 8), "2026-12-08", id="explicit_date_end"),
+        pytest.param("2026-12-08", "2026-12-08", id="explicit_date_string_end"),
+    ],
+)
+def test_plan_min_intervals_with_stale_production_intervals(
+    stale_production_context: Context, end: t.Optional[t.Union[str, date]], expected_start: str
+):
+    """An explicit end anchors minimum intervals even when a production model is behind."""
+    with time_machine.travel("2026-12-09 00:00:00", tick=False):
+        plan = stale_production_context.plan_builder(
+            "dev",
+            start="2026-12-08",
+            end=end,
+            min_intervals=1,
+            skip_tests=True,
+        ).build()
+
+    missing = {
+        plan.snapshots[intervals.snapshot_id].model.name: intervals.merged_intervals
+        for intervals in plan.missing_intervals
+    }
+    if end is None:
+        assert missing == {
+            "staged": [(to_timestamp("2026-01-25"), to_timestamp("2026-12-09"))],
+            "financial": [(to_timestamp("2026-01-25"), to_timestamp("2026-01-26"))],
+            "ofo": [(to_timestamp("2026-12-08"), to_timestamp("2026-12-09"))],
+        }
+    else:
+        assert missing == {
+            name: [(to_timestamp(expected_start), to_timestamp("2026-12-09"))]
+            for name in ("staged", "financial", "ofo")
+        }
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("requires_start_map", [False, True])
+def test_plan_builder_previous_constructor_compatibility(
+    stale_production_context: Context, requires_start_map: bool
+):
+    class PreviousSignatureBuilder(PlanBuilder):
+        # Exact constructor signature from upstream e268a6d; no new keyword or **kwargs.
+        def __init__(
+            self,
+            context_diff: ContextDiff,
+            start: t.Optional[TimeLike] = None,
+            end: t.Optional[TimeLike] = None,
+            execution_time: t.Optional[TimeLike] = None,
+            apply: t.Optional[t.Callable[[Plan], None]] = None,
+            restate_models: t.Optional[t.Iterable[str]] = None,
+            restate_all_snapshots: bool = False,
+            backfill_models: t.Optional[t.Iterable[str]] = None,
+            no_gaps: bool = False,
+            skip_backfill: bool = False,
+            empty_backfill: bool = False,
+            is_dev: bool = False,
+            forward_only: bool = False,
+            allow_destructive_models: t.Optional[t.Iterable[str]] = None,
+            allow_additive_models: t.Optional[t.Iterable[str]] = None,
+            environment_ttl: t.Optional[str] = None,
+            environment_suffix_target: EnvironmentSuffixTarget = EnvironmentSuffixTarget.default,
+            environment_catalog_mapping: t.Optional[t.Dict[re.Pattern, str]] = None,
+            categorizer_config: t.Optional[CategorizerConfig] = None,
+            auto_categorization_enabled: bool = True,
+            effective_from: t.Optional[TimeLike] = None,
+            include_unmodified: bool = False,
+            default_start: t.Optional[TimeLike] = None,
+            default_end: t.Optional[TimeLike] = None,
+            enable_preview: bool = False,
+            preview_start: t.Optional[TimeLike] = None,
+            preview_min_intervals: int = 0,
+            end_bounded: bool = False,
+            ensure_finalized_snapshots: bool = False,
+            explain: bool = False,
+            ignore_cron: bool = False,
+            start_override_per_model: t.Optional[t.Dict[str, datetime]] = None,
+            end_override_per_model: t.Optional[t.Dict[str, datetime]] = None,
+            console: t.Optional[PlanBuilderConsole] = None,
+            user_provided_flags: t.Optional[t.Dict[str, UserProvidedFlags]] = None,
+            selected_models: t.Optional[t.Set[str]] = None,
+        ):
+            arguments = locals().copy()
+            arguments.pop("self")
+            arguments.pop("__class__", None)
+            assert start_override_per_model == {}
+            super().__init__(**arguments)
+
+    class RequiredStartMapBuilder(PreviousSignatureBuilder):
+        def __init__(self, *, start_override_per_model, **kwargs):
+            super().__init__(start_override_per_model=start_override_per_model, **kwargs)
+
+    context = stale_production_context
+    with time_machine.travel("2026-12-09 00:00:00 UTC", tick=False):
+        expected = context.plan_builder("dev", skip_tests=True).build()
+        builder_type = RequiredStartMapBuilder if requires_start_map else PreviousSignatureBuilder
+        with patch.object(context, "PLAN_BUILDER_TYPE", builder_type):
+            actual = context.plan_builder("dev", skip_tests=True).build()
+            assert actual.missing_intervals == expected.missing_intervals
+            assert actual.start_override_per_model == {}
+            # A fixed constructor must explicitly opt into the new minimum API.
+            with pytest.raises(
+                TypeError,
+                match="start_override_per_model" if requires_start_map else "min_intervals",
+            ):
+                context.plan_builder("dev", min_intervals=1, skip_tests=True)
+
+        class MinimumAwareBuilder(PlanBuilder):
+            pass
+
+        with patch.object(context, "PLAN_BUILDER_TYPE", MinimumAwareBuilder):
+            opted_in = context.plan_builder(
+                "dev",
+                start="2026-12-08",
+                end="2026-12-09 00:00:00",
+                min_intervals=1,
+                skip_tests=True,
+            ).build()
+        assert {
+            opted_in.snapshots[i.snapshot_id].model.name: i.merged_intervals
+            for i in opted_in.missing_intervals
+        } == {
+            name: [(to_timestamp("2026-12-08"), to_timestamp("2026-12-09"))]
+            for name in ("staged", "financial", "ofo")
+        }
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("run", [False, True])
+@pytest.mark.parametrize(
+    "initial_end, changed_end",
+    [
+        pytest.param("2026-12-08", "2026-12-09 00:00:00", id="date_string_to_timestamp"),
+        pytest.param(date(2026, 12, 8), "2026-12-09 00:00:00", id="date_to_timestamp"),
+        pytest.param("2026-12-09 00:00:00", date(2026, 12, 8), id="timestamp_to_date"),
+    ],
+)
+def test_plan_min_intervals_equivalent_date_end_mutations(
+    stale_production_context: Context,
+    initial_end: t.Union[str, date],
+    changed_end: t.Union[str, date],
+    run: bool,
+):
+    with time_machine.travel("2026-12-09 00:00:00 UTC", tick=False):
+        builder = stale_production_context.plan_builder(
+            "dev", start="2026-12-08", end=initial_end, min_intervals=1, run=run, skip_tests=True
+        )
+        initial = builder.build()
+        changed = builder.set_end(changed_end).build()
+        expected = {
+            name: [(to_timestamp("2026-12-08"), to_timestamp("2026-12-09"))]
+            for name in ("staged", "financial", "ofo")
+        }
+        for plan in (initial, changed):
+            assert {
+                plan.snapshots[i.snapshot_id].model.name: i.merged_intervals
+                for i in plan.missing_intervals
+            } == expected
+            assert plan.end_override_per_model is None
+        assert changed.start_override_per_model == initial.start_override_per_model
+        assert changed is not initial
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    "start, end, bound, new_value, run",
+    [
+        pytest.param(
+            "2026-12-08", None, "end", "2026-12-09 00:00:00", False, id="omitted_to_explicit_end"
+        ),
+        pytest.param(
+            "2026-12-08",
+            "2026-12-09 00:00:00",
+            "end",
+            "2026-12-08 00:00:00",
+            False,
+            id="earlier_end",
+        ),
+        pytest.param(
+            "2026-12-08", "2026-12-08 00:00:00", "end", "2026-12-09 00:00:00", False, id="later_end"
+        ),
+        pytest.param(
+            "2026-12-08", "2026-12-09 00:00:00", "start", "2026-12-01", False, id="earlier_start"
+        ),
+        pytest.param(
+            "2026-12-01", "2026-12-09 00:00:00", "start", "2026-12-08", False, id="later_start"
+        ),
+        pytest.param(
+            "2026-12-08", None, "start", "2026-12-01", False, id="omitted_end_earlier_start"
+        ),
+        pytest.param(
+            "2026-12-01", None, "start", "2026-12-08", False, id="omitted_end_later_start"
+        ),
+        pytest.param(
+            None,
+            "2026-12-09 00:00:00",
+            "start",
+            "2026-12-08",
+            False,
+            id="default_to_explicit_start",
+        ),
+        # Bypass production caps to expose setter sensitivity independently of
+        # the explicit-end constructor bug on unchanged upstream.
+        pytest.param(
+            "2026-12-08",
+            "2026-12-09 00:00:00",
+            "end",
+            "2026-12-08 00:00:00",
+            True,
+            id="earlier_end_without_caps",
+        ),
+        pytest.param(
+            "2026-12-08",
+            "2026-12-08 00:00:00",
+            "end",
+            "2026-12-09 00:00:00",
+            True,
+            id="later_end_without_caps",
+        ),
+    ],
+)
+def test_plan_min_intervals_mutable_bounds(
+    stale_production_context: Context,
+    start: t.Optional[str],
+    end: t.Optional[str],
+    bound: str,
+    new_value: str,
+    run: bool,
+):
+    with time_machine.travel("2026-12-09 00:00:00", tick=False):
+        builder = stale_production_context.plan_builder(
+            "dev", start=start, end=end, min_intervals=1, skip_tests=True, run=run
+        )
+        initial = builder.build()
+        assert builder.build() is initial
+        if bound == "start":
+            builder.set_start(new_value)
+            start = new_value
+        else:
+            builder.set_end(new_value)
+            end = new_value
+        mutated = builder.build()
+        fresh = stale_production_context.plan_builder(
+            "dev", start=start, end=end, min_intervals=1, skip_tests=True, run=run
+        ).build()
+
+        def missing(plan: Plan) -> t.Dict[str, t.List[t.Tuple[int, int]]]:
+            return {
+                plan.snapshots[i.snapshot_id].model.name: i.merged_intervals
+                for i in plan.missing_intervals
+            }
+
+        assert mutated is not initial
+        assert mutated.execution_time_ is None
+        assert missing(mutated) == missing(fresh)
+        assert mutated.start_override_per_model == fresh.start_override_per_model
+        assert mutated.end_override_per_model == fresh.end_override_per_model
+        assert mutated.deployability_index == fresh.deployability_index
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("min_intervals", [0, 1])
+def test_plan_min_intervals_without_start_or_default(
+    stale_production_context: Context, min_intervals: int
+):
+    with time_machine.travel("2026-12-09 00:00:00", tick=False):
+        builder = stale_production_context.plan_builder(
+            "dev", end="2026-12-09 00:00:00", min_intervals=min_intervals, run=True, skip_tests=True
+        )
+        initial = builder.build()
+        assert not initial.start_override_per_model
+        builder.set_end("2026-12-08 00:00:00")
+        mutated = builder.build()
+        fresh = stale_production_context.plan_builder(
+            "dev", end="2026-12-08 00:00:00", min_intervals=min_intervals, run=True, skip_tests=True
+        ).build()
+        assert not mutated.start_override_per_model
+        assert mutated.missing_intervals == fresh.missing_intervals
+
+
+@pytest.mark.slow
+def test_direct_plan_builder_preserves_static_start_overrides(stale_production_context: Context):
+    with time_machine.travel("2026-12-09 00:00:00", tick=False):
+        context_plan = stale_production_context.plan_builder(
+            "dev", start="2026-12-08", end="2026-12-09 00:00:00", skip_tests=True
+        ).build()
+        starts = {s.name: to_datetime("2026-12-01") for s in context_plan.snapshots.values()}
+        builder = PlanBuilder(
+            context_plan.context_diff,
+            start="2026-12-02",
+            end="2026-12-09 00:00:00",
+            is_dev=True,
+            backfill_models=set(starts),
+            start_override_per_model=starts,
+        )
+        for plan in (builder.build(), builder.set_start("2026-12-08").build()):
+            assert plan.start_override_per_model == starts
+            assert {
+                plan.snapshots[i.snapshot_id].model.name: i.merged_intervals
+                for i in plan.missing_intervals
+            } == {
+                name: [(to_timestamp("2026-12-01"), to_timestamp("2026-12-09"))]
+                for name in ("staged", "financial", "ofo")
+            }
 
 
 def test_plan_min_intervals(tmp_path: Path):
