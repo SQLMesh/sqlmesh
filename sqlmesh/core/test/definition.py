@@ -218,23 +218,29 @@ class ModelTest(unittest.TestCase):
 
             rows = values.get("rows")
             if not all_types_are_known and rows:
-                for col, value in rows[0].items():
-                    if col not in columns_to_known_types:
+                for col in dict.fromkeys(col for row in rows for col in row):
+                    if col in columns_to_known_types:
+                        continue
+
+                    for row in rows:
+                        if col not in row:
+                            continue
+                        value = row[col]
                         v_type = annotate_types(exp.convert(value)).type or type(value).__name__
                         v_type = exp.maybe_parse(
                             v_type, into=exp.DataType, dialect=self._test_adapter_dialect
                         )
-
-                        if not type_is_known(v_type):
-                            _raise_error(
-                                f"Failed to infer the data type of column '{col}' for '{name}'. This issue can be "
-                                "mitigated by casting the column in the model definition, setting its type in "
-                                "external_models.yaml if it's an external model, setting the model's 'columns' property, "
-                                "or setting its 'columns' mapping in the test itself",
-                                self.path,
-                            )
-
-                        columns_to_known_types[col] = v_type
+                        if type_is_known(v_type):
+                            columns_to_known_types[col] = v_type
+                            break
+                    else:
+                        _raise_error(
+                            f"Failed to infer the data type of column '{col}' for '{name}'. This issue can be "
+                            "mitigated by casting the column in the model definition, setting its type in "
+                            "external_models.yaml if it's an external model, setting the model's 'columns' property, "
+                            "or setting its 'columns' mapping in the test itself",
+                            self.path,
+                        )
 
             if rows is None:
                 query_or_df: exp.Query | pd.DataFrame = self._add_missing_columns(
@@ -292,20 +298,29 @@ class ModelTest(unittest.TestCase):
         # quoted YAML value is a string, we must manually convert the `expected` df string
         # values to the correct `datetime.xxx` type.
         #
-        # We determine the type from a single sentinel value, but since the `actual` df is
-        # coming from a database query, it is safe to assume that the column contains only
-        # a single type.
-        object_sentinel_values = {
-            col: actual[col][0]
-            for col in actual_types
-            if is_object_dtype(actual_types[col]) and len(actual[col]) != 0
-        }
-        for col, value in object_sentinel_values.items():
-            try:
+        # We determine the type from the first non-null sentinel value, since the `actual` df
+        # comes from a database query and it is safe to assume the column contains a single type.
+        object_sentinel_types: t.Dict[str, type] = {}
+        for col, dtype in actual_types.items():
+            if not is_object_dtype(dtype) or col not in expected.columns:
+                continue
+            for value in actual[col]:
                 # can't use `isinstance()` here - https://stackoverflow.com/a/68743663/1707525
                 value_type = type(value)
                 if value_type in (datetime.date, datetime.time, datetime.datetime):
-                    expected[col] = _parse_expected_datetime_column(expected[col], value_type)
+                    object_sentinel_types[col] = value_type
+                    break
+                if (
+                    value is not None
+                    and value is not pd.NaT
+                    and value is not pd.NA
+                    and not (isinstance(value, (float, np.floating)) and np.isnan(value))
+                ):
+                    break
+
+        for col, value_type in object_sentinel_types.items():
+            try:
+                expected[col] = _parse_expected_datetime_column(expected[col], value_type)
             except Exception as e:
                 from sqlmesh.core.console import get_console
 
