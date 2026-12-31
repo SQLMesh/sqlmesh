@@ -946,3 +946,12 @@ def test_delta_timestamps_with_empty_mapping(make_mocked_engine_adapter: t.Calla
         "ts": ts6,
         "ts_tz": ts3_tz,
     }
+
+
+def test_catalog_name_with_apostrophe(mocker: MockerFixture):
+    adapter = TrinoEngineAdapter(lambda: None)
+    fetch = mocker.patch.object(adapter, "fetchone", return_value=("iceberg",))
+    assert adapter.get_catalog_type("team's lake") == "iceberg"
+    fetch.assert_called_once_with(
+        "select connector_name from system.metadata.catalogs where catalog_name='team''s lake'"
+    )
