@@ -77,6 +77,7 @@ from sqlmesh.core.dialect import (
 )
 from sqlmesh.core.engine_adapter import EngineAdapter
 from sqlmesh.core.environment import Environment, EnvironmentNamingInfo, EnvironmentStatements
+from sqlmesh.core.execution_observation import action, console_observer_scope, update_execution
 from sqlmesh.core.loader import Loader
 from sqlmesh.core.linter.definition import AnnotatedRuleViolation, Linter
 from sqlmesh.core.linter.rules import BUILTIN_RULES
@@ -976,17 +977,24 @@ class GenericContext(BaseContext, t.Generic[C]):
                 )
 
             try:
-                completion_status = self._run(
-                    environment,
-                    start=start,
-                    end=end,
-                    execution_time=execution_time,
-                    ignore_cron=ignore_cron,
-                    select_models=select_models,
-                    circuit_breaker=_has_environment_changed,
-                    no_auto_upstream=no_auto_upstream,
-                    snapshot_evaluator=snapshot_evaluator,
-                )
+                with (
+                    console_observer_scope(self.console),
+                    action(
+                        "run", "execute", environment=environment, native_run_id=analytics_run_id
+                    ),
+                ):
+                    completion_status = self._run(
+                        environment,
+                        start=start,
+                        end=end,
+                        execution_time=execution_time,
+                        ignore_cron=ignore_cron,
+                        select_models=select_models,
+                        circuit_breaker=_has_environment_changed,
+                        no_auto_upstream=no_auto_upstream,
+                        snapshot_evaluator=snapshot_evaluator,
+                    )
+                    update_execution(completion_status=completion_status)
                 done = True
             except CircuitBreakerError:
                 self.console.log_warning(
@@ -2593,28 +2601,29 @@ class GenericContext(BaseContext, t.Generic[C]):
 
         errors = []
         skipped_count = 0
-        for snapshot in snapshots:
-            for audit_result in self.snapshot_evaluator.audit(
-                snapshot=snapshot,
-                start=start,
-                end=end,
-                execution_time=execution_time,
-                snapshots=all_snapshots,
-            ):
-                audit_id = f"{audit_result.audit.name}"
-                if audit_result.model:
-                    audit_id += f" on model {audit_result.model.name}"
+        with console_observer_scope(self.console):
+            for snapshot in snapshots:
+                for audit_result in self.snapshot_evaluator.audit(
+                    snapshot=snapshot,
+                    start=start,
+                    end=end,
+                    execution_time=execution_time,
+                    snapshots=all_snapshots,
+                ):
+                    audit_id = f"{audit_result.audit.name}"
+                    if audit_result.model:
+                        audit_id += f" on model {audit_result.model.name}"
 
-                if audit_result.skipped:
-                    self.console.log_status_update(f"{audit_id} ⏸️ SKIPPED.")
-                    skipped_count += 1
-                elif audit_result.count:
-                    errors.append(audit_result)
-                    self.console.log_status_update(
-                        f"{audit_id} ❌ [red]FAIL [{audit_result.count}][/red]."
-                    )
-                else:
-                    self.console.log_status_update(f"{audit_id} ✅ [green]PASS[/green].")
+                    if audit_result.skipped:
+                        self.console.log_status_update(f"{audit_id} ⏸️ SKIPPED.")
+                        skipped_count += 1
+                    elif audit_result.count:
+                        errors.append(audit_result)
+                        self.console.log_status_update(
+                            f"{audit_id} ❌ [red]FAIL [{audit_result.count}][/red]."
+                        )
+                    else:
+                        self.console.log_status_update(f"{audit_id} ✅ [green]PASS[/green].")
 
         self.console.log_status_update(
             f"\nFinished with {len(errors)} audit error{'' if len(errors) == 1 else 's'} "
