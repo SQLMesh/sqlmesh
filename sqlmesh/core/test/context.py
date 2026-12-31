@@ -36,7 +36,7 @@ class TestExecutionContext(ExecutionContext):
         self._default_catalog = default_catalog
         self._default_dialect = default_dialect
         self._variables = variables or {}
-        self._blueprint_variables = variables or {}
+        self._blueprint_variables = blueprint_variables or {}
 
     @cached_property
     def _model_tables(self) -> t.Dict[str, str]:
