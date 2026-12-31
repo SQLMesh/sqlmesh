@@ -102,8 +102,8 @@ class BuiltInPlanEvaluator(PlanEvaluator):
         )
 
         try:
-            plan_stages = stages.build_plan_stages(plan, self.state_sync, self.default_catalog)
-            with console_observer_scope(self.console):
+            with console_observer_scope(self.console), action("plan", "evaluate", plan=plan):
+                plan_stages = stages.build_plan_stages(plan, self.state_sync, self.default_catalog)
                 self._evaluate_stages(plan_stages, plan)
         except Exception as e:
             analytics.collector.on_plan_apply_end(plan_id=plan.plan_id, error=e)

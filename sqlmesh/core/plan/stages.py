@@ -3,6 +3,7 @@ import typing as t
 from dataclasses import dataclass
 from sqlmesh.core import constants as c
 from sqlmesh.core.environment import EnvironmentStatements, EnvironmentNamingInfo, Environment
+from sqlmesh.core.execution_observation import update_execution
 from sqlmesh.core.plan.common import should_force_rebuild
 from sqlmesh.core.plan.definition import EvaluatablePlan
 from sqlmesh.core.state_sync import StateReader
@@ -260,6 +261,7 @@ class PlanStagesBuilder:
             s.snapshot_id for s in snapshots.values() if plan.is_selected_for_backfill(s.name)
         }
         existing_environment = self.state_reader.get_environment(plan.environment.name)
+        update_execution(previous_environment=existing_environment)
 
         self._adjust_intervals(snapshots_by_name, plan, existing_environment)
 
