@@ -2015,6 +2015,7 @@ class GenericContext(BaseContext, t.Generic[C]):
             },
             explain=explain or False,
             ignore_cron=ignore_cron or False,
+            default_catalog=self.default_catalog,
         )
 
     def apply(
