@@ -4,7 +4,7 @@
 
 ## Overview
 
-The SQLMesh VSCode extension brings the power of SQLMesh directly into your editor with intelligent code assistance, interactive lineage visualization, and seamless integration with Tobiko Cloud.
+The SQLMesh VSCode extension brings the power of SQLMesh directly into your editor with intelligent code assistance and interactive lineage visualization.
 
 ## 🚀 Quick Start
 
@@ -34,11 +34,6 @@ For a more detailed guide, see the [VSCode Extension Guide](https://sqlmesh.read
 - **Format on save** support
 - **Project-wide formatting** commands
 
-### ☁️ Tobiko Cloud Integration
-- **Seamless authentication** within VSCode
-- **Cloud project management**
-- **Secure credential handling**
-
 ## 📖 Usage
 
 Here's an overview of the extension's features:
@@ -58,11 +53,6 @@ Here's an overview of the extension's features:
 - **Entire project**: Command Palette → "Format SQLMesh project"
 - **Auto-format**: Enable "Format on Save" in VSCode settings
 
-### Managing Tobiko Cloud Authentication
-- **Sign in**: Command Palette → "Sign in to Tobiko Cloud"
-- **Sign out**: Command Palette → "Sign out of Tobiko Cloud"
-- **View status**: Check the bottom-left status bar
-
 ## 🐛 Troubleshooting
 
 If you encounter issues, please refer to the [VSCode Extension Guide](https://sqlmesh.readthedocs.io/en/stable/guides/vscode/) for troubleshooting steps.
@@ -71,7 +61,6 @@ If you encounter issues, please refer to the [VSCode Extension Guide](https://sq
 
 - [Full SQLMesh Documentation](https://sqlmesh.readthedocs.io/)
 - [VSCode Extension Guide](https://sqlmesh.readthedocs.io/en/stable/guides/vscode/)
-- [Tobiko Cloud Documentation](https://docs.tobiko.cloud/)
 
 ## 🤝 Contributing
 
