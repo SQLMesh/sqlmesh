@@ -5,13 +5,19 @@ import pytest
 from rich.console import Console as RichConsole
 from sqlglot import parse_one
 
-from sqlmesh.core.console import DebuggerTerminalConsole, MarkdownConsole, TerminalConsole
+from sqlmesh.core.console import (
+    DebuggerTerminalConsole,
+    MarkdownConsole,
+    TerminalConsole,
+    _create_evaluation_model_annotation,
+)
 from sqlmesh.core.context_diff import ContextDiff
 from sqlmesh.core.dialect import parse
 from sqlmesh.core.environment import EnvironmentNamingInfo, EnvironmentStatements
 from sqlmesh.core.model import SqlModel, load_sql_based_model
 from sqlmesh.core.model.kind import IncrementalByTimeRangeKind, TimeColumn
 from sqlmesh.core.snapshot import Snapshot, SnapshotChangeCategory
+from sqlmesh.core.snapshot.execution_tracker import QueryExecutionStats
 from sqlmesh.utils.date import to_timestamp
 from sqlmesh.utils.metaprogramming import Executable
 from sqlmesh.utils.rich import strip_ansi_codes
@@ -656,3 +662,24 @@ def test_debugger_console_evaluation_batch_start_is_safe(make_snapshot):
 
     assert "Evaluating" in buf.getvalue()
     assert "debugger_model" in buf.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("rows_processed", "expected"),
+    [
+        (1, "full refresh (1 row)"),
+        (100, "full refresh (100 rows)"),
+        (1000, "full refresh (1 k rows)"),
+        (1050, "full refresh (1.05 k rows)"),
+        (10000, "full refresh (10 k rows)"),
+        (1010000, "full refresh (1.01 M rows)"),
+    ],
+)
+def test_create_evaluation_model_annotation_rows_processed(make_snapshot, rows_processed, expected):
+    model = load_sql_based_model(parse("MODEL (name test.model, kind FULL); SELECT 1"))
+    snapshot = make_snapshot(model)
+    stats = QueryExecutionStats(
+        snapshot_id_batch=(snapshot.snapshot_id, 0),
+        total_rows_processed=rows_processed,
+    )
+    assert _create_evaluation_model_annotation(snapshot, None, stats) == expected

@@ -4360,7 +4360,7 @@ def _create_evaluation_model_annotation(
         rows_processed = execution_stats.total_rows_processed
         if rows_processed:
             # 1.00 and 1.0 to 1
-            rows_processed_str = metric(rows_processed).replace(".00", "").replace(".0", "")
+            rows_processed_str = re.sub(r"\.0+(?=\s|$)", "", metric(rows_processed))
             execution_stats_str += f"{rows_processed_str} row{'s' if rows_processed > 1 else ''}"
 
         bytes_processed = execution_stats.total_bytes_processed
