@@ -732,12 +732,25 @@ def test_run_restart_is_one_event_per_attempt(tmp_path, mocker):
     assert "skipped_intervals" in interrupted[0]
 
 
-def test_schedule_keeps_errors_when_after_all_fails(tmp_path, mocker):
+@pytest.mark.parametrize(
+    "fail_workload, observe",
+    [(False, True), (True, True), (True, False)],
+    ids=["cleanup-only", "combined-observed", "combined-unobserved"],
+)
+def test_schedule_keeps_errors_when_after_all_fails(tmp_path, mocker, fail_workload, observe):
+    import time_machine
+
     from sqlmesh.core.macros import RuntimeStage
 
-    context, observer, _ = _project(tmp_path, mocker)
-    _apply(context)
+    context, observer, getter = _project(tmp_path, mocker)
+    with time_machine.travel("2025-01-02 00:00:00 UTC", tick=False):
+        _apply(context)
+    if fail_workload:
+        context.engine_adapter.execute("INSERT INTO raw.source VALUES ('not a number')")
     observer.events.clear()
+    if not observe:
+        getter.return_value = None
+    reported = mocker.spy(context.console, "log_failed_models")
     failure = RuntimeError("after_all failed")
 
     def statements(*args, **kwargs):
@@ -746,13 +759,39 @@ def test_schedule_keeps_errors_when_after_all_fails(tmp_path, mocker):
 
     mocker.patch("sqlmesh.core.scheduler.execute_environment_statements", side_effect=statements)
 
-    with pytest.raises(RuntimeError):
-        context.run("prod", execution_time=_tomorrow())
+    with pytest.raises(RuntimeError) as raised:
+        context.run(
+            "prod",
+            start="2025-01-02",
+            end="2025-01-02",
+            execution_time="2025-01-03",
+            ignore_cron=True,
+            skip_janitor=True,
+        )
+    assert raised.value is failure
 
-    [(facts, error)] = _events(observer, "schedule", "execute")
-    assert error is failure
-    assert facts["errors"] == [] and facts["skipped_intervals"] == []
-    assert _events(observer, "run", "execute")[0][1] is failure
+    reported.assert_called_once()
+    (dag_errors,) = reported.call_args.args
+    parent = '"warehouse"."db"."parent"'
+    child = '"warehouse"."db"."child"'
+    assert [error.node.snapshot_name for error in dag_errors] == ([parent] if fail_workload else [])
+
+    if observe:
+        [(facts, error)] = _events(observer, "schedule", "execute")
+        assert error is failure
+        assert facts["errors"] == dag_errors
+        assert [node.snapshot_name for node in facts["skipped_intervals"]] == (
+            [child] if fail_workload else []
+        )
+        if fail_workload:
+            [(_, model_error)] = _model_events(observer, "model", "evaluate", "parent")
+            assert dag_errors[0].__cause__ is model_error
+            assert model_error is not None and model_error is not failure
+        [(run_facts, run_error)] = _events(observer, "run", "execute")
+        assert run_error is failure
+        assert "completion_status" not in run_facts
+    else:
+        assert observer.events == []
 
 
 def _gated(name, mode, query="SELECT 1 AS v"):
