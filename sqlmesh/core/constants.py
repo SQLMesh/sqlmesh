@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime
+import logging
 import multiprocessing as mp
 import os
 import typing as t
@@ -51,6 +52,32 @@ EPOCH = datetime.date(1970, 1, 1)
 
 DEFAULT_MAX_LIMIT = 1000
 """The default maximum row limit that is used when evaluating a model."""
+
+SQLMESH_INTERVAL_WARNING_THRESHOLD_ENV_VAR = "SQLMESH_INTERVAL_WARNING_THRESHOLD"
+
+
+def _get_interval_count_warning_threshold() -> int:
+    default = 100_000
+    raw = os.getenv(SQLMESH_INTERVAL_WARNING_THRESHOLD_ENV_VAR)
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        logging.getLogger(__name__).warning(
+            "Ignoring invalid %s value %r; using the default of %d.",
+            SQLMESH_INTERVAL_WARNING_THRESHOLD_ENV_VAR,
+            raw,
+            default,
+        )
+        return default
+
+
+INTERVAL_COUNT_WARNING_THRESHOLD = _get_interval_count_warning_threshold()
+"""The number of data intervals a single snapshot can span before SQLMesh warns that planning
+may be slow and memory-heavy. Override with the `SQLMESH_INTERVAL_WARNING_THRESHOLD` env var;
+set it to `0` to disable the warning."""
+
 
 DEFAULT_LOG_LIMIT = 20
 """The default number of logs to keep."""
