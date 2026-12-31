@@ -2924,25 +2924,44 @@ def _has_ordinal_references(query: exp.Query) -> bool:
     )
 
 
-def _has_ordinal_references_in_scope(query: exp.Select) -> bool:
-    """Return whether the SELECT or any set operation it is a branch of uses ordinal references.
+def _is_constant_projection(projection: exp.Expr) -> bool:
+    value = projection.unalias()
+    while isinstance(value, (exp.Cast, exp.Neg)):
+        value = value.this
+    return isinstance(value, (exp.Literal, exp.Boolean, exp.Null))
 
-    An ORDER BY on a UNION is attached to the set operation rather than to its branches, but its
-    ordinals address the branch projections positionally, so a mid-list addition shifts them too.
-    Ascending only while the direct parent is a set operation keeps the walk within the projection
-    list's own output scope: it covers chained set operations but stops at a subquery or CTE
-    boundary, whose ordinals refer to that enclosing scope's projections instead.
-    """
-    if _has_ordinal_references(query):
-        return True
 
+def _projection_additions_are_safe_in_scope(
+    query: exp.Select, added_projections: t.List[exp.Expr], added_before_existing: bool
+) -> bool:
+    """Check whether additional columns can change existing rows or shift ordinal references."""
+    group = query.args.get("group")
+    if group and group.args.get("all"):
+        return False
+
+    # A constant has the same value in every row, so it can't make duplicate rows distinct.
+    distinct = query.args.get("distinct")
+    if distinct and (
+        distinct.args.get("on") or not all(_is_constant_projection(p) for p in added_projections)
+    ):
+        return False
+
+    if added_before_existing and _has_ordinal_references(query):
+        return False
+
+    # Set operations compare entire rows except for UNION ALL. Walk through parenthesized
+    # branches too, since an outer operation can compare the output of an inner UNION ALL.
     parent = query.parent
-    while isinstance(parent, exp.SetOperation):
-        if _has_ordinal_references(parent):
-            return True
+    while isinstance(parent, (exp.SetOperation, exp.Subquery)):
+        if isinstance(parent, exp.SetOperation) and (
+            not isinstance(parent, exp.Union) or parent.args.get("distinct") is not False
+        ):
+            return False
+        if added_before_existing and _has_ordinal_references(parent):
+            return False
         parent = parent.parent
 
-    return False
+    return True
 
 
 def _added_projection_preserves_cardinality(projection: exp.Expr) -> bool:
@@ -2994,6 +3013,10 @@ def _projections_only_safely_added(previous_query: exp.Select, this_query: exp.S
     """
     previous_projections = previous_query.expressions
     this_projections = this_query.expressions
+    if len(previous_projections) == len(this_projections):
+        return previous_projections == this_projections
+
+    added_projections: t.List[exp.Expr] = []
     this_index = 0
     added_before_existing = False
 
@@ -3007,6 +3030,7 @@ def _projections_only_safely_added(previous_query: exp.Select, this_query: exp.S
             if not _added_projection_preserves_cardinality(this_projections[this_index]):
                 return False
 
+            added_projections.append(this_projections[this_index])
             added_before_existing = True
             this_index += 1
 
@@ -3021,6 +3045,8 @@ def _projections_only_safely_added(previous_query: exp.Select, this_query: exp.S
         if not _added_projection_preserves_cardinality(this_projections[index]):
             return False
 
+        added_projections.append(this_projections[index])
+
     if (
         not this_query.args.get("group")
         and _has_aggregate(this_projections)
@@ -3031,7 +3057,9 @@ def _projections_only_safely_added(previous_query: exp.Select, this_query: exp.S
     # Be conservative about every addition placed before an existing projection when ordinals are
     # present. Determining whether a particular ordinal was shifted would couple this comparison
     # to dialect-specific semantics.
-    return not (added_before_existing and _has_ordinal_references_in_scope(this_query))
+    return _projection_additions_are_safe_in_scope(
+        this_query, added_projections, added_before_existing
+    )
 
 
 def _is_only_projection_additions(
