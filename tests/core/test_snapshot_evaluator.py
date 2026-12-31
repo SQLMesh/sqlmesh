@@ -16,6 +16,7 @@ from sqlglot import expressions as exp
 from sqlglot import parse, parse_one, select
 
 from sqlmesh.core.audit import ModelAudit, StandaloneAudit
+from sqlmesh.core import constants as c
 from sqlmesh.core import dialect as d
 from sqlmesh.core.dialect import schema_, to_schema
 from sqlmesh.core.engine_adapter import (
@@ -3693,6 +3694,66 @@ def test_audit_with_datetime_macros(adapter_mock, make_snapshot):
         unique_combination_of_columns_query.sql(dialect="duckdb")
         == """SELECT COUNT(*) FROM (SELECT "a" AS "a" FROM "test_schema"."test_table" AS "test_table" WHERE '2020-01-01' <> '2020-01-01' GROUP BY "a" HAVING COUNT(*) > 1) AS audit"""
     )
+
+
+def _environment_variables_audit_snapshot(make_snapshot):
+    model = SqlModel(
+        name="test_schema.test_table",
+        kind=IncrementalByUniqueKeyKind(unique_key="a"),
+        query=parse_one("SELECT a FROM tbl"),
+        audits=[
+            (
+                "unique_combination_of_columns",
+                {
+                    "columns": exp.Array(expressions=[exp.to_column("a")]),
+                    "condition": exp.and_(
+                        d.MacroVar(this="this_env").neq("some_env"),
+                        d.MacroVar(this="env_start_ds").neq("1111-11-11"),
+                        d.MacroVar(this="env_start_ts").neq("1111-11-11 00:00:00"),
+                        d.MacroVar(this="env_start_millis").neq(-1),
+                    ),
+                },
+            ),
+        ],
+    )
+    snapshot = make_snapshot(model)
+    snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    return snapshot
+
+
+def test_audit_with_environment_variables(adapter_mock, make_snapshot):
+    evaluator = SnapshotEvaluator(adapter_mock)
+    snapshot = _environment_variables_audit_snapshot(make_snapshot)
+
+    adapter_mock.fetchone.return_value = (0,)
+    evaluator.audit(
+        snapshot,
+        snapshots={},
+        start="2020-01-01",
+        this_env="dev_x",
+        **{c.ENVIRONMENT_START_KWARG: "2024-03-05 12:30:00"},
+    )
+
+    query = adapter_mock.fetchone.call_args_list[0][0][0].sql(dialect="duckdb")
+    assert "'dev_x' <> 'some_env'" in query
+    assert "'2024-03-05' <> '1111-11-11'" in query
+    assert "'2024-03-05 12:30:00' <> '1111-11-11 00:00:00'" in query
+    assert "1709641800000 <> -1" in query
+
+
+def test_audit_with_environment_variables_fallback(adapter_mock, make_snapshot):
+    evaluator = SnapshotEvaluator(adapter_mock)
+    snapshot = _environment_variables_audit_snapshot(make_snapshot)
+
+    adapter_mock.fetchone.return_value = (0,)
+    # No environment context at all, eg. Context.audit(): prod and the epoch are used
+    evaluator.audit(snapshot, snapshots={}, start="2020-01-01")
+
+    query = adapter_mock.fetchone.call_args_list[0][0][0].sql(dialect="duckdb")
+    assert "'prod' <> 'some_env'" in query
+    assert "'1970-01-01' <> '1111-11-11'" in query
+    assert "'1970-01-01 00:00:00' <> '1111-11-11 00:00:00'" in query
+    assert "0 <> -1" in query
 
 
 def test_audit_set_blocking_at_use_site(adapter_mock, make_snapshot):

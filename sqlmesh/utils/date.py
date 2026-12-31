@@ -231,6 +231,7 @@ def date_dict(
     execution_time: TimeLike,
     start: t.Optional[TimeLike],
     end: t.Optional[TimeLike],
+    environment_start: t.Optional[TimeLike] = None,
 ) -> t.Dict[str, TimeLike]:
     """Creates a kwarg dictionary of datetime variables for use in SQL Contexts.
 
@@ -240,6 +241,8 @@ def date_dict(
         execution_time: Execution time.
         start: Start time.
         end: End time.
+        environment_start: The start of the target environment. Keys are prefixed with env_start,
+            like env_start_ds, env_start_ts...
 
     Returns:
         A dictionary with various keys pointing to datetime formats.
@@ -256,6 +259,8 @@ def date_dict(
         prefixes.append(("start", to_datetime(start)))
     if end is not None:
         prefixes.append(("end", to_datetime(end)))
+    if environment_start is not None:
+        prefixes.append(("env_start", to_datetime(environment_start)))
 
     for prefix, time_like in prefixes:
         dt = to_datetime(time_like)

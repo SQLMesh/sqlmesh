@@ -206,6 +206,7 @@ class Scheduler:
         allow_destructive_snapshots: t.Optional[t.Set[str]] = None,
         allow_additive_snapshots: t.Optional[t.Set[str]] = None,
         target_table_exists: t.Optional[bool] = None,
+        environment_start: t.Optional[TimeLike] = None,
         **kwargs: t.Any,
     ) -> t.List[AuditResult]:
         """Evaluate a snapshot and add the processed interval to the state sync.
@@ -221,6 +222,7 @@ class Scheduler:
             batch_index: If the snapshot is part of a batch of related snapshots; which index in the batch is it
             auto_restatement_enabled: Whether to enable auto restatements.
             target_table_exists: Whether the target table exists. If None, the table will be checked for existence.
+            environment_start: The start of the target environment, exposed to audits as env_start_* variables.
             kwargs: Additional kwargs to pass to the renderer.
 
         Returns:
@@ -248,6 +250,7 @@ class Scheduler:
         audit_results = self._audit_snapshot(
             snapshot=snapshot,
             environment_naming_info=environment_naming_info,
+            environment_start=environment_start,
             start=start,
             end=end,
             execution_time=execution_time,
@@ -436,6 +439,7 @@ class Scheduler:
         merged_intervals: SnapshotToIntervals,
         deployability_index: DeployabilityIndex,
         environment_naming_info: EnvironmentNamingInfo,
+        environment_start: t.Optional[TimeLike] = None,
         execution_time: t.Optional[TimeLike] = None,
         circuit_breaker: t.Optional[t.Callable[[], bool]] = None,
         start: t.Optional[TimeLike] = None,
@@ -455,6 +459,7 @@ class Scheduler:
             merged_intervals: The snapshots and contiguous interval ranges to evaluate.
             deployability_index: Determines snapshots that are deployable in the context of this evaluation.
             environment_naming_info: The environment naming info the user is targeting when applying their change.
+            environment_start: The start of the target environment, exposed to audits as env_start_* variables.
             execution_time: The date/time reference to use for execution time.
             circuit_breaker: An optional handler which checks if the run should be aborted.
             start: The start of the run.
@@ -596,6 +601,7 @@ class Scheduler:
                             audit_results = self._audit_snapshot(
                                 snapshot=snapshot,
                                 environment_naming_info=environment_naming_info,
+                                environment_start=environment_start,
                                 deployability_index=deployability_index,
                                 snapshots=audit_snapshots,
                                 start=start,
@@ -611,6 +617,7 @@ class Scheduler:
                             audit_results = self.evaluate(
                                 snapshot=snapshot,
                                 environment_naming_info=environment_naming_info,
+                                environment_start=environment_start,
                                 start=start,
                                 end=end,
                                 execution_time=execution_time,
@@ -883,8 +890,11 @@ class Scheduler:
                     "Are you running for the first time and need to run plan/apply first?"
                 )
             environment_naming_info = env.naming_info
+            environment_start: t.Optional[TimeLike] = env.start_at
         else:
             environment_naming_info = environment
+            # Environment instances (eg. from the audit only plan stage) carry their start
+            environment_start = getattr(environment, "start_at", None)
 
         deployability_index = deployability_index or (
             DeployabilityIndex.create(self.snapshots.values(), start=start)
@@ -935,6 +945,7 @@ class Scheduler:
             merged_intervals=merged_intervals,
             deployability_index=deployability_index,
             environment_naming_info=environment_naming_info,
+            environment_start=environment_start,
             execution_time=execution_time,
             circuit_breaker=circuit_breaker,
             start=start,
@@ -959,9 +970,17 @@ class Scheduler:
         execution_time: t.Optional[TimeLike] = None,
         wap_id: t.Optional[str] = None,
         environment_naming_info: t.Optional[EnvironmentNamingInfo] = None,
+        environment_start: t.Optional[TimeLike] = None,
         **kwargs: t.Any,
     ) -> t.List[AuditResult]:
         is_deployable = deployability_index.is_deployable(snapshot)
+
+        # Plain render kwargs rather than the naming info, which would make the renderer
+        # build the schemas / views of the whole environment for every audit query.
+        if environment_naming_info:
+            kwargs[c.ENVIRONMENT_NAME_KWARG] = environment_naming_info.name
+        if environment_start is not None:
+            kwargs[c.ENVIRONMENT_START_KWARG] = environment_start
 
         audit_results = self.snapshot_evaluator.audit(
             snapshot=snapshot,
