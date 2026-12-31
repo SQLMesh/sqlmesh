@@ -1987,6 +1987,36 @@ def test_categorize_change_sql_additive_projection_edge_cases(make_snapshot):
             SnapshotChangeCategory.NON_BREAKING,
             id="scalar-subquery-aggregate",
         ),
+        pytest.param(
+            "WITH x AS (SELECT a FROM t), y AS (SELECT DISTINCT * FROM x) SELECT a FROM y",
+            "WITH x AS (SELECT a, b FROM t), y AS (SELECT DISTINCT * FROM x) SELECT a FROM y",
+            None,
+            id="distinct-star-over-cte",
+        ),
+        pytest.param(
+            "SELECT a FROM (SELECT DISTINCT i.* FROM (SELECT * FROM (SELECT a FROM t) AS x) AS i) AS y",
+            "SELECT a FROM (SELECT DISTINCT i.* FROM (SELECT * FROM (SELECT a, b FROM t) AS x) AS i) AS y",
+            None,
+            id="distinct-star-over-nested-star",
+        ),
+        pytest.param(
+            "WITH x AS (SELECT a FROM t UNION ALL SELECT a FROM u) SELECT DISTINCT * FROM x",
+            "WITH x AS (SELECT a, b FROM t UNION ALL SELECT a, b FROM u) SELECT DISTINCT * FROM x",
+            None,
+            id="distinct-star-over-union-all",
+        ),
+        pytest.param(
+            "WITH x AS (SELECT a FROM t), y AS (SELECT DISTINCT a FROM x) SELECT a FROM y",
+            "WITH x AS (SELECT a, b FROM t), y AS (SELECT DISTINCT a FROM x) SELECT a FROM y",
+            SnapshotChangeCategory.NON_BREAKING,
+            id="distinct-without-star",
+        ),
+        pytest.param(
+            "WITH y AS (SELECT DISTINCT * FROM t) SELECT a FROM y",
+            "WITH y AS (SELECT DISTINCT * FROM t) SELECT a, b FROM y",
+            SnapshotChangeCategory.NON_BREAKING,
+            id="addition-after-distinct-star",
+        ),
     ],
 )
 def test_categorize_change_sql_nested_projection_additions(

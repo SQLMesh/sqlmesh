@@ -12,7 +12,7 @@ from pydantic import Field
 from sqlglot import exp
 from sqlglot.helper import seq_get
 from sqlglot.optimizer.qualify_columns import quote_identifiers
-from sqlglot.optimizer.scope import find_all_in_scope
+from sqlglot.optimizer.scope import Scope, find_all_in_scope, traverse_scope
 from sqlglot.optimizer.simplify import gen
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.schema import MappingSchema, nested_set
@@ -3049,6 +3049,7 @@ def _is_only_projection_additions(
     diff while remaining conservative for every change other than an added projection.
     """
     expression_pairs: t.List[t.Tuple[exp.Expr, exp.Expr]] = [(previous_query, this_query)]
+    extended_selects: t.Set[int] = set()
 
     while expression_pairs:
         previous_expression, this_expression = expression_pairs.pop()
@@ -3076,6 +3077,8 @@ def _is_only_projection_additions(
                 ):
                     if not _projections_only_safely_added(previous_expression, this_expression):
                         return False
+                    if len(previous_value) != len(this_value):
+                        extended_selects.add(id(this_expression))
                 elif len(previous_value) != len(this_value):
                     return False
                 else:
@@ -3090,7 +3093,40 @@ def _is_only_projection_additions(
             elif previous_value != this_value:
                 return False
 
-    return True
+    return not (
+        extended_selects and _distinct_star_reads_added_columns(this_query, extended_selects)
+    )
+
+
+def _distinct_star_reads_added_columns(query: exp.Query, extended_selects: t.Set[int]) -> bool:
+    """Return whether a SELECT DISTINCT * picks up columns added to one of the queries it reads.
+
+    The added columns take part in the comparison of duplicates, so more rows can be returned. They
+    can get there through any number of nested SELECT * queries and set operations.
+
+    Args:
+        query: The query to check.
+        extended_selects: The ids of the SELECT nodes in the query that had projections added.
+    """
+
+    def outputs_added_columns(scope: Scope) -> bool:
+        return (
+            id(scope.expression) in extended_selects
+            or any(outputs_added_columns(branch) for branch in scope.union_scopes)
+            or star_reads_added_columns(scope)
+        )
+
+    def star_reads_added_columns(scope: Scope) -> bool:
+        return scope.expression.is_star and any(
+            isinstance(source, Scope) and outputs_added_columns(source)
+            for _, source in scope.selected_sources.values()
+        )
+
+    return any(
+        scope.expression.args.get("distinct") and star_reads_added_columns(scope)
+        for scope in traverse_scope(query)
+        if isinstance(scope.expression, exp.Select)
+    )
 
 
 def _single_expr_or_tuple(values: t.Sequence[exp.Expr]) -> exp.Expr | exp.Tuple:
