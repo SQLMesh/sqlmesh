@@ -33,6 +33,7 @@ Commands:
   evaluate                Evaluate a model and return a dataframe with a...
   fetchdf                 Run a SQL query and display the results.
   format                  Format all SQL models and audits.
+  manifest                Export model lineage in dbt manifest v12 format.
   info                    Print information about a SQLMesh project.
   init                    Create a new SQLMesh repository.
   invalidate              Invalidate the target environment, forcing its...
@@ -250,6 +251,41 @@ Options:
                               actually format anything).
   --help                      Show this message and exit.
 ```
+
+## manifest
+
+Run `sqlmesh manifest` to write `target/manifest.json` under the project root.
+Use `sqlmesh manifest --output artifacts/manifest.json` to choose a path relative
+to the working directory. The command creates missing directories and replaces
+an existing file at the destination. Choose a separate output path if dbt also
+writes to this project.
+
+The export follows the [dbt manifest v12 schema](https://schemas.getdbt.com/dbt/manifest/v12.json).
+It uses the locally loaded project without loading SQLMesh state. Models and seeds
+appear in `nodes`. External models and undeclared upstream tables appear in
+`sources`. The `parent_map` and `child_map` fields describe direct dependencies.
+The package name defaults to the project directory name when `project` is unset.
+
+Model and seed IDs depend on the relation's own namespace. For example, in a
+project named `shop`, `shop.orders` maps to `model.shop.orders` and
+`archive.orders` maps to `model.shop.archive__orders`. Adding the second model
+leaves the first ID unchanged. Non-default catalogs also qualify the name.
+The exporter escapes literal double underscores to keep these IDs distinct.
+The `alias` field retains the table name.
+
+The selected gateway determines `metadata.adapter_type`. When a model, seed,
+or external source has an owner, the export includes it in `meta.owner` and
+`config.meta.owner`.
+
+SQL models include their SQLMesh query in `raw_code`. When SQLMesh can render
+the query locally, `compiled_code` contains SQL in the gateway dialect with
+logical table names and default time values (the Unix epoch). Use this SQL
+for lineage analysis. Runtime values and deployed table names can differ.
+Review expanded macro values before sharing the artifact. Queries that require
+runtime rendering have `compiled: false` and omit `compiled_code`.
+
+The export omits Python source code, leaves dbt-specific collections such as
+macros and exposures empty, and does not translate audits into dbt tests.
 
 ## info
 

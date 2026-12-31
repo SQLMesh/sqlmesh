@@ -41,7 +41,7 @@ SKIP_LOAD_COMMANDS = (
     "table_name",
 )
 SKIP_CONTEXT_COMMANDS = ("init", "ui")
-LOCAL_ONLY_COMMANDS = ("format",)
+LOCAL_ONLY_COMMANDS = ("format", "manifest")
 # Commands that are local-only when they're passed --local.
 OPTIONAL_LOCAL_COMMANDS = ("lint", "test")
 
@@ -1393,3 +1393,24 @@ def state_import(obj: Context, input_file: Path, replace: bool, no_confirm: bool
     """Import a state export file back into the state database"""
     confirm = not no_confirm
     obj.import_state(input_file=input_file, clear=replace, confirm=confirm)
+
+
+@cli.command()
+@click.option(
+    "--output",
+    type=click.Path(dir_okay=False, path_type=Path),
+    help="Output file (default: target/manifest.json in the project).",
+)
+@click.pass_obj
+@error_handler
+@cli_analytics
+def manifest(obj: Context, output: t.Optional[Path]) -> None:
+    """Export model lineage in dbt manifest v12 format."""
+    import json
+    from sqlmesh.core.manifest import build_manifest
+
+    output = output or obj.path / "target" / "manifest.json"
+    content = json.dumps(build_manifest(obj), indent=2, ensure_ascii=False)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(content + "\n", encoding="utf-8")
+    click.echo(f"Wrote {output}")
