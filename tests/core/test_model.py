@@ -10316,6 +10316,38 @@ def test_resolve_tables_skips_expand_computation_without_table_refs(
     assert ItemsCountingDict.items_call_count == 0
 
 
+def test_resolve_tables_only_maps_referenced_snapshots(
+    make_snapshot: t.Callable, mocker: MockerFixture
+):
+    """Getting the physical table name of a snapshot is expensive, so rendering a query must only
+    do it for the snapshots the query refers to, whichever dialect their names were normalized in."""
+    snapshots = {}
+    for i in range(10):
+        dialect = "snowflake,normalization_strategy=uppercase" if i % 2 else "duckdb"
+        model = load_sql_based_model(
+            d.parse(f"MODEL (name db.m{i}); SELECT 1 AS c"), dialect=dialect
+        )
+        snapshots[model.fqn] = make_snapshot(model)
+        snapshots[model.fqn].categorize_as(SnapshotChangeCategory.BREAKING)
+    assert {'"db"."m2"', '"DB"."M3"'} < set(snapshots)
+
+    child = load_sql_based_model(
+        d.parse("MODEL (name db.child); SELECT m2.c FROM db.m2 JOIN db.m3 ON m2.c = m3.c"),
+        dialect="duckdb,normalization_strategy=case_insensitive",
+    )
+
+    table_name = mocker.spy(Snapshot, "table_name")
+    query = child.render_query_or_raise(snapshots=snapshots)
+    assert {call.args[0].name for call in table_name.call_args_list} == {'"db"."m2"', '"DB"."M3"'}
+
+    m2_version = snapshots['"db"."m2"'].version
+    m3_version = snapshots['"DB"."M3"'].version
+    assert {table.sql(comments=False) for table in query.find_all(exp.Table)} == {
+        f'"sqlmesh__db"."db__m2__{m2_version}" AS "m2"',
+        f'"sqlmesh__DB"."DB__M3__{m3_version}" AS "m3"',
+    }
+
+
 def test_table_mapping_normalized_keys():
     table_mapping = TableMapping({'"db"."a"': "view_a", "db.A": "view_a_upper"})
 

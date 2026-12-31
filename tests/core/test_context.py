@@ -4110,6 +4110,61 @@ def test_audit():
     assert context.audit(models=["dummy"], start="2020-01-01", end="2020-01-01") is True
 
 
+def test_audit_creates_snapshots_once(mocker: MockerFixture):
+    context = Context(config=Config())
+    for name in ("a", "b", "c"):
+        context.upsert_model(
+            load_sql_based_model(
+                parse(f"MODEL (name db.{name}); SELECT 1 AS id"),
+                default_catalog=context.default_catalog,
+            )
+        )
+    context.plan(no_prompts=True, auto_apply=True)
+
+    # The audit refers to a model that the audited model doesn't depend on
+    context.upsert_model(
+        load_sql_based_model(
+            parse(
+                """
+                MODEL (name db.child, audits (in_c, not_null(columns := (id))));
+
+                SELECT id FROM db.a;
+
+                AUDIT (name in_c);
+
+                SELECT * FROM @this_model WHERE id NOT IN (SELECT id FROM db.c);
+                """
+            ),
+            default_catalog=context.default_catalog,
+        )
+    )
+    context.plan(no_prompts=True, auto_apply=True)
+
+    audit = mocker.spy(DuckDBEngineAdapter, "fetchone")
+    create_snapshots = mocker.spy(context, "_nodes_to_snapshots")
+
+    assert context.audit(start="2020-01-01", end="2020-01-01")
+    assert create_snapshots.call_count == 1
+
+    create_snapshots.reset_mock()
+    audit.reset_mock()
+
+    assert context.audit(models=iter(["db.child", "db.b"]), start="2020-01-01", end="2020-01-01")
+    assert create_snapshots.call_count == 1
+    physical_table = context.get_snapshot("db.c", raise_if_missing=True).table_name()
+    # The model that only the audit refers to is resolved too
+    audited_tables = {
+        exp.table_name(table)
+        for call in audit.call_args_list
+        if isinstance(call.args[1], exp.Expr)
+        for table in call.args[1].find_all(exp.Table)
+    }
+    assert physical_table in audited_tables
+
+    with pytest.raises(SQLMeshError, match="Cannot find snapshot"):
+        context.audit(models=iter(["db.missing"]), start="2020-01-01", end="2020-01-01")
+
+
 def test_prompt_if_uncategorized_snapshot(mocker: MockerFixture, tmp_path: Path) -> None:
     init_example_project(tmp_path, engine_type="duckdb")
 
