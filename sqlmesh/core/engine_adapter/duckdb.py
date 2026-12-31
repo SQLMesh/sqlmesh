@@ -109,32 +109,40 @@ class DuckDBEngineAdapter(LogicalMergeMixin, GetCurrentCatalogFromFunctionMixin,
             # Ensures we don't generate identifier quotes
             schema_name = ".".join(part.name for part in schema_name.parts)
 
-        query = (
-            exp.select(
-                exp.column("table_name").as_("name"),
-                exp.column("table_schema").as_("schema"),
-                exp.case(exp.column("table_type"))
-                .when(
-                    exp.Literal.string("BASE TABLE"),
-                    exp.Literal.string("table"),
+        if catalog and (self._get_catalog_type(catalog) or "").lower() == "postgres":
+            # DuckDB's postgres_scanner reports PostgreSQL views as BASE TABLE in
+            # system.information_schema.tables (duckdb/duckdb-postgres#269). Query
+            # PostgreSQL's system catalogs directly via postgres_query() so views and
+            # materialized views get their true object types.
+            query = self._get_postgres_data_objects_query(catalog, schema_name, object_names)
+        else:
+            query = (
+                exp.select(
+                    exp.column("table_name").as_("name"),
+                    exp.column("table_schema").as_("schema"),
+                    exp.case(exp.column("table_type"))
+                    .when(
+                        exp.Literal.string("BASE TABLE"),
+                        exp.Literal.string("table"),
+                    )
+                    .when(
+                        exp.Literal.string("VIEW"),
+                        exp.Literal.string("view"),
+                    )
+                    .when(
+                        exp.Literal.string("LOCAL TEMPORARY"),
+                        exp.Literal.string("table"),
+                    )
+                    .as_("type"),
                 )
-                .when(
-                    exp.Literal.string("VIEW"),
-                    exp.Literal.string("view"),
+                .from_(exp.to_table("system.information_schema.tables"))
+                .where(
+                    exp.column("table_catalog").eq(catalog),
+                    exp.column("table_schema").eq(schema_name),
                 )
-                .when(
-                    exp.Literal.string("LOCAL TEMPORARY"),
-                    exp.Literal.string("table"),
-                )
-                .as_("type"),
             )
-            .from_(exp.to_table("system.information_schema.tables"))
-            .where(
-                exp.column("table_catalog").eq(catalog), exp.column("table_schema").eq(schema_name)
-            )
-        )
-        if object_names:
-            query = query.where(exp.column("table_name").isin(*object_names))
+            if object_names:
+                query = query.where(exp.column("table_name").isin(*object_names))
         df = self.fetchdf(query)
         return [
             DataObject(
@@ -145,6 +153,52 @@ class DuckDBEngineAdapter(LogicalMergeMixin, GetCurrentCatalogFromFunctionMixin,
             )
             for row in df.itertuples()
         ]
+
+    def _get_postgres_data_objects_query(
+        self, catalog: str, schema_name: str, object_names: t.Optional[t.Set[str]] = None
+    ) -> exp.Expr:
+        table_query = exp.select(
+            exp.column("schemaname").as_("schema_name"),
+            exp.column("tablename").as_("name"),
+            exp.Literal.string("table").as_("type"),
+        ).from_("pg_catalog.pg_tables")
+        view_query = exp.select(
+            exp.column("schemaname").as_("schema_name"),
+            exp.column("viewname").as_("name"),
+            exp.Literal.string("view").as_("type"),
+        ).from_("pg_catalog.pg_views")
+        materialized_view_query = exp.select(
+            exp.column("schemaname").as_("schema_name"),
+            exp.column("matviewname").as_("name"),
+            exp.Literal.string("materialized_view").as_("type"),
+        ).from_("pg_catalog.pg_matviews")
+        subquery = exp.union(
+            table_query,
+            exp.union(view_query, materialized_view_query, distinct=False),
+            distinct=False,
+        )
+        pg_query = (
+            exp.select("*")
+            .from_(subquery.subquery(alias="objs"))
+            .where(exp.column("schema_name").eq(exp.Literal.string(schema_name)))
+        )
+        if object_names:
+            pg_query = pg_query.where(
+                exp.column("name").isin(
+                    *(exp.Literal.string(name) for name in sorted(object_names))
+                )
+            )
+        return exp.select(
+            exp.column("name"),
+            exp.column("schema_name").as_("schema"),
+            exp.column("type"),
+        ).from_(
+            exp.func(
+                "postgres_query",
+                exp.Literal.string(catalog),
+                exp.Literal.string(pg_query.sql(dialect="postgres")),
+            )
+        )
 
     def _normalize_decimal_value(self, col: exp.Expr, precision: int) -> exp.Expr:
         """
