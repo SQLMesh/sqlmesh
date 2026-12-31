@@ -287,9 +287,14 @@ class BuiltInPlanEvaluator(PlanEvaluator):
             relevant_snapshots[s_id] = snapshot
             queue.extend(snapshot.parents)
 
-        # Copy only the audited snapshots and their upstream ancestors so scheduler.audit's state
-        # refresh cannot mutate shared Snapshot objects held by subsequent stages or
-        # CachingStateSync, and avoids refreshing unrelated project snapshots.
+        # Audits may reference any embedded model, not only upstream ones.
+        relevant_snapshots.update(
+            {s_id: s for s_id, s in all_snapshots_by_id.items() if s.is_embedded}
+        )
+
+        # Copy only the audited snapshots, their upstream ancestors and embedded snapshots so
+        # scheduler.audit's state refresh cannot mutate shared Snapshot objects held by subsequent
+        # stages or CachingStateSync, and avoids refreshing unrelated project snapshots.
         snapshots = [
             s.copy(
                 update={
