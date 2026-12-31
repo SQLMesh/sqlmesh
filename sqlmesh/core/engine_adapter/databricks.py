@@ -396,6 +396,7 @@ class DatabricksEngineAdapter(SparkEngineAdapter, GrantsFromInfoSchemaMixin):
             target_table_name,
             source_table_name,
             replace=replace,
+            exists=exists,
             clone_kwargs=clone_kwargs,
             table_format=table_format,
             table_kind=table_kind,

@@ -1156,6 +1156,12 @@ def test_clone_table(mocker: MockerFixture, make_mocked_engine_adapter: t.Callab
         'CREATE TABLE IF NOT EXISTS "target_table" CLONE "source_table"'
     )
 
+    adapter = make_mocked_engine_adapter(SnowflakeEngineAdapter, default_catalog="test_catalog")
+    adapter.clone_table("target_table", "source_table", exists=False)
+    adapter.cursor.execute.assert_called_once_with(
+        'CREATE TABLE "target_table" CLONE "source_table"'
+    )
+
     # Validate with transient type we create the clone table accordingly
     rendered_physical_properties = {
         "creatable_type": exp.column("transient"),
