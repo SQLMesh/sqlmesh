@@ -766,6 +766,7 @@ class Snapshot(PydanticModel, SnapshotInfoMixin):
 
         result = []
         for snapshot in snapshots:
+            snapshot.pending_restatement_intervals = []
             snapshot_intervals = intervals_by_name_version.get(
                 (snapshot.name, snapshot.version_get_or_generate()), []
             )

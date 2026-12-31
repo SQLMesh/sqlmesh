@@ -17,6 +17,7 @@ from sqlmesh.core.config import Config, GatewayConfig
 from sqlmesh.core.config.connection import DorisConnectionConfig, DuckDBConnectionConfig
 from sqlmesh.core.context import Context
 from sqlmesh.core.engine_adapter.doris import DorisEngineAdapter
+from sqlmesh.core.engine_adapter.shared import CatalogSupport, DataObject, DataObjectType
 from sqlmesh.core.model.definition import load_sql_based_model
 from sqlmesh.core.schema_diff import TableAlterOperation
 from sqlmesh.utils.errors import SQLMeshError
@@ -289,3 +290,207 @@ def test_context_models_end_to_end(ctx: TestContext, tmp_path):
             unique_key=None,
             model_name=f"{schema}.bad_inc_tr",
         )
+
+
+def test_complex_types_and_type_widening(ctx: TestContext):
+    adapter = ctx.engine_adapter
+
+    complex_tbl = ctx.table("complex_types")
+    complex_cols = {
+        "id": exp.DataType.build("INT", dialect="doris"),
+        "arr_col": exp.DataType.build("ARRAY<INT>", dialect="doris"),
+        "arr_large_col": DorisEngineAdapter._parse_describe_type("array<largeint>"),
+        "map_col": exp.DataType.build("MAP<STRING, INT>", dialect="doris"),
+        "map_large_col": DorisEngineAdapter._parse_describe_type("map<string, largeint>"),
+        "json_col": exp.DataType.build("JSON", dialect="doris"),
+        "var_col": exp.DataType.build("VARIANT", dialect="doris"),
+        "large_col": exp.DataType.build("LARGEINT", dialect="doris", udt=True),
+    }
+    adapter.create_table(
+        complex_tbl,
+        complex_cols,
+        table_properties={"duplicate_key": parse_one("id")},
+    )
+    complex_sql = complex_tbl.sql(dialect="doris", identify=True)
+    adapter.execute(
+        f"INSERT INTO {complex_sql} VALUES "
+        "(1, [1, 2], [170141183460469231731687303715884105727], {'a': 10}, "
+        "{'k': 170141183460469231731687303715884105727}, "
+        '\'{"k": "v"}\', \'{"x": 42}\', 170141183460469231731687303715884105727)'
+    )
+
+    described_complex = adapter.columns(complex_tbl)
+    assert adapter.schema_differ.compare_columns(complex_tbl, described_complex, complex_cols) == []
+    assert described_complex["arr_large_col"].sql(dialect="doris") == "ARRAY<LARGEINT>"
+    assert described_complex["map_large_col"].sql(dialect="doris") == "MAP<STRING, LARGEINT>"
+    row = adapter.fetchone(f"SELECT id, arr_col, large_col FROM {complex_sql}")
+    assert row is not None and row[0] == 1
+
+    arr_cur_tbl = ctx.table("arr_int_to_large_cur")
+    arr_tgt_tbl = ctx.table("arr_int_to_large_tgt")
+    adapter.create_table(
+        arr_cur_tbl,
+        {
+            "id": exp.DataType.build("INT", dialect="doris"),
+            "arr_val": exp.DataType.build("ARRAY<INT>", dialect="doris"),
+        },
+        table_properties={"duplicate_key": parse_one("id")},
+    )
+    adapter.create_table(
+        arr_tgt_tbl,
+        {
+            "id": exp.DataType.build("INT", dialect="doris"),
+            "arr_val": DorisEngineAdapter._parse_describe_type("array<largeint>"),
+        },
+        table_properties={"duplicate_key": parse_one("id")},
+    )
+    arr_ops = adapter.get_alter_operations(arr_cur_tbl, arr_tgt_tbl)
+    assert [op.expression.sql(dialect="doris", identify=True) for op in arr_ops] == [
+        f"ALTER TABLE {arr_cur_tbl.sql(dialect='doris', identify=True)} DROP COLUMN `arr_val`",
+        f"ALTER TABLE {arr_cur_tbl.sql(dialect='doris', identify=True)} ADD COLUMN `arr_val` ARRAY<LARGEINT>",
+    ]
+    assert all(op.is_destructive for op in arr_ops)
+    adapter.alter_table(arr_ops)
+    assert adapter.columns(arr_cur_tbl)["arr_val"].sql(dialect="doris") == "ARRAY<LARGEINT>"
+
+    struct_tbl = ctx.table("struct_tbl")
+    struct_sql = struct_tbl.sql(dialect="doris", identify=True)
+    adapter.execute(
+        f"CREATE TABLE {struct_sql} (`id` INT, `profile` STRUCT<a:INT, b:VARCHAR(20)>) "
+        "DUPLICATE KEY (`id`) DISTRIBUTED BY HASH (`id`) BUCKETS 1 "
+        "PROPERTIES ('replication_num' = '1')"
+    )
+    struct_cols = adapter.columns(struct_tbl)
+    assert struct_cols["profile"].sql(dialect="doris") == "STRUCT<a INT, b VARCHAR(20)>"
+
+    widen_tbl = ctx.table("widen_tbl")
+    initial_cols = {
+        "id": exp.DataType.build("INT", dialect="doris"),
+        "small_i": exp.DataType.build("TINYINT", dialect="doris"),
+        "mid_i": exp.DataType.build("INT", dialect="doris"),
+        "flt": exp.DataType.build("FLOAT", dialect="doris"),
+        "txt": exp.DataType.build("VARCHAR(20)", dialect="doris"),
+        "d": exp.DataType.build("DATE", dialect="doris"),
+        "dt": exp.DataType.build("DATETIME(0)", dialect="doris"),
+    }
+    target_cols = {
+        "id": initial_cols["id"],
+        "small_i": exp.DataType.build("BIGINT", dialect="doris"),
+        "mid_i": exp.DataType.build("LARGEINT", dialect="doris", udt=True),
+        "flt": exp.DataType.build("DOUBLE", dialect="doris"),
+        "txt": exp.DataType.build("STRING", dialect="doris"),
+        "d": exp.DataType.build("DATETIME", dialect="doris"),
+        "dt": exp.DataType.build("DATETIME(3)", dialect="doris"),
+    }
+    adapter.create_table(
+        widen_tbl,
+        initial_cols,
+        table_properties={"duplicate_key": parse_one("id")},
+    )
+    widen_ops: t.List[TableAlterOperation] = list(
+        adapter.schema_differ.compare_columns(widen_tbl, adapter.columns(widen_tbl), target_cols)
+    )
+    assert widen_ops
+    assert all(not op.is_destructive for op in widen_ops)
+    adapter.alter_table(widen_ops)
+    assert (
+        adapter.schema_differ.compare_columns(widen_tbl, adapter.columns(widen_tbl), target_cols)
+        == []
+    )
+
+    # UNIQUE KEY tables distribute by the key columns: widening key `id` must be destructive,
+    # while widening non-key `val` remains additive and succeeds with ignore_destructive=True.
+    uk_cur_tbl = ctx.table("uk_widen_cur")
+    uk_tgt_tbl = ctx.table("uk_widen_tgt")
+    adapter.create_table(
+        uk_cur_tbl,
+        {"id": exp.DataType.build("INT"), "val": exp.DataType.build("INT")},
+        table_properties={"unique_key": parse_one("id")},
+    )
+    adapter.create_table(
+        uk_tgt_tbl,
+        {"id": exp.DataType.build("BIGINT"), "val": exp.DataType.build("BIGINT")},
+        table_properties={"unique_key": parse_one("id")},
+    )
+    uk_ops = adapter.get_alter_operations(uk_cur_tbl, uk_tgt_tbl)
+    uk_by_col = {op.column_parts[0].name: op for op in uk_ops}  # type: ignore[attr-defined]
+    assert uk_by_col["id"].is_destructive and not uk_by_col["id"].is_additive
+    assert uk_by_col["val"].is_additive and not uk_by_col["val"].is_destructive
+    uk_additive = adapter.get_alter_operations(uk_cur_tbl, uk_tgt_tbl, ignore_destructive=True)
+    assert [op.column_parts[0].name for op in uk_additive] == ["val"]  # type: ignore[attr-defined]
+    adapter.alter_table(uk_additive)
+    assert adapter.columns(uk_cur_tbl)["val"] == exp.DataType.build("BIGINT")
+
+    # Partition columns are immutable in Doris: widening `ds` must be marked destructive.
+    part_cur_tbl = ctx.table("part_widen_cur")
+    part_tgt_tbl = ctx.table("part_widen_tgt")
+    adapter.create_table(
+        part_cur_tbl,
+        {
+            "id": exp.DataType.build("INT"),
+            "ds": exp.DataType.build("DATE"),
+            "val": exp.DataType.build("INT"),
+        },
+        table_properties={
+            "duplicate_key": parse_one("(id, ds)"),
+            "partition_by": parse_one("RANGE(ds)"),
+            "distributed_by": "HASH(id) BUCKETS 1",
+        },
+    )
+    adapter.create_table(
+        part_tgt_tbl,
+        {
+            "id": exp.DataType.build("INT"),
+            "ds": exp.DataType.build("DATETIME"),
+            "val": exp.DataType.build("BIGINT"),
+        },
+        table_properties={
+            "duplicate_key": parse_one("(id, ds)"),
+            "partition_by": parse_one("RANGE(ds)"),
+            "distributed_by": "HASH(id) BUCKETS 1",
+        },
+    )
+    part_ops = adapter.get_alter_operations(part_cur_tbl, part_tgt_tbl)
+    part_by_col = {op.column_parts[0].name: op for op in part_ops}  # type: ignore[attr-defined]
+    assert part_by_col["ds"].is_destructive and not part_by_col["ds"].is_additive
+    assert part_by_col["val"].is_additive and not part_by_col["val"].is_destructive
+
+
+def test_catalog_operations_and_connection_handshake(
+    ctx: TestContext, doris_connection_config: t.Dict[str, t.Any]
+):
+    adapter = ctx.engine_adapter
+    assert adapter.catalog_support == CatalogSupport.FULL_SUPPORT
+    assert adapter.get_current_catalog() == "internal"
+    assert adapter.default_catalog == "internal"
+
+    adapter.set_current_catalog("internal")
+    assert adapter.get_current_catalog() == "internal"
+
+    tbl = ctx.table("cat_tbl")
+    assert tbl.catalog == "internal"
+    adapter.create_table(
+        tbl,
+        {"id": exp.DataType.build("INT")},
+        table_properties={"unique_key": parse_one("id")},
+    )
+    objects = adapter.get_data_objects(f"internal.{tbl.db}", {"cat_tbl"})
+    assert objects == [
+        DataObject(catalog="internal", schema=tbl.db, name="cat_tbl", type=DataObjectType.TABLE)
+    ]
+
+    conn_cfg = DorisConnectionConfig(
+        host=doris_connection_config["host"],
+        port=doris_connection_config["port"],
+        user=doris_connection_config["user"],
+        password=doris_connection_config["password"],
+        catalog="internal",
+        database=tbl.db,
+        concurrent_tasks=1,
+    )
+    cfg_adapter = conn_cfg.create_engine_adapter()
+    try:
+        row = cfg_adapter.fetchone("SELECT CURRENT_CATALOG(), DATABASE()")
+        assert row == ("internal", tbl.db)
+    finally:
+        cfg_adapter.close()

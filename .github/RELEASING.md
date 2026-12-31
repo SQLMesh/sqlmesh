@@ -12,12 +12,11 @@ This guide is for maintainers with write access to `SQLMesh/sqlmesh`. It covers 
 
 The [`Release`](workflows/release.yaml) workflow runs when a tag that matches `v*.*.*` is pushed. The package version comes from the tag through `setuptools_scm`, so you don't edit a version number in the code.
 
-The workflow does four things:
+The workflow does three things:
 
 1. Builds the web UI and bundles it into the package.
 2. Publishes `sqlmesh` to PyPI with `make publish`.
-3. Publishes the test package to the private `tobiko-private` registry with `make publish-tests`.
-4. Creates a GitHub release with notes generated from the pull requests merged since the previous tag.
+3. Creates a GitHub release with notes generated from the pull requests merged since the previous tag.
 
 Each step publishes immediately and there's no approval gate. Check `main` before you tag.
 

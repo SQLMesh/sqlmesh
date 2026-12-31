@@ -3,6 +3,7 @@ from __future__ import annotations
 import abc
 import base64
 import importlib
+import itertools
 import logging
 import os
 import pathlib
@@ -460,7 +461,8 @@ class BaseDuckDBConnectionConfig(ConnectionConfig):
                     if isinstance(path_options, DuckDBAttachOptions):
                         query = path_options.to_sql(alias)
                     else:
-                        query = f"ATTACH IF NOT EXISTS '{path_options}'"
+                        path_literal = exp.Literal.string(path_options).sql(dialect="duckdb")
+                        query = f"ATTACH IF NOT EXISTS {path_literal}"
                         if not path_options.startswith("md:"):
                             query += f" AS {alias}"
                     cursor.execute(query)
@@ -1359,8 +1361,8 @@ class RedshiftConnectionConfig(ConnectionConfig):
         database: The name of the database instance to connect to.
         host: The hostname of the Amazon Redshift cluster.
         port: The port number of the Amazon Redshift cluster. Default value is 5439.
-        source_address: No description provided
-        unix_sock: No description provided
+        source_address: The source IP address that initiates the connection to the Amazon Redshift cluster.
+        unix_sock: The path to a Unix socket file to connect through instead of a TCP host and port.
         ssl: Is SSL enabled. Default value is ``True``. SSL must be enabled when authenticating using IAM.
         sslmode: The security of the connection to the Amazon Redshift cluster. 'verify-ca' and 'verify-full' are supported.
         timeout: The number of seconds before the connection to the server will timeout. By default there is no timeout.
@@ -1505,14 +1507,56 @@ class PostgresConnectionConfig(ConnectionConfig):
         return connect
 
     @property
-    def _cursor_init(self) -> t.Optional[t.Callable[[t.Any], None]]:
+    def _static_connection_kwargs(self) -> t.Dict[str, t.Any]:
         if not self.role:
-            return None
+            return {}
 
-        def init(cursor: t.Any) -> None:
-            cursor.execute(f"SET ROLE {self.role}")
+        from psycopg2.extensions import STATUS_READY, cursor as _Cursor
 
-        return init
+        role = self.role
+
+        class _RoleCursor(_Cursor):
+            def _ensure_role(self) -> None:
+                # Run SET ROLE right before the first statement of each transaction so the
+                # session stays idle until then and PgBouncer transaction pooling sets the
+                # role on every server session; skip it for autocommit pings.
+                if not self.connection.autocommit and self.connection.status == STATUS_READY:
+                    if self.name:
+                        with self.connection.cursor(cursor_factory=_Cursor) as cursor:
+                            cursor.execute(f"SET ROLE {role}")
+                    else:
+                        super().execute(f"SET ROLE {role}")
+
+            def execute(self, query: t.Any, vars: t.Any = None) -> t.Any:
+                self._ensure_role()
+                return super().execute(query, vars)
+
+            def executemany(self, query: t.Any, vars_list: t.Any) -> t.Any:
+                vars_iter = iter(vars_list)
+                try:
+                    first = next(vars_iter)
+                except StopIteration:
+                    return super().executemany(query, ())
+                self._ensure_role()
+                return super().executemany(query, itertools.chain((first,), vars_iter))
+
+            def callproc(self, procname: t.Any, parameters: t.Any = None) -> t.Any:
+                self._ensure_role()
+                return super().callproc(procname, parameters)
+
+            def copy_from(self, *args: t.Any, **kwargs: t.Any) -> t.Any:
+                self._ensure_role()
+                return super().copy_from(*args, **kwargs)
+
+            def copy_to(self, *args: t.Any, **kwargs: t.Any) -> t.Any:
+                self._ensure_role()
+                return super().copy_to(*args, **kwargs)
+
+            def copy_expert(self, *args: t.Any, **kwargs: t.Any) -> t.Any:
+                self._ensure_role()
+                return super().copy_expert(*args, **kwargs)
+
+        return {"cursor_factory": _RoleCursor}
 
 
 class MySQLConnectionConfig(ConnectionConfig):
@@ -1894,7 +1938,10 @@ class MSSQLConnectionConfig(ConnectionConfig):
 
     @property
     def _extra_engine_config(self) -> t.Dict[str, t.Any]:
-        return {"catalog_support": CatalogSupport.REQUIRES_SET_CATALOG}
+        return {
+            "catalog_support": CatalogSupport.REQUIRES_SET_CATALOG,
+            "autocommit": self.autocommit,
+        }
 
 
 class AzureSQLConnectionConfig(MSSQLConnectionConfig):
@@ -1904,7 +1951,10 @@ class AzureSQLConnectionConfig(MSSQLConnectionConfig):
 
     @property
     def _extra_engine_config(self) -> t.Dict[str, t.Any]:
-        return {"catalog_support": CatalogSupport.SINGLE_CATALOG_ONLY}
+        return {
+            "catalog_support": CatalogSupport.SINGLE_CATALOG_ONLY,
+            "autocommit": self.autocommit,
+        }
 
 
 class FabricConnectionConfig(MSSQLConnectionConfig):
@@ -1953,6 +2003,7 @@ class FabricConnectionConfig(MSSQLConnectionConfig):
             "tenant_id": self.tenant_id,
             "user": self.user,
             "password": self.password,
+            "autocommit": self.autocommit,
         }
 
 
@@ -2662,6 +2713,7 @@ class DorisConnectionConfig(ConnectionConfig):
         password: The password to use for authentication. Default is empty string.
         port: The query port number of the Doris FE node. Default is 9030.
         database: The optional database name.
+        catalog: The optional default catalog name (e.g. 'internal' or an external catalog).
         charset: The optional character set.
         collation: The optional collation.
         ssl_disabled: Whether to disable SSL connection.
@@ -2677,6 +2729,7 @@ class DorisConnectionConfig(ConnectionConfig):
     password: str = ""
     port: t.Optional[int] = 9030
     database: t.Optional[str] = None
+    catalog: t.Optional[str] = None
     charset: t.Optional[str] = None
     collation: t.Optional[str] = None
     ssl_disabled: t.Optional[bool] = None
@@ -2703,7 +2756,6 @@ class DorisConnectionConfig(ConnectionConfig):
         connection_keys = {"host", "user", "password"}
         for field in (
             "port",
-            "database",
             "charset",
             "collation",
             "ssl_disabled",
@@ -2712,6 +2764,11 @@ class DorisConnectionConfig(ConnectionConfig):
         ):
             if getattr(self, field) is not None:
                 connection_keys.add(field)
+        # PyMySQL's connect(database=...) runs USE <database> in the default 'internal' catalog
+        # before _cursor_init runs SWITCH <catalog>, which fails if the database only exists in an
+        # external catalog. When catalog is set, execute USE inside _cursor_init after SWITCH.
+        if self.database is not None and not self.catalog:
+            connection_keys.add("database")
         return connection_keys
 
     @property
@@ -2723,6 +2780,25 @@ class DorisConnectionConfig(ConnectionConfig):
         from pymysql import connect
 
         return connect
+
+    @property
+    def _cursor_init(self) -> t.Optional[t.Callable[[t.Any], None]]:
+        if not self.catalog:
+            return None
+
+        catalog_sql = exp.to_identifier(self.catalog, quoted=True).sql(dialect=self.DIALECT)
+        db_sql = (
+            exp.to_identifier(self.database, quoted=True).sql(dialect=self.DIALECT)
+            if self.database
+            else None
+        )
+
+        def init(cursor: t.Any) -> None:
+            cursor.execute(f"SWITCH {catalog_sql}")
+            if db_sql:
+                cursor.execute(f"USE {db_sql}")
+
+        return init
 
 
 _CONNECTION_CONFIG_EXCLUDE: t.Set[t.Type[ConnectionConfig]] = {

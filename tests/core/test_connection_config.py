@@ -2,7 +2,7 @@ import base64
 import logging
 import re
 import typing as t
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 from _pytest.fixtures import FixtureRequest
@@ -806,6 +806,18 @@ def test_duckdb_attach_catalog(make_config):
     assert not config.is_recommended_for_state_sync
 
 
+def test_duckdb_attach_catalog_path_with_apostrophe(make_config, tmp_path):
+    path = tmp_path / "Pat's.duckdb"
+    config = make_config(type="duckdb", catalogs={"test catalog": str(path)})
+    adapter = config.create_engine_adapter()
+    try:
+        assert adapter.fetchone("SELECT current_database()") == ("test catalog",)
+    finally:
+        adapter.close()
+
+    assert path.is_file()
+
+
 def test_duckdb_attach_ducklake_catalog(make_config):
     config = make_config(
         type="duckdb",
@@ -1191,6 +1203,94 @@ def test_postgres(make_config):
     )
     assert isinstance(config, PostgresConnectionConfig)
     assert config.is_recommended_for_state_sync is True
+    assert config._static_connection_kwargs == {}
+
+
+def test_postgres_role_is_set_per_transaction(make_config):
+    import psycopg2.extensions
+    from psycopg2.extensions import STATUS_BEGIN, STATUS_READY
+
+    config = make_config(
+        type="postgres",
+        host="host",
+        user="user",
+        password="password",
+        port=5432,
+        database="database",
+        role="test_role",
+    )
+    assert config._cursor_init is None
+    assert issubclass(
+        config._static_connection_kwargs["cursor_factory"],
+        psycopg2.extensions.cursor,
+    )
+
+    class _FakeCursor:
+        name = None
+
+        def __init__(self, connection):
+            self.connection = connection
+
+        def execute(self, query, vars=None):
+            if not self.connection.autocommit and self.connection.status == STATUS_READY:
+                self.connection.status = STATUS_BEGIN
+            self.connection.executed.append((query, self.connection.autocommit))
+
+        def close(self):
+            pass
+
+    class _FakeConnection:
+        def __init__(self, cursor_factory=None, **_kwargs):
+            self.cursor_factory = cursor_factory
+            self.autocommit = False
+            self.status = STATUS_READY
+            self.executed = []
+
+        def cursor(self):
+            return self.cursor_factory(self)
+
+        def commit(self):
+            self.status = STATUS_READY
+
+        def rollback(self):
+            self.status = STATUS_READY
+
+        def close(self):
+            pass
+
+    connections = []
+
+    def fake_connect(**kwargs):
+        connection = _FakeConnection(**kwargs)
+        connections.append(connection)
+        return connection
+
+    with (
+        patch("psycopg2.connect", side_effect=fake_connect),
+        patch("psycopg2.extensions.cursor", _FakeCursor),
+    ):
+        adapter = config.create_engine_adapter()
+        with adapter.transaction():
+            assert len(connections) == 1
+            assert connections[0].status == STATUS_READY
+            assert connections[0].executed == [("SELECT 1", True)]
+            adapter.execute("SELECT 'first'")
+            adapter.execute("SELECT 'second'")
+
+        with adapter.transaction():
+            assert connections[0].status == STATUS_READY
+            adapter.execute("SELECT 'third'")
+
+    assert len(connections) == 1
+    assert connections[0].executed == [
+        ("SELECT 1", True),
+        ("SET ROLE test_role", False),
+        ("SELECT 'first'", False),
+        ("SELECT 'second'", False),
+        ("SELECT 1", True),
+        ("SET ROLE test_role", False),
+        ("SELECT 'third'", False),
+    ]
 
 
 def test_gcp_postgres(make_config):
@@ -2648,3 +2748,45 @@ def test_doris(make_config, monkeypatch):
         "connect_timeout",
         "local_infile",
     }.issubset(advanced_config._connection_kwargs_keys)
+
+
+def test_doris_catalog(make_config):
+    """Test DorisConnectionConfig catalog option and cursor initialization handshake."""
+    default_cfg = make_config(type="doris", host="doris-fe", user="admin", check_import=False)
+    assert default_cfg.catalog is None
+    assert default_cfg.get_catalog() is None
+    assert default_cfg._cursor_init is None
+
+    db_only_cfg = make_config(
+        type="doris", host="doris-fe", user="admin", database="analytics", check_import=False
+    )
+    assert db_only_cfg.get_catalog() is None
+    assert "database" in db_only_cfg._connection_kwargs_keys
+    assert db_only_cfg._cursor_init is None
+
+    cat_only_cfg = make_config(
+        type="doris", host="doris-fe", user="admin", catalog="iceberg", check_import=False
+    )
+    assert cat_only_cfg.get_catalog() == "iceberg"
+    assert "catalog" not in cat_only_cfg._connection_kwargs_keys
+    assert "database" not in cat_only_cfg._connection_kwargs_keys
+    assert cat_only_cfg._cursor_init is not None
+    cursor = MagicMock()
+    cat_only_cfg._cursor_init(cursor)
+    assert cursor.execute.call_args_list == [call("SWITCH `iceberg`")]
+
+    cat_and_db_cfg = make_config(
+        type="doris",
+        host="doris-fe",
+        user="admin",
+        catalog="iceberg",
+        database="analytics",
+        check_import=False,
+    )
+    assert cat_and_db_cfg.get_catalog() == "iceberg"
+    assert "catalog" not in cat_and_db_cfg._connection_kwargs_keys
+    assert "database" not in cat_and_db_cfg._connection_kwargs_keys
+    assert cat_and_db_cfg._cursor_init is not None
+    cursor = MagicMock()
+    cat_and_db_cfg._cursor_init(cursor)
+    assert cursor.execute.call_args_list == [call("SWITCH `iceberg`"), call("USE `analytics`")]
