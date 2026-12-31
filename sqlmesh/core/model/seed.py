@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import typing as t
 import zlib
@@ -103,7 +104,7 @@ class CsvSeedReader:
     def column_hashes(self) -> t.Dict[str, str]:
         df = self._get_df()
         return {
-            column_name: str(zlib.crc32(df[column_name].to_json().encode("utf-8")))
+            column_name: str(zlib.crc32(_column_payload(df[column_name]).encode("utf-8")))
             for column_name in df.columns
         }
 
@@ -135,6 +136,17 @@ class CsvSeedReader:
             )
 
         return self._df
+
+
+def _column_payload(column: pd.Series) -> str:
+    payload = column.to_json()
+    if column.dtype.kind == "f":
+        # to_json() rounds floats. The exact values are only added when that changed one of them,
+        # so that the hashes of all other seeds stay the same.
+        values = column.dropna().tolist()
+        if [v for v in json.loads(payload).values() if v is not None] != values:
+            payload += repr(values)
+    return payload
 
 
 class Seed(PydanticModel):
