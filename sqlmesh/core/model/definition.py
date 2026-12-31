@@ -2983,7 +2983,11 @@ def _has_aggregate(projections: t.List[exp.Expr]) -> bool:
     return False
 
 
-def _projections_only_safely_added(previous_query: exp.Select, this_query: exp.Select) -> bool:
+def _projections_only_safely_added(
+    previous_query: exp.Select,
+    this_query: exp.Select,
+    set_operation_positions: t.Dict[int, t.List[int]],
+) -> bool:
     """Return whether a SELECT's projections differ only through safe additions.
 
     Every previous projection must occur unchanged and in the same order in the current list.
@@ -2996,6 +3000,7 @@ def _projections_only_safely_added(previous_query: exp.Select, this_query: exp.S
     this_projections = this_query.expressions
     this_index = 0
     added_before_existing = False
+    matched_positions: t.List[int] = []
 
     # Match each previous projection to the earliest identical current projection. Any current
     # projections skipped along the way are additions placed before an existing projection.
@@ -3013,6 +3018,7 @@ def _projections_only_safely_added(previous_query: exp.Select, this_query: exp.S
         if this_index == len(this_projections):
             return False
 
+        matched_positions.append(this_index)
         this_index += 1
 
     # Once all previous projections are matched, every remaining projection was appended, which
@@ -3025,6 +3031,26 @@ def _projections_only_safely_added(previous_query: exp.Select, this_query: exp.S
         not this_query.args.get("group")
         and _has_aggregate(this_projections)
         and not _has_aggregate(previous_projections)
+    ):
+        return False
+
+    # Positional set operations align columns by index, even when aliases differ. Compare
+    # each branch with the first one visited in the same chain, including parenthesized
+    # branches and BY NAME operations nested in a positional one. Stop at a new query scope so
+    # unrelated unions can add different columns.
+    #
+    # Branches whose existing columns didn't move compare equal even if they list a different
+    # number of projections, for example because one of them is an unexpanded star.
+    positions = matched_positions if added_before_existing else []
+    parent = this_query.parent
+    operation = None
+    while isinstance(parent, (exp.SetOperation, exp.Subquery)):
+        if isinstance(parent, exp.SetOperation) and not parent.args.get("by_name"):
+            operation = parent
+        parent = parent.parent
+    if (
+        operation is not None
+        and set_operation_positions.setdefault(id(operation), positions) != positions
     ):
         return False
 
@@ -3049,6 +3075,7 @@ def _is_only_projection_additions(
     diff while remaining conservative for every change other than an added projection.
     """
     expression_pairs: t.List[t.Tuple[exp.Expr, exp.Expr]] = [(previous_query, this_query)]
+    set_operation_positions: t.Dict[int, t.List[int]] = {}
 
     while expression_pairs:
         previous_expression, this_expression = expression_pairs.pop()
@@ -3074,7 +3101,9 @@ def _is_only_projection_additions(
                     and isinstance(this_expression, exp.Select)
                     and arg_key == "expressions"
                 ):
-                    if not _projections_only_safely_added(previous_expression, this_expression):
+                    if not _projections_only_safely_added(
+                        previous_expression, this_expression, set_operation_positions
+                    ):
                         return False
                 elif len(previous_value) != len(this_value):
                     return False

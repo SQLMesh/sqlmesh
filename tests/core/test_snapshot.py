@@ -1892,6 +1892,57 @@ def test_categorize_change_sql_additive_projection_edge_cases(make_snapshot):
             id="union",
         ),
         pytest.param(
+            "SELECT 1 AS id UNION ALL SELECT 2 AS id",
+            "SELECT 1 AS id, 10 AS extra UNION ALL SELECT 20 AS extra, 2 AS id",
+            None,
+            id="union-all-misaligned-addition",
+        ),
+        pytest.param(
+            "SELECT a, c FROM x UNION ALL SELECT a, c FROM y",
+            "SELECT a, b, c FROM x UNION ALL SELECT a, c, b FROM y",
+            None,
+            id="union-all-misaligned-middle-addition",
+        ),
+        pytest.param(
+            "SELECT a, c FROM x UNION ALL SELECT d, f FROM y",
+            "SELECT a, b, c FROM x UNION ALL SELECT d, e, f FROM y",
+            SnapshotChangeCategory.NON_BREAKING,
+            id="union-all-aligned-middle-addition",
+        ),
+        pytest.param(
+            "SELECT a FROM x UNION ALL (SELECT a FROM y UNION ALL SELECT a FROM z)",
+            "SELECT a, b FROM x UNION ALL (SELECT b, a FROM y UNION ALL SELECT b, a FROM z)",
+            None,
+            id="union-all-misaligned-parenthesized-branches",
+        ),
+        pytest.param(
+            "WITH c AS (SELECT a FROM x UNION ALL SELECT a FROM y) "
+            "SELECT a FROM c UNION ALL SELECT a FROM z",
+            "WITH c AS (SELECT b, a FROM x UNION ALL SELECT b, a FROM y) "
+            "SELECT a, 1 AS b FROM c UNION ALL SELECT a, b FROM z",
+            SnapshotChangeCategory.NON_BREAKING,
+            id="union-all-independent-scopes",
+        ),
+        pytest.param(
+            "SELECT a FROM x UNION ALL (SELECT a FROM y UNION ALL BY NAME SELECT a FROM z)",
+            "SELECT a, b FROM x "
+            "UNION ALL (SELECT b, a FROM y UNION ALL BY NAME SELECT b, a FROM z)",
+            None,
+            id="union-all-misaligned-nested-by-name",
+        ),
+        pytest.param(
+            "SELECT a FROM x UNION ALL BY NAME SELECT a FROM y",
+            "SELECT a, b FROM x UNION ALL BY NAME SELECT b, a FROM y",
+            SnapshotChangeCategory.NON_BREAKING,
+            id="union-all-by-name",
+        ),
+        pytest.param(
+            "WITH c AS (SELECT a FROM t) SELECT * FROM x UNION ALL SELECT a, b FROM y",
+            "WITH c AS (SELECT a, b FROM t) SELECT * FROM x UNION ALL SELECT a, b FROM y",
+            SnapshotChangeCategory.NON_BREAKING,
+            id="union-all-unchanged-star-branch",
+        ),
+        pytest.param(
             "WITH x AS (SELECT a::DATE, s::TEXT FROM t ORDER BY 2) SELECT * FROM x",
             "WITH x AS (SELECT a::DATE, x::TEXT, s::TEXT FROM t ORDER BY 2) SELECT * FROM x",
             None,
