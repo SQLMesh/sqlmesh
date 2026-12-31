@@ -13,9 +13,10 @@ from sqlmesh.core.model.kind import (
     on_additive_change_validator,
     OnAdditiveChange,
 )
-from sqlmesh.core.model.meta import FunctionCall
+from sqlmesh.core.model.meta import FunctionCall, GrantsTargetLayer
 from sqlmesh.core.node import IntervalUnit, cron_tz_validator
 from sqlmesh.utils.date import TimeLike
+from sqlmesh.utils.errors import ConfigError
 from sqlmesh.utils.pydantic import field_validator
 
 
@@ -51,6 +52,14 @@ class ModelDefaultsConfig(BaseConfig):
         post_statements: The list of SQL statements that get executed before a model runs.
         on_virtual_update: The list of SQL statements to be executed after the virtual update.
         gateway: The gateway used by models that do not specify one explicitly.
+        grants: A mapping of privilege name to a list of grantees, applied to models that
+            support grants and don't opt out with `grants NULL`. A model's own `grants` is
+            merged with this default one privilege at a time: the model's list for a privilege
+            replaces this default's list for that privilege (lists are never concatenated), and
+            privileges the model doesn't mention are inherited from this default. SQL, Python and
+            seed models only; dbt models are out of scope and should use dbt's `+grants` instead.
+        grants_target_layer: The default target layer ("all", "physical" or "virtual") for grant
+            synchronization. Only applied to a model when its merged grants are non-empty.
 
     """
 
@@ -78,6 +87,8 @@ class ModelDefaultsConfig(BaseConfig):
     post_statements: t.Optional[t.List[t.Union[str, exp.Expr]]] = None
     on_virtual_update: t.Optional[t.List[t.Union[str, exp.Expr]]] = None
     gateway: t.Optional[str] = None
+    grants: t.Optional[t.Dict[str, t.List[str]]] = None
+    grants_target_layer: t.Optional[GrantsTargetLayer] = None
 
     _model_kind_validator = model_kind_validator
     _on_destructive_change_validator = on_destructive_change_validator
@@ -90,3 +101,39 @@ class ModelDefaultsConfig(BaseConfig):
             return [extract_func_call(parse_one(audit)) for audit in v]
 
         return v
+
+    @field_validator("grants", mode="before")
+    def _grants_validator(cls, v: t.Any) -> t.Any:
+        if v is None:
+            return v
+        if not isinstance(v, dict):
+            raise ConfigError("model_defaults.grants must map privileges to lists of grantees.")
+
+        seen: t.Set[str] = set()
+        out: t.Dict[str, t.List[str]] = {}
+        for privilege, grantees in v.items():
+            key = str(privilege).strip()
+            if not key:
+                raise ConfigError("model_defaults.grants has an empty privilege name.")
+            if key.casefold() in seen:
+                raise ConfigError(
+                    f"model_defaults.grants defines '{key}' more than once (case-insensitive)."
+                )
+            seen.add(key.casefold())
+
+            if isinstance(grantees, str):
+                grantees = [grantees]
+            if not isinstance(grantees, (list, tuple)) or not all(
+                isinstance(g, str) and g.strip() for g in grantees
+            ):
+                raise ConfigError(
+                    f"model_defaults.grants['{key}'] must be a list of non-empty strings."
+                )
+            out[key] = [g.strip() for g in grantees]
+        return out
+
+    @field_validator("grants_target_layer", mode="before")
+    def _grants_target_layer_validator(cls, v: t.Any) -> t.Any:
+        if v is None or isinstance(v, GrantsTargetLayer):
+            return v
+        return GrantsTargetLayer(str(v).strip().lower())
