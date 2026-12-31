@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import typing as t
 
-from sqlglot.expressions import Star
+from sqlglot.expressions import Star, to_identifier
 from sqlglot.helper import subclasses
 
 from sqlmesh.core.constants import EXTERNAL_MODELS_YAML
@@ -65,7 +65,11 @@ class NoSelectStar(Rule):
         path = model._path
         if path is None:
             return None
-        new_text = ", ".join(columns.keys())
+        # The range only covers the star itself, not modifiers such as EXCLUDE or REPLACE
+        star = model.query.expressions[0]
+        if any(star.args.values()):
+            return None
+        new_text = ", ".join(to_identifier(name).sql(dialect=model.dialect) for name in columns)
         return [
             Fix(
                 title="Replace SELECT * with explicit column list",

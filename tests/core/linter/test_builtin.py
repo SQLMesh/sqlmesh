@@ -1,7 +1,11 @@
 import os
 
+import pytest
+
 from sqlmesh import Context
+from sqlmesh.core.config import Config, ModelDefaultsConfig
 from sqlmesh.core.linter.rule import Position, Range
+from sqlmesh.core.linter.rules.builtin import NoSelectStar
 
 
 def test_no_missing_external_models(tmp_path, copy_to_temp_path) -> None:
@@ -232,3 +236,41 @@ def test_no_missing_unit_tests(tmp_path, copy_to_temp_path):
         assert len(model_violations) == 0, (
             f"Model {model_name} should not have a violation since it has a test"
         )
+
+
+@pytest.mark.parametrize(
+    "projection, expected",
+    [
+        ("*", 'SELECT a, "my col" FROM db.parent'),
+        # Replacing only the star would leave "a, ... EXCLUDE (a)" behind, which is invalid
+        ("* EXCLUDE (a)", None),
+        ("* REPLACE (a + 1 AS a)", None),
+    ],
+)
+def test_no_select_star_fix_is_valid_sql(tmp_path, projection, expected) -> None:
+    models = tmp_path / "models"
+    models.mkdir()
+    (models / "parent.sql").write_text(
+        """MODEL (name db.parent, kind FULL);
+SELECT 1 AS a, 2 AS "my col"
+"""
+    )
+    child = models / "child.sql"
+    child.write_text(f"""MODEL (name db.child, kind FULL);
+SELECT {projection} FROM db.parent
+""")
+
+    context = Context(
+        paths=[tmp_path], config=Config(model_defaults=ModelDefaultsConfig(dialect="duckdb"))
+    )
+    violation = NoSelectStar(context).check_model(context.get_model("db.child"))
+    assert violation
+
+    if expected is None:
+        assert not violation.fixes
+        return
+
+    (edit,) = violation.fixes[0].edits
+    line = child.read_text().splitlines()[edit.range.start.line]
+    fixed = line[: edit.range.start.character] + edit.new_text + line[edit.range.end.character :]
+    assert fixed == expected
