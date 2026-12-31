@@ -524,6 +524,24 @@ def test_select_models_missing_env(mocker: MockerFixture, make_snapshot):
         (
             [
                 ("model1", "tag1", None),
+                ("model2", "tag1", None),
+                ("model3", "tag2", None),
+            ],
+            ["model* & ^model3 & tag:tag1 & ^*1"],
+            {'"model2"'},
+        ),
+        (
+            [
+                ("model1", "tag1", None),
+                ("model2", "tag1", None),
+                ("model3", "tag2", None),
+            ],
+            ["model* & tag:tag1 & ^*1 | model3"],
+            {'"model2"', '"model3"'},
+        ),
+        (
+            [
+                ("model1", "tag1", None),
                 ("model2", "tag2", {"model1"}),
                 ("model3", "tag3", {"model1"}),
             ],
@@ -552,6 +570,41 @@ def test_select_models_missing_env(mocker: MockerFixture, make_snapshot):
             [("model2", "tag1", None), ("model2_1", "tag2", None), ("model2_2", "tag3", None)],
             ["*2_*"],
             {'"model2_1"', '"model2_2"'},
+        ),
+        # trailing wildcards separated by whitespace
+        (
+            [("model1", "tag1", None), ("model2", "tag2", None), ("other", "tag3", None)],
+            ["model *"],
+            {'"model1"', '"model2"'},
+        ),
+        (
+            [("model1", "tag1", None), ("model2", "tag2", None), ("model3", "other", None)],
+            ["tag:tag *"],
+            {'"model1"', '"model2"'},
+        ),
+        # wildcards in the middle of a name
+        (
+            [
+                ("sushi.items", "tag1", None),
+                ("sushi.order_items", "tag2", None),
+                ("sushi.orders", "tag3", None),
+            ],
+            ["sushi.*items"],
+            {'"sushi"."items"', '"sushi"."order_items"'},
+        ),
+        (
+            [
+                ("sushi.items", "tag1", None),
+                ("sushi.order_items", "tag2", {"sushi.orders"}),
+                ("sushi.orders", "tag3", None),
+            ],
+            ["+*.o*r_it*s"],
+            {'"sushi"."order_items"', '"sushi"."orders"'},
+        ),
+        (
+            [("model1", "daily_sales", None), ("model2", "daily_items", None)],
+            ["tag:d*ly_*s & ^tag:daily*items"],
+            {'"model1"'},
         ),
     ],
 )
