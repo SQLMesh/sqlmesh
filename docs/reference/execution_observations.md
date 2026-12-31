@@ -129,6 +129,8 @@ observed operation and can be absent when work exits early or fails.
 `is_restatement` is true for the backfill of a plan that restates models, and is
 the value that signals receive. It stays false for auto restatements and for
 restatements passed directly to `Scheduler.run`.
+`check_intervals` and `ready_intervals` are merged ranges. The signal function
+receives individual intervals, so one range can cover several of them.
 `last_altered_ts` is the value that SQLMesh records with the interval. It is
 absent for `audit_only` and when evaluation or a blocking audit fails.
 `definition_index` is the zero-based position of the audit on the snapshot, which
