@@ -1158,6 +1158,47 @@ test_foo:
     )
 
 
+@pytest.mark.parametrize("whole_value", ["2", "'2'"])
+def test_fractional_expected_value_against_integer_output(whole_value: str) -> None:
+    # Integer division yields BIGINT, so an expected 2.5 must not be truncated to match it,
+    # also when a quoted value next to it makes the expected column an object column
+    result = _create_test(
+        body=load_yaml(
+            f"""
+test_foo:
+  model: sushi.foo
+  inputs:
+    raw:
+      - id: 1
+        value: 4
+      - id: 2
+        value: 5
+  outputs:
+    query:
+      - id: 1
+        half: {whole_value}
+      - id: 2
+        half: 2.5
+            """
+        ),
+        test_name="test_foo",
+        model=_create_model("SELECT id, value // 2 AS half FROM raw", dialect="duckdb"),
+        context=Context(config=Config(model_defaults=ModelDefaultsConfig(dialect="duckdb"))),
+    ).run()
+
+    assert result is not None
+    assert not result.wasSuccessful()
+    _check_successful_or_raise(
+        result,
+        expected_msg=(
+            "AssertionError: Data mismatch (exp: expected, act: actual)\n\n"
+            "  half     \n"
+            "   exp  act\n"
+            "1  2.5  2.0\n"
+        ),
+    )
+
+
 def test_unknown_column_error() -> None:
     _check_successful_or_raise(
         _create_test(

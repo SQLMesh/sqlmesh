@@ -270,19 +270,38 @@ class ModelTest(unittest.TestCase):
         """Compare two DataFrames"""
         import numpy as np
         import pandas as pd
-        from pandas.api.types import is_object_dtype
+        from pandas.api.types import is_integer_dtype, is_object_dtype
 
         if partial:
             intersection = actual[actual.columns.intersection(expected.columns)]
             if len(intersection.columns) > 0:
                 actual = intersection
 
+        actual_types = actual.dtypes.to_dict()
+
+        # Casting a float to an integer dtype truncates it, so an expected 2.5 would compare
+        # equal to an actual 2. Such columns are parsed as numbers and not cast. Mixed YAML
+        # values such as "2" and 2.5 give an object column, which is why they are parsed here.
+        cast_types = dict(actual_types)
+        parsed_columns = {}
+        for col, dtype in actual_types.items():
+            if not is_integer_dtype(dtype) or col not in expected:
+                continue
+            try:
+                values = pd.to_numeric(expected[col], errors="coerce")
+            except (TypeError, ValueError):
+                continue
+            if (values % 1).fillna(0).any():
+                parsed_columns[col] = values.where(values.notna(), expected[col])
+                del cast_types[col]
+        if parsed_columns:
+            expected = expected.copy()
+            for col, values in parsed_columns.items():
+                expected[col] = values
+
         # Two astypes are necessary, pandas converts strings to times as NS,
         # but if the actual is US, it doesn't take effect until the 2nd try!
-        actual_types = actual.dtypes.to_dict()
-        expected = expected.astype(actual_types, errors="ignore").astype(
-            actual_types, errors="ignore"
-        )
+        expected = expected.astype(cast_types, errors="ignore").astype(cast_types, errors="ignore")
 
         # The `actual` df's dtypes will almost always be pd.Timestamp for datetime values,
         # but in some scenarios (e.g., DuckDB >=0.10.2) it will be a pandas `object` type
