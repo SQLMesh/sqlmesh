@@ -1084,6 +1084,30 @@ def test_macro_union(assert_exp_eq, macro_evaluator: MacroEvaluator):
     assert_exp_eq(macro_evaluator.transform(parse_one(sql)), expected_sql)
 
 
+@pytest.mark.parametrize(
+    "values, aliases",
+    [
+        ("['a', 'b c']", ["a", "b c"]),
+        ("[1, 2.5]", ["1", "2.5"]),
+        ("[TRUE, FALSE]", ["TRUE", "FALSE"]),
+        ("[-1, 1]", ["-1", "1"]),
+    ],
+)
+def test_pivot_aliases(values: str, aliases: t.List[str]):
+    query = MacroEvaluator().transform(d.parse_one(f"SELECT @PIVOT(x, {values}) FROM foo"))
+
+    assert isinstance(query, exp.Query)
+    assert query.named_selects == aliases
+
+
+def test_pivot_unquoted_aliases():
+    sql = "SELECT @PIVOT(x, [TRUE, -1], prefix := 'v_', quote := FALSE) FROM foo"
+    query = MacroEvaluator().transform(d.parse_one(sql))
+
+    assert isinstance(query, exp.Query)
+    assert query.named_selects == ["v_TRUE", "v_1"]
+
+
 def test_resolve_template_literal():
     parsed_sql = parse_one(
         "@resolve_template('s3://data-bucket/prod/@{catalog_name}/@{schema_name}/@{table_name}')"
