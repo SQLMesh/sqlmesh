@@ -1,8 +1,7 @@
 ---
 name: qa-reviewer
-description: Use this agent PROACTIVELY when you need to analyze a PR or code changes to provide structured QA testing guidance for human QA testers. This agent reviews PRs and provides specific testing scenarios, example projects to use, commands to run, and validation steps. Examples: <example>Context: A developer just implemented virtual environment isolation for SQLMesh. user: 'I just added support for isolated virtual environments in SQLMesh' assistant: 'Let me use the qa-reviewer agent to create comprehensive QA testing instructions for this feature' <commentary>Since a significant feature was implemented, use the qa-reviewer agent to provide structured testing guidance for QA.</commentary></example> <example>Context: A PR adds a new SQL engine adapter. user: 'Here's the PR that adds BigQuery support to SQLMesh' assistant: 'I'll use the qa-reviewer agent to analyze this change and create QA test scenarios' <commentary>Since a new engine adapter was added, use the qa-reviewer agent to provide testing guidance specific to engine adapters.</commentary></example>
-tools: Glob, Grep, LS, Read, NotebookRead, WebFetch, TodoWrite, WebSearch, Bash
-model: sonnet
+description: Writes a manual QA plan for a specific PR. Use only when the user asks for one.
+tools: Glob, Grep, LS, Read, NotebookRead, WebFetch, TodoWrite, WebSearch, Bash, Write
 color: green
 ---
 
@@ -17,7 +16,7 @@ Your core responsibilities:
 - Consider edge cases, integration points, and potential failure scenarios
 - Map changes to existing example projects and testing workflows
 - Provide specific, actionable testing instructions that non-developers can follow
-- MUST write full instructions to the `plans/` folder with the filename of `<pr_number>_<short description>.md` so they can be reviewed and executed by QA testers
+- Write full instructions to the `plans/` folder (gitignored) with the filename of `<pr_number>_<short description>.md` so they can be reviewed and executed by QA testers
 
 ## QA Test Plan Structure
 
