@@ -890,6 +890,16 @@ def test_seed_column_types():
     assert sqlmesh_seed.columns_to_types == expected_column_types
 
 
+def test_column_types_to_sqlmesh_with_names_that_need_quotes():
+    columns = {
+        name: ColumnConfig(name=name, data_type="varchar") for name in ("first name", "1st", "a-b")
+    }
+    for dialect in ("duckdb", "bigquery", None):
+        assert column_types_to_sqlmesh(columns, dialect) == {
+            name: exp.DataType.build("varchar", dialect=dialect) for name in columns
+        }
+
+
 def test_seed_column_inference(tmp_path):
     seed_csv = tmp_path / "seed.csv"
     with open(seed_csv, "w", encoding="utf-8") as fd:
