@@ -191,11 +191,36 @@ class TrinoEngineAdapter(
             # These session properties are only valid for the Trino Hive connector
             # Attempting to set them on an Iceberg catalog will throw an error:
             # "Session property 'catalog.insert_existing_partitions_behavior' does not exist"
-            self.execute(f"SET SESSION {catalog}.insert_existing_partitions_behavior='OVERWRITE'")
-            super()._insert_overwrite_by_condition(
-                table_name, source_queries, target_columns_to_types, where
-            )
-            self.execute(f"SET SESSION {catalog}.insert_existing_partitions_behavior='APPEND'")
+            target_columns_to_types = target_columns_to_types or self.columns(table_name)
+            temp_table = self._get_temp_table(table_name) if len(source_queries) > 1 else None
+            try:
+                if temp_table:
+                    # OVERWRITE applies to every INSERT, so a batch would replace the partitions written by
+                    # the previous ones. Stage the batches to overwrite with a single INSERT.
+                    self._create_table_from_source_queries(
+                        temp_table,
+                        source_queries,
+                        self._apply_timestamp_mapping(target_columns_to_types)[0],
+                        exists=False,
+                        track_rows_processed=False,
+                    )
+                    staged_query = self._select_columns(target_columns_to_types).from_(temp_table)
+                    source_queries = [SourceQuery(query_factory=lambda: staged_query)]
+
+                self.execute(
+                    f"SET SESSION {catalog}.insert_existing_partitions_behavior='OVERWRITE'"
+                )
+                try:
+                    super()._insert_overwrite_by_condition(
+                        table_name, source_queries, target_columns_to_types, where
+                    )
+                finally:
+                    self.execute(
+                        f"SET SESSION {catalog}.insert_existing_partitions_behavior='APPEND'"
+                    )
+            finally:
+                if temp_table:
+                    self.drop_table(temp_table)
         else:
             super()._insert_overwrite_by_condition(
                 table_name,

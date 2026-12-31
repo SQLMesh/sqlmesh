@@ -1,6 +1,7 @@
 import typing as t
 from unittest.mock import MagicMock
 
+import pandas as pd  # noqa: TID253
 import pytest
 from pytest_mock.plugin import MockerFixture
 from sqlglot import exp, parse_one
@@ -835,6 +836,89 @@ def test_insert_overwrite_time_partition_hive(
         'INSERT INTO "my_catalog"."schema"."test_table" ("a", "b") SELECT "a", "b" FROM (SELECT "a", "b" FROM "tbl") AS "_subquery" WHERE "b" BETWEEN \'2022-01-01\' AND \'2022-01-02\'',
         "SET SESSION my_catalog.insert_existing_partitions_behavior='APPEND'",
     ]
+
+
+def test_insert_overwrite_time_partition_hive_batched_df(
+    trino_mocked_engine_adapter: TrinoEngineAdapter,
+    mocker: MockerFixture,
+    make_temp_table_name: t.Callable,
+):
+    adapter = trino_mocked_engine_adapter
+    adapter.DEFAULT_BATCH_SIZE = 2
+    adapter._extra_config["timestamp_mapping"] = {
+        exp.DataType.build("TIMESTAMP(6)", dialect="trino"): exp.DataType.build(
+            "TIMESTAMP(3)", dialect="trino"
+        )
+    }
+    mocker.patch.object(
+        adapter,
+        "_get_temp_table",
+        return_value=make_temp_table_name("my_catalog.schema.test_table", "abcd"),
+    )
+
+    adapter.insert_overwrite_by_time_partition(
+        table_name="my_catalog.schema.test_table",
+        query_or_df=pd.DataFrame(
+            {"a": [1, 2, 3], "ts": ["2022-01-01 00:00:00"] * 3, "ds": ["2022-01-01"] * 3}
+        ),
+        start="2022-01-01",
+        end="2022-01-02",
+        time_column="ds",
+        time_formatter=lambda x, _: exp.Literal.string(to_ds(x)),
+        target_columns_to_types={
+            "a": exp.DataType.build("INT"),
+            "ts": exp.DataType.build("TIMESTAMP(6)", dialect="trino"),
+            "ds": exp.DataType.build("STRING"),
+        },
+    )
+
+    sql_calls = to_sql_calls(adapter)
+
+    # Every batch is staged before OVERWRITE is enabled, so the target only receives a single INSERT
+    assert len(sql_calls) == 6
+    assert sql_calls[0].startswith(
+        'CREATE TABLE "my_catalog"."schema"."__temp_test_table_abcd" AS SELECT CAST("a" AS INTEGER) AS "a", CAST("ts" AS TIMESTAMP(3)) AS "ts"'
+    )
+    assert sql_calls[1].startswith(
+        'INSERT INTO "my_catalog"."schema"."__temp_test_table_abcd" ("a", "ts", "ds") SELECT'
+    )
+    assert sql_calls[2:] == [
+        "SET SESSION my_catalog.insert_existing_partitions_behavior='OVERWRITE'",
+        'INSERT INTO "my_catalog"."schema"."test_table" ("a", "ts", "ds") SELECT "a", "ts", "ds" FROM (SELECT "a", "ts", "ds" FROM "my_catalog"."schema"."__temp_test_table_abcd") AS "_subquery" WHERE "ds" BETWEEN \'2022-01-01\' AND \'2022-01-02\'',
+        "SET SESSION my_catalog.insert_existing_partitions_behavior='APPEND'",
+        'DROP TABLE IF EXISTS "my_catalog"."schema"."__temp_test_table_abcd"',
+    ]
+
+
+def test_insert_overwrite_time_partition_hive_resets_session_on_failure(
+    trino_mocked_engine_adapter: TrinoEngineAdapter,
+):
+    adapter = trino_mocked_engine_adapter
+
+    def execute(sql: str, *args: t.Any, **kwargs: t.Any) -> None:
+        if sql.startswith("INSERT"):
+            raise RuntimeError("insert failed")
+
+    adapter.cursor.execute.side_effect = execute
+
+    with pytest.raises(RuntimeError, match="insert failed"):
+        adapter.insert_overwrite_by_time_partition(
+            table_name="my_catalog.schema.test_table",
+            query_or_df=t.cast(exp.Query, parse_one("SELECT a, b FROM tbl")),
+            start="2022-01-01",
+            end="2022-01-02",
+            time_column="b",
+            time_formatter=lambda x, _: exp.Literal.string(to_ds(x)),
+            target_columns_to_types={
+                "a": exp.DataType.build("INT"),
+                "b": exp.DataType.build("STRING"),
+            },
+        )
+
+    assert (
+        to_sql_calls(adapter)[-1]
+        == "SET SESSION my_catalog.insert_existing_partitions_behavior='APPEND'"
+    )
 
 
 @pytest.mark.parametrize(
