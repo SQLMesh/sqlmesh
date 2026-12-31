@@ -259,9 +259,11 @@ def normalize_source(obj: t.Any) -> str:
 
     for node in ast.walk(root_node):
         if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
-            for decorator in node.decorator_list:
-                if _decorator_name(decorator) in IGNORE_DECORATORS:
-                    node.decorator_list.remove(decorator)
+            node.decorator_list = [
+                decorator
+                for decorator in node.decorator_list
+                if _decorator_name(decorator) not in IGNORE_DECORATORS
+            ]
 
             # remove docstrings
             body = node.body
