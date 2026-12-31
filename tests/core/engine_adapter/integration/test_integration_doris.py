@@ -494,3 +494,28 @@ def test_catalog_operations_and_connection_handshake(
         assert row == ("internal", tbl.db)
     finally:
         cfg_adapter.close()
+
+
+def test_session_variables_and_timeouts(doris_connection_config: t.Dict[str, t.Any]):
+    conn_cfg = DorisConnectionConfig(
+        host=doris_connection_config["host"],
+        port=doris_connection_config["port"],
+        user=doris_connection_config["user"],
+        password=doris_connection_config["password"],
+        read_timeout=30.0,
+        write_timeout=30.0,
+        schema_change_timeout=120.0,
+        session_variables={"query_timeout": 123, "enable_profile": True, "time_zone": "UTC"},
+        concurrent_tasks=1,
+    )
+    adapter = conn_cfg.create_engine_adapter()
+    try:
+        df = adapter.fetchdf(
+            "SELECT @@query_timeout AS qt, @@enable_profile AS ep, @@time_zone AS tz"
+        )
+        row = df.iloc[0]
+        assert int(row["qt"]) == 123
+        assert str(row["ep"]).lower() in ("1", "true")
+        assert str(row["tz"]) == "UTC"
+    finally:
+        adapter.close()

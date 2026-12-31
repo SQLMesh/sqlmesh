@@ -2790,3 +2790,339 @@ def test_doris_catalog(make_config):
     cursor = MagicMock()
     cat_and_db_cfg._cursor_init(cursor)
     assert cursor.execute.call_args_list == [call("SWITCH `iceberg`"), call("USE `analytics`")]
+
+
+def test_doris_extended_connection_and_session_options(make_config):
+    """Test TLS/SSL, timeout, schema_change_timeout, and session_variables options on DorisConnectionConfig."""
+    default_cfg = make_config(type="doris", host="doris-fe", user="admin", check_import=False)
+    assert default_cfg.schema_change_timeout == 60.0
+    assert default_cfg._extra_engine_config == {"schema_change_timeout": 60.0}
+    for unset_key in (
+        "read_timeout",
+        "write_timeout",
+        "ssl_ca",
+        "ssl_cert",
+        "ssl_key",
+        "ssl_key_password",
+        "ssl_verify_cert",
+        "ssl_verify_identity",
+        "session_variables",
+        "schema_change_timeout",
+    ):
+        assert unset_key not in default_cfg._connection_kwargs_keys
+
+    tls_cfg = make_config(
+        type="doris",
+        host="doris-fe",
+        user="admin",
+        read_timeout=15.5,
+        write_timeout=20,
+        ssl_ca="/etc/ssl/ca.pem",
+        ssl_cert="/etc/ssl/client.pem",
+        ssl_key="/etc/ssl/client-key.pem",
+        ssl_key_password="secret",
+        ssl_verify_cert=True,
+        ssl_verify_identity=False,
+        schema_change_timeout=300.0,
+        session_variables={"query_timeout": 600},
+        check_import=False,
+    )
+    assert {
+        "read_timeout",
+        "write_timeout",
+        "ssl_ca",
+        "ssl_cert",
+        "ssl_key",
+        "ssl_key_password",
+        "ssl_verify_cert",
+        "ssl_verify_identity",
+    }.issubset(tls_cfg._connection_kwargs_keys)
+    assert "session_variables" not in tls_cfg._connection_kwargs_keys
+    assert "schema_change_timeout" not in tls_cfg._connection_kwargs_keys
+    assert tls_cfg._extra_engine_config == {"schema_change_timeout": 300.0}
+    factory_kwargs = tls_cfg._connection_factory_with_kwargs.keywords
+    assert factory_kwargs["read_timeout"] == 15.5
+    assert factory_kwargs["write_timeout"] == 20.0
+    assert factory_kwargs["ssl_ca"] == "/etc/ssl/ca.pem"
+    assert factory_kwargs["ssl_cert"] == "/etc/ssl/client.pem"
+    assert factory_kwargs["ssl_key"] == "/etc/ssl/client-key.pem"
+    assert factory_kwargs["ssl_key_password"] == "secret"
+    assert factory_kwargs["ssl_verify_cert"] is True
+    assert factory_kwargs["ssl_verify_identity"] is False
+
+    # Session variables without catalog keeps database in connect() kwargs and runs SET SESSION
+    session_only_cfg = make_config(
+        type="doris",
+        host="doris-fe",
+        user="admin",
+        database="analytics",
+        session_variables={
+            "enable_profile": True,
+            "query_timeout": 300,
+            "exec_mem_limit": 1.5,
+            "time_zone": "it's UTC",
+        },
+        check_import=False,
+    )
+    assert "database" in session_only_cfg._connection_kwargs_keys
+    assert session_only_cfg._cursor_init is not None
+    cursor = MagicMock()
+    session_only_cfg._cursor_init(cursor)
+    assert cursor.execute.call_args_list == [
+        call("SET SESSION enable_profile = true"),
+        call("SET SESSION query_timeout = 300"),
+        call("SET SESSION exec_mem_limit = 1.5"),
+        call("SET SESSION time_zone = 'it''s UTC'"),
+    ]
+
+    # Catalog + database + session_variables executes SWITCH, USE, then SET SESSION in order
+    combined_cfg = make_config(
+        type="doris",
+        host="doris-fe",
+        user="admin",
+        catalog="iceberg",
+        database="analytics",
+        session_variables={"parallel_pipeline_task_num": 4, "enable_profile": False},
+        check_import=False,
+    )
+    assert "database" not in combined_cfg._connection_kwargs_keys
+    assert combined_cfg._cursor_init is not None
+    cursor = MagicMock()
+    combined_cfg._cursor_init(cursor)
+    assert cursor.execute.call_args_list == [
+        call("SWITCH `iceberg`"),
+        call("USE `analytics`"),
+        call("SET SESSION parallel_pipeline_task_num = 4"),
+        call("SET SESSION enable_profile = false"),
+    ]
+
+    # Validation checks
+    with pytest.raises(ConfigError, match="ssl_disabled=True"):
+        make_config(
+            type="doris",
+            host="doris-fe",
+            user="admin",
+            ssl_disabled=True,
+            ssl_ca="/etc/ssl/ca.pem",
+            check_import=False,
+        )
+
+    with pytest.raises(ConfigError, match="ssl_cert.*ssl_key"):
+        make_config(
+            type="doris",
+            host="doris-fe",
+            user="admin",
+            ssl_cert="/etc/ssl/client.pem",
+            check_import=False,
+        )
+
+    with pytest.raises(ConfigError, match="ssl_cert.*ssl_key"):
+        make_config(
+            type="doris",
+            host="doris-fe",
+            user="admin",
+            ssl_key="/etc/ssl/client-key.pem",
+            check_import=False,
+        )
+
+    with pytest.raises(ConfigError, match="ssl_key_password"):
+        make_config(
+            type="doris",
+            host="doris-fe",
+            user="admin",
+            ssl_key_password="secret",
+            check_import=False,
+        )
+
+    for missing_ca_kwargs in (
+        {"ssl_verify_identity": True},
+        {"ssl_verify_identity": True, "ssl_verify_cert": True},
+        {"ssl_verify_identity": True, "ssl_ca": ""},
+        {"ssl_verify_identity": True, "ssl_ca": "   "},
+    ):
+        with pytest.raises(ConfigError, match=r"ssl_verify_identity=True.*ssl_ca"):
+            make_config(
+                type="doris",
+                host="doris-fe",
+                user="admin",
+                check_import=False,
+                **missing_ca_kwargs,
+            )
+
+    with pytest.raises(ConfigError, match="ssl_verify_cert=False"):
+        make_config(
+            type="doris",
+            host="doris-fe",
+            user="admin",
+            ssl_ca="/etc/ssl/ca.pem",
+            ssl_verify_identity=True,
+            ssl_verify_cert=False,
+            check_import=False,
+        )
+
+    ca_only_cfg = make_config(
+        type="doris",
+        host="doris-fe",
+        user="admin",
+        ssl_ca="/etc/ssl/ca.pem",
+        check_import=False,
+    )
+    ca_only_kwargs = ca_only_cfg._connection_factory_with_kwargs.keywords
+    assert ca_only_cfg.ssl_verify_cert is True
+    assert ca_only_kwargs["ssl_ca"] == "/etc/ssl/ca.pem"
+    assert ca_only_kwargs["ssl_verify_cert"] is True
+
+    ca_no_verify_cfg = make_config(
+        type="doris",
+        host="doris-fe",
+        user="admin",
+        ssl_ca="/etc/ssl/ca.pem",
+        ssl_verify_cert=False,
+        check_import=False,
+    )
+    ca_no_verify_kwargs = ca_no_verify_cfg._connection_factory_with_kwargs.keywords
+    assert ca_no_verify_cfg.ssl_verify_cert is False
+    assert ca_no_verify_kwargs["ssl_ca"] == "/etc/ssl/ca.pem"
+    assert ca_no_verify_kwargs["ssl_verify_cert"] is False
+
+    verify_identity_cfg = make_config(
+        type="doris",
+        host="doris-fe",
+        user="admin",
+        ssl_ca="/etc/ssl/ca.pem",
+        ssl_verify_identity=True,
+        check_import=False,
+    )
+    verify_identity_kwargs = verify_identity_cfg._connection_factory_with_kwargs.keywords
+    assert verify_identity_cfg.ssl_verify_cert is True
+    assert verify_identity_kwargs["ssl_ca"] == "/etc/ssl/ca.pem"
+    assert verify_identity_kwargs["ssl_verify_cert"] is True
+    assert verify_identity_kwargs["ssl_verify_identity"] is True
+
+    for bad_timeout in (
+        {"connect_timeout": 0},
+        {"read_timeout": -1},
+        {"write_timeout": float("inf")},
+        {"schema_change_timeout": 0},
+    ):
+        with pytest.raises(ConfigError):
+            make_config(
+                type="doris", host="doris-fe", user="admin", check_import=False, **bad_timeout
+            )
+
+    for bad_var_name in ("query_timeout; DROP TABLE t", "1bad", ""):
+        with pytest.raises(ConfigError, match="Invalid Doris session variable name"):
+            make_config(
+                type="doris",
+                host="doris-fe",
+                user="admin",
+                session_variables={bad_var_name: 1},
+                check_import=False,
+            )
+
+    for non_finite in (float("nan"), float("inf")):
+        with pytest.raises(ConfigError, match="must be a finite number"):
+            make_config(
+                type="doris",
+                host="doris-fe",
+                user="admin",
+                session_variables={"exec_mem_limit": non_finite},
+                check_import=False,
+            )
+
+
+def test_doris_tls_hostname_verification_driver_level(make_config, tmp_path):
+    """Test PyMySQL enforces hostname and certificate verification when ssl_ca and ssl_verify_identity=True."""
+    import datetime
+    import socket
+    import ssl
+    import threading
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    pymysql = pytest.importorskip("pymysql")
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "expected-doris.local")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(issuer)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=5))
+        .not_valid_after(now + datetime.timedelta(days=1))
+        .add_extension(
+            x509.SubjectAlternativeName([x509.DNSName("expected-doris.local")]),
+            critical=False,
+        )
+        .sign(key, hashes.SHA256())
+    )
+
+    cert_path = tmp_path / "cert.pem"
+    key_path = tmp_path / "key.pem"
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(
+        key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.TraditionalOpenSSL,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+    )
+
+    cfg = make_config(
+        type="doris",
+        host="mismatched-doris.local",
+        user="admin",
+        ssl_ca=str(cert_path),
+        ssl_verify_identity=True,
+    )
+    assert cfg.ssl_verify_cert is True
+    assert cfg._connection_factory_with_kwargs.keywords["ssl_verify_cert"] is True
+    conn = pymysql.connections.Connection(
+        defer_connect=True, **cfg._connection_factory_with_kwargs.keywords
+    )
+    assert conn.ssl is True
+    assert conn._ssl_required is True
+    assert conn.ctx.verify_mode == ssl.CERT_REQUIRED
+    assert conn.ctx.check_hostname is True
+
+    server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server_sock:
+        server_sock.bind(("127.0.0.1", 0))
+        server_sock.listen(2)
+        port = server_sock.getsockname()[1]
+
+        def serve() -> None:
+            for _ in range(2):
+                try:
+                    raw_conn, _ = server_sock.accept()
+                except OSError:
+                    return
+                with raw_conn:
+                    try:
+                        with server_ctx.wrap_socket(raw_conn, server_side=True):
+                            pass
+                    except ssl.SSLError:
+                        pass
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as raw_client:
+                with pytest.raises(ssl.SSLCertVerificationError):
+                    with conn.ctx.wrap_socket(raw_client, server_hostname="mismatched-doris.local"):
+                        pass
+
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as raw_client:
+                with conn.ctx.wrap_socket(raw_client, server_hostname="expected-doris.local"):
+                    pass
+        finally:
+            thread.join(timeout=5)
