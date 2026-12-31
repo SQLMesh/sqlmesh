@@ -774,7 +774,12 @@ class FabricHttpClient:
             logger.debug(f"Operation {operation_name} status: {status}")
 
             if status == "Failed":
-                error_msg = result.get("error", {}).get("message", "Unknown error")
+                error = result.get("error")
+                error_msg = (
+                    error.get("message") or "Unknown error"
+                    if isinstance(error, dict)
+                    else error or "Unknown error"
+                )
                 raise SQLMeshError(f"Operation {operation_name} failed: {error_msg}")
             elif status in ["InProgress", "Running"]:
                 logger.debug(f"Operation {operation_name} still in progress...")
