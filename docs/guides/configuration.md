@@ -1536,7 +1536,8 @@ make it the project default with the `render.use_project_index` configuration op
 
 `Context.render` uses the configured value when `use_project_index` is omitted. Passing
 `use_project_index=False` explicitly disables indexed rendering for that API call. See the
-[`render` CLI reference](../reference/cli.md#render) for the other rendering options.
+[`render` CLI reference](../reference/cli.md#render) for the other rendering options. Rendering
+audits with `sqlmesh render --audit` always loads the whole project.
 
 ### Debug mode
 
