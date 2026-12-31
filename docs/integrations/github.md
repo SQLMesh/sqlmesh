@@ -454,7 +454,7 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@v4
         with:
-          python-version: '3.9'
+          python-version: '3.10'
       - name: Checkout PR branch
         uses: actions/checkout@v4
         with:
