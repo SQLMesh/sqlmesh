@@ -461,7 +461,7 @@ def pandas_timestamp_to_pydatetime(
         if is_datetime64_any_dtype(df.dtypes[column]):
             # We must use `pd.Series` and dtype or pandas will convert it back to pd.Timestamp during assignment
             # https://stackoverflow.com/a/68961834/1707525
-            df[column] = pd.Series(df[column].dt.to_pydatetime(), dtype="object")
+            df[column] = pd.Series(df[column].dt.to_pydatetime(), index=df.index, dtype="object")
 
             if columns_to_types and columns_to_types[column].this in (
                 exp.DataType.Type.DATE,

@@ -2294,6 +2294,42 @@ def test_test_generation_with_timestamp(tmp_path: Path) -> None:
     }
 
 
+def test_test_generation_with_filtered_dataframe(tmp_path: Path) -> None:
+    init_example_project(tmp_path, engine_type="duckdb")
+
+    config = Config(
+        default_connection=DuckDBConnectionConfig(),
+        model_defaults=ModelDefaultsConfig(dialect="duckdb"),
+    )
+    foo_py_file = tmp_path / "models" / "foo.py"
+    foo_py_file.write_text(
+        """import pandas as pd  # noqa: TID253
+from sqlmesh import model
+
+@model("sqlmesh_example.foo", columns={"id": "int", "ts": "timestamp"})
+def execute(context, **kwargs):
+    df = pd.DataFrame(
+        {"id": [1, 2, 3], "ts": pd.to_datetime(["2024-01-01", "2024-01-02", "2024-01-03"])}
+    )
+    return df[df["id"] > 1]
+"""
+    )
+
+    context = Context(paths=tmp_path, config=config)
+    context.create_test("sqlmesh_example.foo", input_queries={}, overwrite=True)
+
+    # Filtering leaves a DataFrame whose index doesn't start at 0. Each row must keep its timestamp
+    test = load_yaml(context.path / c.TESTS / "test_foo.yaml")
+    assert test["test_foo"]["outputs"] == {
+        "query": [
+            {"id": 2, "ts": datetime.datetime(2024, 1, 2)},
+            {"id": 3, "ts": datetime.datetime(2024, 1, 3)},
+        ]
+    }
+
+    _check_successful_or_raise(context.test())
+
+
 def test_test_generation_with_recursive_ctes(tmp_path: Path) -> None:
     init_example_project(tmp_path, engine_type="duckdb")
 
