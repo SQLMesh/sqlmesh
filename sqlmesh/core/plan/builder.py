@@ -7,6 +7,8 @@ from collections import defaultdict
 from functools import cached_property
 from datetime import datetime
 
+from sqlglot import exp
+
 
 from sqlmesh.core.console import PlanBuilderConsole, get_console
 from sqlmesh.core.config import (
@@ -16,6 +18,7 @@ from sqlmesh.core.config import (
 )
 from sqlmesh.core.context_diff import ContextDiff
 from sqlmesh.core.environment import EnvironmentNamingInfo
+from sqlmesh.core.model import Model, SCDType2ByTimeKind
 from sqlmesh.core.plan.common import should_force_rebuild, is_breaking_kind_change
 from sqlmesh.core.plan.definition import (
     Plan,
@@ -27,6 +30,7 @@ from sqlmesh.core.schema_diff import (
     get_schema_differ,
     has_drop_alteration,
     has_additive_alteration,
+    prepare_columns_for_static_diff,
     TableAlterOperation,
 )
 from sqlmesh.core.snapshot import (
@@ -36,7 +40,7 @@ from sqlmesh.core.snapshot import (
 )
 from sqlmesh.core.snapshot.categorizer import categorize_change
 from sqlmesh.core.snapshot.definition import Interval, SnapshotDataVersion, SnapshotId
-from sqlmesh.utils import columns_to_types_all_known, random_id
+from sqlmesh.utils import random_id
 from sqlmesh.utils.dag import DAG
 from sqlmesh.utils.date import (
     TimeLike,
@@ -58,6 +62,24 @@ DOWNSTREAM_REBUILD_NOT_REQUIRED_CATEGORIES = {
     SnapshotChangeCategory.NON_BREAKING,
     SnapshotChangeCategory.INDIRECT_NON_BREAKING,
 }
+
+
+def _physical_columns_to_types(model: Model) -> t.Optional[t.Dict[str, exp.DataType]]:
+    """Returns the model's columns as they are materialized in the physical table.
+
+    For annotated SCD Type 2 by time models, table creation uses `time_data_type` for `updated_at`.
+    """
+    columns_to_types = model.columns_to_types
+    if (
+        model.annotated
+        and columns_to_types is not None
+        and isinstance(model.kind, SCDType2ByTimeKind)
+    ):
+        columns_to_types = dict(columns_to_types)
+        updated_at = model.kind.updated_at_name.name
+        if updated_at in columns_to_types:
+            columns_to_types[updated_at] = model.kind.time_data_type
+    return columns_to_types
 
 
 class PlanBuilder:
@@ -106,6 +128,10 @@ class PlanBuilder:
         end_override_per_model: A mapping of model FQNs to target end dates.
         ignore_cron: Whether to ignore the node's cron schedule when computing missing intervals.
         explain: Whether to explain the plan instead of applying it.
+        schema_differ_overrides: Optional mapping from gateway name (or None for the default
+            gateway) to SchemaDiffer keyword argument overrides for static schema diffing.
+        get_existing_table_columns: Optional lookup for a physical schema when previous ignored
+            schema changes could have made the saved model definition inaccurate.
     """
 
     def __init__(
@@ -146,6 +172,10 @@ class PlanBuilder:
         console: t.Optional[PlanBuilderConsole] = None,
         user_provided_flags: t.Optional[t.Dict[str, UserProvidedFlags]] = None,
         selected_models: t.Optional[t.Set[str]] = None,
+        schema_differ_overrides: t.Optional[t.Dict[t.Optional[str], t.Dict[str, t.Any]]] = None,
+        get_existing_table_columns: t.Optional[
+            t.Callable[[Snapshot], t.Optional[t.Dict[str, exp.DataType]]]
+        ] = None,
     ):
         self._context_diff = context_diff
         self._no_gaps = no_gaps
@@ -192,6 +222,7 @@ class PlanBuilder:
         self._user_provided_flags = user_provided_flags
         self._selected_models = selected_models
         self._explain = explain
+        self._get_existing_table_columns = get_existing_table_columns
 
         self._start = start
         if not self._start and self._forward_only_preview_needed:
@@ -220,6 +251,10 @@ class PlanBuilder:
             gateway_managed=self._context_diff.gateway_managed_virtual_layer,
         )
 
+        self._schema_differ_overrides: t.Dict[t.Optional[str], t.Dict[str, t.Any]] = (
+            schema_differ_overrides or {}
+        )
+        self._logged_schema_warnings: t.Set[t.Tuple[SnapshotId, bool]] = set()
         self._latest_plan: t.Optional[Plan] = None
 
     @property
@@ -318,8 +353,8 @@ class PlanBuilder:
         dag = self._build_dag()
         directly_modified, indirectly_modified = self._build_directly_and_indirectly_modified(dag)
 
-        self._check_destructive_additive_changes(directly_modified)
         self._categorize_snapshots(dag, indirectly_modified)
+        self._check_destructive_additive_changes(dag)
         self._adjust_snapshot_intervals()
 
         deployability_index = (
@@ -592,68 +627,146 @@ class PlanBuilder:
                     if new.is_forward_only:
                         new.dev_intervals = new.intervals.copy()
 
-    def _check_destructive_additive_changes(self, directly_modified: t.Set[SnapshotId]) -> None:
-        for s_id in sorted(directly_modified):
-            if s_id.name not in self._context_diff.modified_snapshots:
+    def _is_breaking_kind_or_seed_modification(self, s_id: SnapshotId) -> bool:
+        if s_id.name not in self._context_diff.modified_snapshots:
+            return False
+        snapshot = self._context_diff.snapshots[s_id]
+        if snapshot.is_seed:
+            return True
+        new, old = self._context_diff.modified_snapshots[s_id.name]
+        return is_breaking_kind_change(old, new)
+
+    def _compute_snapshot_forward_only(self, s_id: SnapshotId) -> bool:
+        if not (self._forward_only or self._is_forward_only_change(s_id)):
+            return False
+        # Breaking kind changes and seed changes can't be forward-only.
+        return not self._is_breaking_kind_or_seed_modification(s_id)
+
+    def _check_destructive_additive_changes(self, dag: DAG[SnapshotId]) -> None:
+        for s_id in dag:
+            snapshot = self._context_diff.snapshots.get(s_id)
+            if not snapshot:
                 continue
 
-            snapshot = self._context_diff.snapshots[s_id]
+            if s_id.name not in self._context_diff.modified_snapshots:
+                continue
+            if not (
+                self._context_diff.directly_modified(s_id.name)
+                or self._context_diff.indirectly_modified(s_id.name)
+            ):
+                continue
+            if not snapshot.is_model or not snapshot.is_materialized or snapshot.is_seed:
+                continue
+
+            new, old = self._context_diff.modified_snapshots[snapshot.name]
+            if should_force_rebuild(old, new) and not (
+                snapshot.reuses_pinned_version
+                and old.is_materialized
+                and old.is_view == new.is_view
+            ):
+                continue
+
+            is_final_indirect_non_breaking = (
+                snapshot.categorized
+                and snapshot.is_indirect_non_breaking
+                and all(
+                    self._context_diff.snapshots[p_id].categorized
+                    for p_id in dag.upstream(s_id)
+                    if p_id in self._context_diff.snapshots
+                )
+            )
+            if snapshot.categorized:
+                if snapshot.model.physical_version and not snapshot.reuses_pinned_version:
+                    continue
+                if not (
+                    snapshot.is_forward_only
+                    or is_final_indirect_non_breaking
+                    or snapshot.reuses_pinned_version
+                ):
+                    continue
+            elif not self._compute_snapshot_forward_only(s_id):
+                continue
+
             needs_destructive_check = snapshot.needs_destructive_check(
                 self._allow_destructive_models
             )
             needs_additive_check = snapshot.needs_additive_check(self._allow_additive_models)
-            # should we raise/warn if this snapshot has/inherits a destructive change?
-            should_raise_or_warn = (self._is_forward_only_change(s_id) or self._forward_only) and (
-                needs_destructive_check or needs_additive_check
-            )
-
-            if not should_raise_or_warn or not snapshot.is_model:
+            if not (needs_destructive_check or needs_additive_check):
+                continue
+            old_columns_to_types = _physical_columns_to_types(old.model)
+            new_columns_to_types = _physical_columns_to_types(new.model)
+            if (
+                old.model.on_additive_change.is_ignore
+                and old.reuses_previous_version
+                and new_columns_to_types
+            ):
+                # The saved definition can describe columns or types we never migrated. Compare
+                # against the physical schema or leave the decision to preview/production validation.
+                old_columns_to_types = (
+                    self._get_existing_table_columns(old)
+                    if self._get_existing_table_columns
+                    else None
+                )
+            comparable = prepare_columns_for_static_diff(old_columns_to_types, new_columns_to_types)
+            if comparable is None:
                 continue
 
-            new, old = self._context_diff.modified_snapshots[snapshot.name]
+            old_columns_to_types, new_columns_to_types = comparable
+            differ_overrides = self._schema_differ_overrides.get(snapshot.model_gateway or None)
 
-            # we must know all columns_to_types to determine whether a change is destructive
-            old_columns_to_types = old.model.columns_to_types or {}
-            new_columns_to_types = new.model.columns_to_types or {}
+            alter_operations = t.cast(
+                t.List[TableAlterOperation],
+                get_schema_differ(
+                    snapshot.model.dialect, overrides=differ_overrides
+                ).compare_columns(
+                    new.name,
+                    old_columns_to_types,
+                    new_columns_to_types,
+                    ignore_destructive=new.model.on_destructive_change.is_ignore,
+                    ignore_additive=new.model.on_additive_change.is_ignore,
+                ),
+            )
 
-            if columns_to_types_all_known(old_columns_to_types) and columns_to_types_all_known(
-                new_columns_to_types
-            ):
-                alter_operations = t.cast(
-                    t.List[TableAlterOperation],
-                    get_schema_differ(snapshot.model.dialect).compare_columns(
-                        new.name,
-                        old_columns_to_types,
-                        new_columns_to_types,
-                        ignore_destructive=new.model.on_destructive_change.is_ignore,
-                        ignore_additive=new.model.on_additive_change.is_ignore,
-                    ),
-                )
+            snapshot_name = snapshot.name
+            model_dialect = snapshot.model.dialect
 
-                snapshot_name = snapshot.name
-                model_dialect = snapshot.model.dialect
-
-                if needs_destructive_check and has_drop_alteration(alter_operations):
+            if needs_destructive_check and has_drop_alteration(alter_operations):
+                if snapshot.model.on_destructive_change.is_warn:
+                    if (s_id, True) not in self._logged_schema_warnings:
+                        self._console.log_destructive_change(
+                            snapshot_name,
+                            alter_operations,
+                            model_dialect,
+                            error=False,
+                        )
+                        self._logged_schema_warnings.add((s_id, True))
+                elif snapshot.model.on_destructive_change.is_error:
                     self._console.log_destructive_change(
                         snapshot_name,
                         alter_operations,
                         model_dialect,
-                        error=not snapshot.model.on_destructive_change.is_warn,
+                        error=True,
                     )
-                    if snapshot.model.on_destructive_change.is_error:
-                        raise PlanError(
-                            "Plan requires a destructive change to a forward-only model."
-                        )
+                    raise PlanError("Plan requires a destructive change to a forward-only model.")
 
-                if needs_additive_check and has_additive_alteration(alter_operations):
+            if needs_additive_check and has_additive_alteration(alter_operations):
+                if snapshot.model.on_additive_change.is_warn:
+                    if (s_id, False) not in self._logged_schema_warnings:
+                        self._console.log_additive_change(
+                            snapshot_name,
+                            alter_operations,
+                            model_dialect,
+                            error=False,
+                        )
+                        self._logged_schema_warnings.add((s_id, False))
+                elif snapshot.model.on_additive_change.is_error:
                     self._console.log_additive_change(
                         snapshot_name,
                         alter_operations,
                         model_dialect,
-                        error=not snapshot.model.on_additive_change.is_warn,
+                        error=True,
                     )
-                    if snapshot.model.on_additive_change.is_error:
-                        raise PlanError("Plan requires an additive change to a forward-only model.")
+                    raise PlanError("Plan requires an additive change to a forward-only model.")
 
     def _categorize_snapshots(
         self, dag: DAG[SnapshotId], indirectly_modified: SnapshotMapping
@@ -671,12 +784,7 @@ class PlanBuilder:
             if not snapshot or not self._is_new_snapshot(snapshot):
                 continue
 
-            forward_only = self._forward_only or self._is_forward_only_change(s_id)
-            if forward_only and s_id.name in self._context_diff.modified_snapshots:
-                new, old = self._context_diff.modified_snapshots[s_id.name]
-                if is_breaking_kind_change(old, new) or snapshot.is_seed:
-                    # Breaking kind changes and seed changes can't be forward-only.
-                    forward_only = False
+            forward_only = self._compute_snapshot_forward_only(s_id)
 
             if s_id in self._choices:
                 snapshot.categorize_as(self._choices[s_id], forward_only)
