@@ -18,6 +18,7 @@ from sqlmesh.core.engine_adapter.mixins import (
     TableAlterDropClusterKeyOperation,
 )
 from sqlmesh.core.engine_adapter.shared import DataObject, DataObjectType
+from sqlmesh.core.model import load_sql_based_model
 from sqlmesh.core.schema_diff import TableAlterDropColumnOperation
 from sqlmesh.core.node import IntervalUnit
 from sqlmesh.utils import AttributeDict
@@ -587,6 +588,147 @@ def test_begin_end_session(mocker: MockerFixture):
     ):
         with adapter.session({"query_label": parse_one("'key1:value1'")}):
             adapter.execute("SELECT 6;")
+
+
+def test_session_reservation(mocker: MockerFixture):
+    connection_mock = mocker.NonCallableMock()
+    cursor_mock = mocker.Mock()
+    cursor_mock.connection = connection_mock
+    connection_mock.cursor.return_value = cursor_mock
+
+    query_result_mock = mocker.Mock()
+    query_result_mock.total_rows = 0
+    job_mock = mocker.Mock()
+    job_mock.result.return_value = query_result_mock
+    connection_mock._client.query.return_value = job_mock
+
+    gateway_reservation = "projects/p/locations/us/reservations/default"
+    model_reservation = "projects/p/locations/us/reservations/heavy"
+
+    adapter = BigQueryEngineAdapter(
+        lambda: connection_mock, job_retries=0, reservation=gateway_reservation
+    )
+
+    # no session: jobs use the gateway reservation
+    adapter.execute("SELECT 1;")
+    assert connection_mock._client.query.call_args_list[0][1]["job_config"].reservation == (
+        gateway_reservation
+    )
+
+    # session without a reservation property: gateway reservation still applies
+    with adapter.session({}):
+        adapter.execute("SELECT 2;")
+    begin_call, execute_call = connection_mock._client.query.call_args_list[1:3]
+    assert begin_call[0][0] == "SELECT 1;"
+    assert begin_call[1]["job_config"].reservation == gateway_reservation
+    assert execute_call[1]["job_config"].reservation == gateway_reservation
+
+    # session with a reservation property: it is set on the session and overrides the gateway
+    with adapter.session(
+        {
+            "query_label": parse_one("[('key1', 'value1')]"),
+            "reservation": parse_one(f"'{model_reservation}'"),
+        }
+    ):
+        assert adapter._session_reservation == model_reservation
+        adapter.execute("SELECT 3;")
+    begin_call, execute_call = connection_mock._client.query.call_args_list[3:5]
+    assert begin_call[0][0] == 'SET @@query_label = "key1:value1";SELECT 1;'
+    assert begin_call[1]["job_config"].reservation == model_reservation
+    assert execute_call[1]["job_config"].reservation == model_reservation
+    assert execute_call[1]["job_config"].connection_properties[0].key == "session_id"
+
+    # session reservation is cleared once the session ends
+    assert adapter._session_reservation is None
+    adapter.execute("SELECT 4;")
+    assert connection_mock._client.query.call_args_list[5][1]["job_config"].reservation == (
+        gateway_reservation
+    )
+
+    # a gateway without a reservation and a model with one
+    adapter_no_default = BigQueryEngineAdapter(lambda: connection_mock, job_retries=0)
+    with adapter_no_default.session({"reservation": parse_one(f"'{model_reservation}'")}):
+        adapter_no_default.execute("SELECT 5;")
+    assert connection_mock._client.query.call_args_list[7][1]["job_config"].reservation == (
+        model_reservation
+    )
+    adapter_no_default.execute("SELECT 6;")
+    assert connection_mock._client.query.call_args_list[8][1]["job_config"].reservation is None
+
+    # invalid reservation values
+    with pytest.raises(SQLMeshError, match="Invalid value for `session_properties.reservation`"):
+        with adapter.session({"reservation": parse_one("123")}):
+            adapter.execute("SELECT 7;")
+    with pytest.raises(SQLMeshError, match="must not be empty"):
+        with adapter.session({"reservation": parse_one("''")}):
+            adapter.execute("SELECT 8;")
+
+    # a session that fails to start doesn't leak its reservation into later jobs
+    connection_mock._client.query.side_effect = RuntimeError("failed to start session")
+    with pytest.raises(RuntimeError, match="failed to start session"):
+        with adapter.session({"reservation": parse_one(f"'{model_reservation}'")}):
+            pass
+    connection_mock._client.query.side_effect = None
+    job_mock.result.side_effect = RuntimeError("session job failed")
+    with pytest.raises(RuntimeError, match="session job failed"):
+        with adapter.session({"reservation": parse_one(f"'{model_reservation}'")}):
+            pass
+    job_mock.result.side_effect = None
+    assert not adapter._is_session_active()
+    adapter.execute("SELECT 9;")
+    assert connection_mock._client.query.call_args[1]["job_config"].reservation == (
+        gateway_reservation
+    )
+
+
+def test_model_session_reservation(mocker: MockerFixture):
+    connection_mock = mocker.NonCallableMock()
+    connection_mock.cursor.return_value = mocker.Mock(connection=connection_mock)
+    connection_mock._client.query.return_value.result.return_value = mocker.Mock(total_rows=0)
+    adapter = BigQueryEngineAdapter(lambda: connection_mock, job_retries=0)
+
+    reservation = "projects/p/locations/us/reservations/heavy"
+    model = load_sql_based_model(
+        d.parse(
+            f"""
+            MODEL (name a.b, dialect bigquery, session_properties (reservation = '{reservation}'));
+            SELECT 1 AS x
+            """
+        )
+    )
+    with adapter.session(model.render_session_properties()):
+        adapter.execute("SELECT 1;")
+
+    for call in connection_mock._client.query.call_args_list:
+        assert call[1]["job_config"].reservation == reservation
+
+
+def test_load_job_reservation(make_mocked_engine_adapter: t.Callable, mocker: MockerFixture):
+    gateway_reservation = "projects/p/locations/us/reservations/default"
+    model_reservation = "projects/p/locations/us/reservations/heavy"
+
+    adapter = make_mocked_engine_adapter(
+        BigQueryEngineAdapter, job_retries=0, reservation=gateway_reservation
+    )
+    mocker.patch(
+        "sqlmesh.core.engine_adapter.bigquery.BigQueryEngineAdapter._db_call",
+        return_value=mocker.Mock(errors=None, output_rows=1),
+    )
+    load_mock = adapter._connection_pool.get()._client.load_table_from_dataframe
+    load = getattr(adapter, "_BigQueryEngineAdapter__load_pandas_to_table")
+    table = mocker.Mock(path="/projects/p/datasets/d/tables/t")
+    df = pd.DataFrame({"a": [1]})
+    columns_to_types = {"a": exp.DataType.build("int")}
+
+    load(table, df, columns_to_types)
+    assert load_mock.call_args[1]["job_config"].reservation == gateway_reservation
+
+    with adapter.session({"reservation": parse_one(f"'{model_reservation}'")}):
+        load(table, df, columns_to_types)
+    assert load_mock.call_args[1]["job_config"].reservation == model_reservation
+
+    load(table, df, columns_to_types)
+    assert load_mock.call_args[1]["job_config"].reservation == gateway_reservation
 
 
 def _to_sql_calls(execute_mock: t.Any, identify: bool = True) -> t.List[str]:
