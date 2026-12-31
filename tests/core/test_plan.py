@@ -14,7 +14,7 @@ from sqlglot import parse_one, exp
 
 from sqlmesh.core import dialect as d
 from sqlmesh.core.context import Context
-from sqlmesh.core.context_diff import ContextDiff
+from sqlmesh.core.context_diff import ContextDiff, _get_stored_parent_forward_only
 from sqlmesh.core.environment import EnvironmentNamingInfo, EnvironmentStatements
 from sqlmesh.core.model import (
     ExternalModel,
@@ -4652,6 +4652,7 @@ def test_indirect_change_with_stored_parent_history_and_new_parent(
 )
 def test_indirect_change_forward_only_with_stored_parent_history(
     make_snapshot,
+    mocker: MockerFixture,
     earlier_version_flag: t.Optional[bool],
     earlier_version_category: SnapshotChangeCategory,
     latest_version_forward_only: bool,
@@ -4668,9 +4669,15 @@ def test_indirect_change_forward_only_with_stored_parent_history(
     parent_earlier.previous_versions = parent_baseline.all_versions
     parent_earlier.categorize_as(SnapshotChangeCategory.BREAKING, forward_only=True)
     parent_earlier.change_category = earlier_version_category
+    parent_earlier.forward_only = earlier_version_flag is True
 
     stored_parent = parent_snapshot(2)
-    stored_parent.previous_versions = parent_earlier.all_versions
+    # Simulate a legacy version record with no forward-only provenance. The state lookup below
+    # provides True, False, or no value, which must remain conservative in the last case.
+    stored_parent.previous_versions = (
+        *parent_earlier.previous_versions,
+        parent_earlier.data_version.model_copy(update={"forward_only": None}),
+    )
     stored_parent.categorize_as(
         SnapshotChangeCategory.BREAKING, forward_only=latest_version_forward_only
     )
@@ -4724,12 +4731,20 @@ def test_indirect_change_forward_only_with_stored_parent_history(
         previous_gateway_managed_virtual_layer=False,
         gateway_managed_virtual_layer=False,
         environment_statements=[],
-        stored_parent_forward_only=(
-            {}
-            if earlier_version_flag is None
-            else {parent_earlier.snapshot_id: earlier_version_flag}
-        ),
     )
+
+    state_reader = mocker.Mock()
+    state_reader.get_snapshots.return_value = (
+        {} if earlier_version_flag is None else {parent_earlier.snapshot_id: parent_earlier}
+    )
+    context_diff.stored_parent_forward_only = _get_stored_parent_forward_only(
+        state_reader,
+        context_diff.snapshots,
+        context_diff.new_snapshots,
+        context_diff.modified_snapshots,
+    )
+    requested_version_ids = state_reader.get_snapshots.call_args.args[0]
+    assert set(requested_version_ids) == {parent_earlier.snapshot_id}
 
     PlanBuilder(context_diff, forward_only=False).build()
 

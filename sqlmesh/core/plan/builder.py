@@ -839,9 +839,12 @@ class PlanBuilder:
     def _was_applied_forward_only(self, parent: Snapshot, version: SnapshotDataVersion) -> bool:
         """Returns True if the given version of the parent was applied forward-only.
 
-        A past version doesn't record this, so it is read from the snapshot stored for that version.
-        If that snapshot can't be found, we can't tell, so the version is not considered forward-only.
+        The version history records this when available. For older versions without that provenance,
+        read it from the snapshot stored for that version. If neither is available, the version is not
+        considered forward-only.
         """
+        if version.forward_only is not None:
+            return version.forward_only
         version_id = version.snapshot_id(parent.name)
         if version_id == parent.snapshot_id:
             return parent.is_forward_only
