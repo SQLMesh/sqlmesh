@@ -288,6 +288,62 @@ def test_varchar_size_workaround(make_mocked_engine_adapter: t.Callable, mocker:
     ]
 
 
+def test_alter_table_runs_outside_transaction(make_mocked_engine_adapter: t.Callable):
+    adapter = make_mocked_engine_adapter(RedshiftEngineAdapter)
+    connection = adapter.connection
+    connection.autocommit = False
+
+    adapter.alter_table(
+        [
+            parse_one(
+                'ALTER TABLE "test_table" ALTER COLUMN "c" TYPE VARCHAR(355)',
+                dialect="redshift",
+            )
+        ]
+    )
+
+    adapter.cursor.begin.assert_not_called()
+    adapter.cursor.commit.assert_not_called()
+    assert connection.autocommit is False
+    assert to_sql_calls(adapter) == [
+        'ALTER TABLE "test_table" ALTER COLUMN "c" TYPE VARCHAR(355)',
+    ]
+
+
+def test_without_transaction_enables_driver_autocommit(make_mocked_engine_adapter: t.Callable):
+    adapter = make_mocked_engine_adapter(RedshiftEngineAdapter)
+    connection = adapter.connection
+    connection.autocommit = False
+
+    with adapter._without_transaction():
+        assert connection.autocommit is True
+
+    assert connection.autocommit is False
+
+
+def test_without_transaction_rejects_active_caller_transaction(
+    make_mocked_engine_adapter: t.Callable, mocker: MockerFixture
+):
+    adapter = make_mocked_engine_adapter(RedshiftEngineAdapter)
+    connection = adapter.connection
+    connection.autocommit = False
+    mocker.patch.object(
+        type(adapter._connection_pool),
+        "is_transaction_active",
+        new_callable=PropertyMock,
+        return_value=True,
+    )
+
+    # Must not commit or roll back the caller's transaction, nor touch autocommit.
+    with pytest.raises(SQLMeshError, match="outside an active transaction"):
+        with adapter._without_transaction():
+            pass
+
+    adapter.cursor.commit.assert_not_called()
+    adapter.cursor.rollback.assert_not_called()
+    assert connection.autocommit is False
+
+
 def test_sync_grants_config(make_mocked_engine_adapter: t.Callable, mocker: MockerFixture):
     adapter = make_mocked_engine_adapter(RedshiftEngineAdapter)
     relation = exp.to_table("test_schema.test_table", dialect="redshift")
