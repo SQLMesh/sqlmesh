@@ -6263,3 +6263,275 @@ def test_audit_wap_failed_non_blocking_audit_publishes(
     assert results[0].count == 1 and not results[0].blocking
     adapter_mock.wap_publish.assert_called_once_with(snapshot.table_name(), wap_id)
     adapter_mock.wap_discard.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "grants_config,grants_target_layer,expected_synced",
+    [
+        ({"select": ["user1"]}, "physical", {"select": ["user1"]}),
+        ({}, "physical", {}),
+        (None, "physical", {}),
+        ({"select": ["user1"]}, "virtual", {}),
+    ],
+)
+def test_migrate_grants_only_snapshot_ids(
+    mocker: MockerFixture,
+    adapter_mock,
+    make_snapshot,
+    grants_config,
+    grants_target_layer,
+    expected_synced,
+):
+    from sqlmesh.core.model.meta import GrantsTargetLayer
+
+    adapter_mock.SUPPORTS_GRANTS = True
+    adapter_mock.SUPPORTS_MATERIALIZED_VIEWS = True
+    sync_grants_mock = mocker.patch.object(adapter_mock, "sync_grants_config")
+
+    model_kwargs: t.Dict[str, t.Any] = {
+        "name": "db.mv",
+        "query": parse_one("SELECT 1 AS a"),
+        "kind": ViewKind(materialized=True),
+        "grants_target_layer": GrantsTargetLayer(grants_target_layer),
+        "pre_statements": [parse_one("SELECT 'pre'")],
+        "post_statements": [parse_one("SELECT 'post'")],
+    }
+    if grants_config is not None:
+        model_kwargs["grants"] = grants_config
+    model = SqlModel(**model_kwargs)
+    snapshot = make_snapshot(model, version="1")
+    snapshot.categorize_as(SnapshotChangeCategory.METADATA)
+
+    evaluator = SnapshotEvaluator(adapter_mock)
+    mocker.patch.object(
+        evaluator,
+        "_get_physical_data_objects",
+        return_value={
+            snapshot.snapshot_id: DataObject(
+                schema="sqlmesh__db",
+                name="db__mv__1",
+                type=DataObjectType.MATERIALIZED_VIEW,
+            )
+        },
+    )
+
+    evaluator.migrate(
+        [snapshot],
+        {snapshot.snapshot_id: snapshot},
+        grants_only_snapshot_ids={snapshot.snapshot_id},
+    )
+
+    sync_grants_mock.assert_called_once_with(
+        exp.to_table(snapshot.table_name(), dialect=adapter_mock.dialect),
+        expected_synced,
+        DataObjectType.MATERIALIZED_VIEW,
+    )
+    adapter_mock.create_view.assert_not_called()
+    adapter_mock.drop_view.assert_not_called()
+    adapter_mock.drop_table.assert_not_called()
+    adapter_mock.drop_data_object_on_type_mismatch.assert_not_called()
+    adapter_mock.execute.assert_not_called()
+
+
+def test_migrate_create_only_snapshot_ids_skips_when_exists_creates_when_missing(
+    mocker: MockerFixture, adapter_mock, make_snapshot
+):
+    adapter_mock.SUPPORTS_MATERIALIZED_VIEWS = True
+    mv_model = SqlModel(
+        name="db.mv",
+        query=parse_one("SELECT 1 AS a"),
+        kind=ViewKind(materialized=True),
+        pre_statements=[parse_one("SELECT 'pre'")],
+        post_statements=[parse_one("SELECT 'post'")],
+    )
+    mv_snapshot = make_snapshot(mv_model, version="1")
+    mv_snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    evaluator = SnapshotEvaluator(adapter_mock)
+    migrate_snapshot_spy = mocker.spy(evaluator, "_migrate_snapshot")
+
+    # Case 1: Physical MV already exists -> complete no-op and _migrate_snapshot is skipped
+    # (preventing spurious schema_migration observer events)
+    mocker.patch.object(
+        evaluator,
+        "_get_physical_data_objects",
+        return_value={
+            mv_snapshot.snapshot_id: DataObject(
+                schema="sqlmesh__db",
+                name="db__mv__1",
+                type=DataObjectType.MATERIALIZED_VIEW,
+            )
+        },
+    )
+    evaluator.migrate(
+        [mv_snapshot],
+        {mv_snapshot.snapshot_id: mv_snapshot},
+        create_only_snapshot_ids={mv_snapshot.snapshot_id},
+    )
+    migrate_snapshot_spy.assert_not_called()
+    adapter_mock.create_view.assert_not_called()
+    adapter_mock.drop_view.assert_not_called()
+    adapter_mock.drop_data_object_on_type_mismatch.assert_not_called()
+    adapter_mock.execute.assert_not_called()
+
+    # Case 2: Physical MV is missing while downstream exists -> falls through to _execute_create
+    downstream = make_snapshot(
+        SqlModel(
+            name="db.downstream",
+            query=parse_one("SELECT a FROM db.mv"),
+            kind=FullKind(),
+        ),
+        nodes={mv_snapshot.name: mv_snapshot.model},
+        version="1",
+    )
+    downstream.categorize_as(SnapshotChangeCategory.BREAKING)
+    mocker.patch.object(
+        evaluator,
+        "_get_physical_data_objects",
+        return_value={
+            downstream.snapshot_id: DataObject(
+                schema="sqlmesh__db",
+                name="db__downstream__1",
+                type=DataObjectType.TABLE,
+            )
+        },
+    )
+    execute_create_spy = mocker.spy(evaluator, "_execute_create")
+    mocker.patch.object(evaluator, "_migrate_target_table")
+    adapter_mock.drop_data_object_on_type_mismatch.return_value = False
+    adapter_mock.table_exists.return_value = False
+
+    evaluator.migrate(
+        [mv_snapshot, downstream],
+        {mv_snapshot.snapshot_id: mv_snapshot, downstream.snapshot_id: downstream},
+        create_only_snapshot_ids={mv_snapshot.snapshot_id},
+    )
+
+    assert [c.args[0].snapshot_id for c in migrate_snapshot_spy.call_args_list] == [
+        mv_snapshot.snapshot_id,
+        downstream.snapshot_id,
+    ]
+    assert execute_create_spy.call_count == 1
+    assert execute_create_spy.call_args.kwargs["snapshot"].snapshot_id == mv_snapshot.snapshot_id
+    adapter_mock.create_view.assert_called_once()
+    assert adapter_mock.create_view.call_args.args[0] == mv_snapshot.table_name(is_deployable=True)
+    assert adapter_mock.create_view.call_args.kwargs["materialized"] is True
+
+    # Case 3: Physical inventory is completely empty -> still dispatches to create missing MV
+    migrate_snapshot_spy.reset_mock()
+    execute_create_spy.reset_mock()
+    adapter_mock.create_view.reset_mock()
+    mocker.patch.object(evaluator, "_get_physical_data_objects", return_value={})
+
+    evaluator.migrate(
+        [mv_snapshot],
+        {mv_snapshot.snapshot_id: mv_snapshot},
+        create_only_snapshot_ids={mv_snapshot.snapshot_id},
+    )
+
+    assert [c.args[0].snapshot_id for c in migrate_snapshot_spy.call_args_list] == [
+        mv_snapshot.snapshot_id,
+    ]
+    assert execute_create_spy.call_count == 1
+    adapter_mock.create_view.assert_called_once()
+    assert adapter_mock.create_view.call_args.args[0] == mv_snapshot.table_name(is_deployable=True)
+    assert adapter_mock.create_view.call_args.kwargs["materialized"] is True
+
+
+@pytest.mark.parametrize("mode", ["create_only", "grants_only"])
+def test_migrate_special_mv_type_mismatch_recreates(
+    mocker: MockerFixture, adapter_mock, make_snapshot, mode: str
+):
+    from sqlmesh.core.model.meta import GrantsTargetLayer
+
+    adapter_mock.SUPPORTS_MATERIALIZED_VIEWS = True
+    adapter_mock.SUPPORTS_GRANTS = True
+    adapter_mock.drop_data_object_on_type_mismatch.return_value = True
+    adapter_mock.table_exists.return_value = False
+    sync_grants_mock = mocker.patch.object(adapter_mock, "sync_grants_config")
+
+    mv_snapshot = make_snapshot(
+        SqlModel(
+            name="db.mv",
+            query=parse_one("SELECT 1 AS a"),
+            kind=ViewKind(materialized=True),
+            grants={"select": ["user1"]},
+            grants_target_layer=GrantsTargetLayer.PHYSICAL,
+        ),
+        version="1",
+    )
+    mv_snapshot.categorize_as(SnapshotChangeCategory.METADATA)
+
+    existing_view = DataObject(
+        schema="sqlmesh__db",
+        name="db__mv__1",
+        type=DataObjectType.VIEW,
+    )
+    evaluator = SnapshotEvaluator(adapter_mock)
+    mocker.patch.object(
+        evaluator,
+        "_get_physical_data_objects",
+        return_value={mv_snapshot.snapshot_id: existing_view},
+    )
+
+    evaluator.migrate(
+        [mv_snapshot],
+        {mv_snapshot.snapshot_id: mv_snapshot},
+        create_only_snapshot_ids={mv_snapshot.snapshot_id} if mode == "create_only" else None,
+        grants_only_snapshot_ids={mv_snapshot.snapshot_id} if mode == "grants_only" else None,
+    )
+
+    adapter_mock.drop_data_object_on_type_mismatch.assert_called_once_with(
+        existing_view, DataObjectType.MATERIALIZED_VIEW
+    )
+    adapter_mock.create_view.assert_called_once()
+    assert adapter_mock.create_view.call_args.kwargs["materialized"] is True
+    sync_grants_mock.assert_called_once()
+
+
+def test_migrate_create_only_non_deployable_index_checks_prod_object(
+    mocker: MockerFixture, adapter_mock, make_snapshot
+):
+    adapter_mock.SUPPORTS_MATERIALIZED_VIEWS = True
+    adapter_mock.drop_data_object_on_type_mismatch.return_value = False
+    adapter_mock.table_exists.return_value = False
+
+    mv_snapshot = make_snapshot(
+        SqlModel(
+            name="db.mv",
+            query=parse_one("SELECT 1 AS a"),
+            kind=ViewKind(materialized=True),
+        ),
+        version="1",
+    )
+    mv_snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    evaluator = SnapshotEvaluator(adapter_mock)
+    non_deployable_index = DeployabilityIndex.none_deployable()
+
+    def fake_get_objects(targets, dep_index):
+        if any(dep_index.is_deployable(s) for s in targets):
+            return {}
+        return {
+            mv_snapshot.snapshot_id: DataObject(
+                schema="sqlmesh__db",
+                name="db__mv__1__dev",
+                type=DataObjectType.MATERIALIZED_VIEW,
+            )
+        }
+
+    get_objects_spy = mocker.patch.object(
+        evaluator, "_get_physical_data_objects", side_effect=fake_get_objects
+    )
+
+    evaluator.migrate(
+        [mv_snapshot],
+        {mv_snapshot.snapshot_id: mv_snapshot},
+        deployability_index=non_deployable_index,
+        create_only_snapshot_ids={mv_snapshot.snapshot_id},
+    )
+
+    assert get_objects_spy.call_count == 2
+    assert get_objects_spy.call_args_list[1].args[1].is_deployable(mv_snapshot)
+    adapter_mock.create_view.assert_called_once()
+    assert adapter_mock.create_view.call_args.args[0] == mv_snapshot.table_name(is_deployable=True)
