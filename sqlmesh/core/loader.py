@@ -339,6 +339,8 @@ class Loader(abc.ABC):
         audits: UniqueKeyDict[str, ModelAudit],
         cache: CacheBase,
         gateway: t.Optional[str] = None,
+        macros: t.Optional[MacroRegistry] = None,
+        jinja_macros: t.Optional[JinjaMacroRegistry] = None,
     ) -> UniqueKeyDict[str, Model]:
         models: UniqueKeyDict[str, Model] = UniqueKeyDict("models")
         external_models_yaml = Path(self.config_path / c.EXTERNAL_MODELS_YAML)
@@ -361,10 +363,28 @@ class Loader(abc.ABC):
                     # Allow empty YAML files to return an empty list
                     if yaml is None:
                         return []
+                    for row in yaml:
+                        for statement_field in (
+                            "pre_statements",
+                            "post_statements",
+                            "on_virtual_update",
+                        ):
+                            if isinstance(row.get(statement_field), list):
+                                row[statement_field] = [
+                                    exp.maybe_parse(
+                                        stmt, dialect=self.config.model_defaults.dialect
+                                    )
+                                    if isinstance(stmt, str)
+                                    else stmt
+                                    for stmt in row[statement_field]
+                                ]
                     return [
                         create_external_model(
+                            macros=macros,
+                            jinja_macros=jinja_macros,
                             defaults=self.config.model_defaults.dict(),
                             path=path,
+                            module_path=self.config_path,
                             project=self.config.project,
                             audit_definitions=audits,
                             **{
@@ -585,7 +605,7 @@ class SqlMeshLoader(Loader):
             gateway,
             selected_paths=selected_paths,
         )
-        external_models = self._load_external_models(audits, cache, gateway)
+        external_models = self._load_external_models(audits, cache, gateway, macros, jinja_macros)
         python_models = self._load_python_models(
             macros,
             jinja_macros,
