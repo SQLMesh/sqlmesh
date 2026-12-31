@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import typing as t
 from contextlib import contextmanager
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import Path
 
 from sqlglot import exp, Dialect
@@ -106,6 +106,40 @@ def _normalize_keys(mapping: t.Dict[str, str], dialect: DialectType) -> t.Dict[s
     if isinstance(mapping, TableMapping):
         return mapping.normalized_keys(dialect)
     return {exp.normalize_table_name(key, dialect=dialect): key for key in mapping}
+
+
+@lru_cache(maxsize=65536)
+def _normalize_snapshot_name(name: str, dialect: t.Optional[str], strategy: t.Any) -> str:
+    # The strategy is only here for the cache key: a context can change the default of a dialect.
+    return exp.normalize_table_name(name, dialect=dialect)
+
+
+def _referenced_snapshots(
+    expression: exp.Expr, snapshots: t.Dict[str, Snapshot], dialect: DialectType
+) -> t.List[Snapshot]:
+    """Returns the snapshots that `exp.replace_tables` can match with a table in the expression.
+
+    Getting the physical table name of a snapshot is far more expensive than comparing its name,
+    so this avoids doing it for every snapshot of the project each time an expression is rendered.
+    """
+    if not snapshots:
+        return []
+    if dialect is not None and not isinstance(dialect, str):
+        return list(snapshots.values())
+
+    referenced = {
+        exp.normalize_table_name(table, dialect=dialect)
+        for table in expression.find_all(exp.Table)
+        if table.meta_get("replace") is not False
+    }
+    strategy = Dialect.get_or_raise(dialect).normalization_strategy
+    return [
+        snapshot
+        for snapshot in snapshots.values()
+        # The name of a standalone audit isn't a table name, and may not be possible to parse
+        if snapshot.is_model
+        and _normalize_snapshot_name(snapshot.name, dialect, strategy) in referenced
+    ]
 
 
 class BaseExpressionRenderer:
@@ -448,10 +482,6 @@ class BaseExpressionRenderer:
 
             snapshots = snapshots or {}
             table_mapping = table_mapping or {}
-            mapping = {
-                **self._to_table_mapping(snapshots.values(), deployability_index),
-                **table_mapping,
-            }
             expand = set(expand) | {
                 name for name, snapshot in snapshots.items() if snapshot.is_embedded
             }
@@ -493,6 +523,13 @@ class BaseExpressionRenderer:
 
                 expression = expression.transform(_expand, copy=False)  # type: ignore
 
+            mapping = {
+                **self._to_table_mapping(
+                    _referenced_snapshots(expression, snapshots or {}, self._dialect),
+                    deployability_index,
+                ),
+                **(table_mapping or {}),
+            }
             if mapping:
                 expression = exp.replace_tables(
                     expression, mapping, dialect=self._dialect, copy=False

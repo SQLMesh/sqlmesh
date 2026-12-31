@@ -1397,7 +1397,7 @@ class GenericContext(BaseContext, t.Generic[C]):
             start=start,
             end=end,
             execution_time=execution_time,
-            snapshots=self.snapshots,
+            snapshots=snapshots,
             limit=limit or c.DEFAULT_MAX_LIMIT,
             expand=expand,
         )
@@ -2585,11 +2585,16 @@ class GenericContext(BaseContext, t.Generic[C]):
             False if any of the audits failed, True otherwise.
         """
 
-        snapshots = (
-            [self.get_snapshot(model, raise_if_missing=True) for model in models]
-            if models
-            else self.snapshots.values()
-        )
+        # Accessing the property creates a snapshot of every model, so only do it once.
+        all_snapshots = self.snapshots
+        snapshots = list(all_snapshots.values())
+        if models:
+            snapshots = []
+            for model in models:
+                fqn = self._node_or_snapshot_to_fqn(model)
+                if fqn not in all_snapshots:
+                    raise SQLMeshError(f"Cannot find snapshot for '{fqn}'")
+                snapshots.append(all_snapshots[fqn])
 
         num_audits = sum(len(snapshot.node.audits_with_args) for snapshot in snapshots)
         self.console.log_status_update(f"Found {num_audits} audit(s).")
@@ -2603,7 +2608,7 @@ class GenericContext(BaseContext, t.Generic[C]):
                     start=start,
                     end=end,
                     execution_time=execution_time,
-                    snapshots=self.snapshots,
+                    snapshots=all_snapshots,
                 ):
                     audit_id = f"{audit_result.audit.name}"
                     if audit_result.model:

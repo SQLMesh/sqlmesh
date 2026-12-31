@@ -23,7 +23,7 @@ from pydantic import model_validator, ValidationError
 from sqlmesh.core import constants as c
 from sqlmesh.core import dialect as d
 from sqlmesh.core.console import get_console
-from sqlmesh.core.audit import ModelAudit, load_audit
+from sqlmesh.core.audit import ModelAudit, load_audit, StandaloneAudit
 from sqlmesh.core.model.common import ParsableSql
 from sqlmesh.core.config import (
     Config,
@@ -10314,6 +10314,57 @@ def test_resolve_tables_skips_expand_computation_without_table_refs(
     # snapshots) and `model_mapping` must not happen for a table-less expression, even though
     # this environment has an embedded snapshot that would otherwise trigger both.
     assert ItemsCountingDict.items_call_count == 0
+
+
+def test_resolve_tables_only_maps_referenced_snapshots(
+    make_snapshot: t.Callable, mocker: MockerFixture
+):
+    """Getting the physical table name of a snapshot is expensive, so rendering a query must only
+    do it for the snapshots the query refers to, whichever dialect their names were normalized in."""
+    snapshots = {}
+    for i in range(10):
+        dialect = "snowflake,normalization_strategy=uppercase" if i % 2 else "duckdb"
+        model = load_sql_based_model(
+            d.parse(f"MODEL (name db.m{i}); SELECT 1 AS c"), dialect=dialect
+        )
+        snapshots[model.fqn] = make_snapshot(model)
+        snapshots[model.fqn].categorize_as(SnapshotChangeCategory.BREAKING)
+    assert {'"db"."m2"', '"DB"."M3"'} < set(snapshots)
+
+    child = load_sql_based_model(
+        d.parse("MODEL (name db.child); SELECT m2.c FROM db.m2 JOIN db.m3 ON m2.c = m3.c"),
+        dialect="duckdb,normalization_strategy=case_insensitive",
+    )
+
+    table_name = mocker.spy(Snapshot, "table_name")
+    query = child.render_query_or_raise(snapshots=snapshots)
+    assert {call.args[0].name for call in table_name.call_args_list} == {'"db"."m2"', '"DB"."M3"'}
+
+    m2_version = snapshots['"db"."m2"'].version
+    m3_version = snapshots['"DB"."M3"'].version
+    assert {table.sql(comments=False) for table in query.find_all(exp.Table)} == {
+        f'"sqlmesh__db"."db__m2__{m2_version}" AS "m2"',
+        f'"sqlmesh__DB"."DB__M3__{m3_version}" AS "m3"',
+    }
+
+
+def test_resolve_tables_ignores_standalone_audit_names(make_snapshot: t.Callable):
+    """The name of a standalone audit isn't a table name, so it may not be possible to parse it."""
+    parent = load_sql_based_model(d.parse("MODEL (name db.parent); SELECT 1 AS c"))
+    parent_snapshot = make_snapshot(parent)
+    parent_snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+    audit_snapshot = make_snapshot(
+        StandaloneAudit(name='customer"audit', query=parse_one("SELECT 1 AS c"))
+    )
+    audit_snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    child = load_sql_based_model(d.parse("MODEL (name db.child); SELECT c FROM db.parent"))
+    query = child.render_query_or_raise(
+        snapshots={parent.fqn: parent_snapshot, audit_snapshot.name: audit_snapshot}
+    )
+    assert [table.name for table in query.find_all(exp.Table)] == [
+        f"db__parent__{parent_snapshot.version}"
+    ]
 
 
 def test_table_mapping_normalized_keys():
