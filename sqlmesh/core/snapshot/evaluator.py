@@ -57,7 +57,7 @@ from sqlmesh.core.model import (
     ViewKind,
     CustomKind,
 )
-from sqlmesh.core.model.kind import _Incremental, DbtCustomKind
+from sqlmesh.core.model.kind import _Incremental, _SCDType2Kind, DbtCustomKind
 from sqlmesh.utils import CompletionStatus, columns_to_types_all_known
 from sqlmesh.core.schema_diff import (
     has_drop_alteration,
@@ -2719,6 +2719,11 @@ class SCDType2Strategy(IncrementalStrategy):
             render_kwargs=render_kwargs,
             force_get_columns_from_target=True,
         )
+        truncate = is_first_insert and not (
+            isinstance(model.kind, _SCDType2Kind)
+            and model.kind.preserve_rows_on_first_insert
+            and self.adapter.table_has_rows(table_name)
+        )
         if isinstance(model.kind, SCDType2ByTimeKind):
             self.adapter.scd_type_2_by_time(
                 target_table=table_name,
@@ -2734,7 +2739,7 @@ class SCDType2Strategy(IncrementalStrategy):
                 table_format=model.table_format,
                 table_description=model.description,
                 column_descriptions=model.column_descriptions,
-                truncate=is_first_insert,
+                truncate=truncate,
                 source_columns=source_columns,
                 storage_format=model.storage_format,
                 partitioned_by=model.partitioned_by,
@@ -2757,7 +2762,7 @@ class SCDType2Strategy(IncrementalStrategy):
                 table_format=model.table_format,
                 table_description=model.description,
                 column_descriptions=model.column_descriptions,
-                truncate=is_first_insert,
+                truncate=truncate,
                 source_columns=source_columns,
                 storage_format=model.storage_format,
                 partitioned_by=model.partitioned_by,

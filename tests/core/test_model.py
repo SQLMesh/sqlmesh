@@ -55,6 +55,7 @@ from sqlmesh.core.model import (
     ExternalKind,
     ViewKind,
     EmbeddedKind,
+    SCDType2ByColumnKind,
     SCDType2ByTimeKind,
     create_external_model,
     create_seed_model,
@@ -6181,6 +6182,7 @@ def test_scd_type_2_by_time_defaults():
     assert scd_type_2_model.kind.is_materialized
     assert scd_type_2_model.kind.forward_only
     assert scd_type_2_model.kind.disable_restatement
+    assert not scd_type_2_model.kind.preserve_rows_on_first_insert
 
 
 def test_scd_type_2_by_time_overrides():
@@ -6273,6 +6275,182 @@ def test_scd_type_2_by_column_defaults():
     assert scd_type_2_model.kind.is_materialized
     assert scd_type_2_model.kind.forward_only
     assert scd_type_2_model.kind.disable_restatement
+    assert not scd_type_2_model.kind.preserve_rows_on_first_insert
+
+
+def test_scd_type_2_preserve_rows_on_first_insert() -> None:
+    for kind_clause in (
+        "SCD_TYPE_2 (unique_key id, preserve_rows_on_first_insert TRUE)",
+        "SCD_TYPE_2_BY_TIME (unique_key id, preserve_rows_on_first_insert TRUE)",
+    ):
+        sql_model = load_sql_based_model(
+            d.parse(
+                f"""
+                MODEL (
+                    name db.table,
+                    kind {kind_clause},
+                );
+                SELECT 1 AS id, '2024-01-01'::TIMESTAMP AS updated_at;
+                """
+            )
+        )
+        assert isinstance(sql_model.kind, SCDType2ByTimeKind)
+        assert sql_model.kind.preserve_rows_on_first_insert is True
+        assert "preserve_rows_on_first_insert TRUE" in sql_model.kind.to_expression().sql()
+
+        deserialized = SqlModel.parse_raw(sql_model.json())
+        assert isinstance(deserialized.kind, SCDType2ByTimeKind)
+        assert deserialized.kind.preserve_rows_on_first_insert is True
+        assert deserialized.dict() == sql_model.dict()
+
+    col_model = load_sql_based_model(
+        d.parse(
+            """
+            MODEL (
+                name db.table,
+                kind SCD_TYPE_2_BY_COLUMN (
+                    unique_key id,
+                    columns [val],
+                    preserve_rows_on_first_insert TRUE,
+                ),
+            );
+            SELECT 1 AS id, 'a' AS val;
+            """
+        )
+    )
+    assert isinstance(col_model.kind, SCDType2ByColumnKind)
+    assert col_model.kind.preserve_rows_on_first_insert is True
+    assert "preserve_rows_on_first_insert TRUE" in col_model.kind.to_expression().sql()
+
+    col_deserialized = SqlModel.parse_raw(col_model.json())
+    assert isinstance(col_deserialized.kind, SCDType2ByColumnKind)
+    assert col_deserialized.kind.preserve_rows_on_first_insert is True
+    assert col_deserialized.dict() == col_model.dict()
+
+    @model(
+        "test_scd_type_2_python_preserve_rows",
+        kind=dict(
+            name=ModelKindName.SCD_TYPE_2_BY_COLUMN,
+            unique_key="id",
+            columns=["val"],
+            preserve_rows_on_first_insert=True,
+        ),
+        columns={"id": "int", "val": "string"},
+    )
+    def scd_type_2_python_preserve(context, **kwargs):
+        return pd.DataFrame([{"id": 1, "val": "a"}])
+
+    python_model = model.get_registry()["test_scd_type_2_python_preserve_rows"].model(
+        module_path=Path("."),
+        path=Path("."),
+    )
+    assert python_model.kind.preserve_rows_on_first_insert is True
+
+    @model(
+        "test_scd_type_2_python_preserve_rows_time_default",
+        kind=dict(
+            name=ModelKindName.SCD_TYPE_2_BY_TIME,
+            unique_key="id",
+            updated_at_name="updated_at",
+        ),
+        columns={"id": "int", "updated_at": "timestamp"},
+    )
+    def scd_type_2_python_time_default(context, **kwargs):
+        return pd.DataFrame([{"id": 1, "updated_at": "2024-01-01"}])
+
+    python_time_default = model.get_registry()[
+        "test_scd_type_2_python_preserve_rows_time_default"
+    ].model(module_path=Path("."), path=Path("."))
+    assert python_time_default.kind.preserve_rows_on_first_insert is False
+
+    @model(
+        "test_scd_type_2_python_preserve_rows_time_enabled",
+        kind=dict(
+            name=ModelKindName.SCD_TYPE_2,
+            unique_key="id",
+            updated_at_name="updated_at",
+            preserve_rows_on_first_insert=True,
+        ),
+        columns={"id": "int", "updated_at": "timestamp"},
+    )
+    def scd_type_2_python_time_enabled(context, **kwargs):
+        return pd.DataFrame([{"id": 1, "updated_at": "2024-01-01"}])
+
+    python_time_enabled = model.get_registry()[
+        "test_scd_type_2_python_preserve_rows_time_enabled"
+    ].model(module_path=Path("."), path=Path("."))
+    assert python_time_enabled.kind.preserve_rows_on_first_insert is True
+
+
+@pytest.mark.parametrize(
+    "kind_template,query",
+    [
+        (
+            "SCD_TYPE_2_BY_TIME (unique_key id{extra})",
+            "SELECT 1 AS id, '2024-01-01'::TIMESTAMP AS updated_at",
+        ),
+        (
+            "SCD_TYPE_2 (unique_key id{extra})",
+            "SELECT 1 AS id, '2024-01-01'::TIMESTAMP AS updated_at",
+        ),
+        (
+            "SCD_TYPE_2_BY_COLUMN (unique_key id, columns [val]{extra})",
+            "SELECT 1 AS id, 'a' AS val",
+        ),
+    ],
+)
+def test_scd_type_2_preserve_rows_on_first_insert_hashing_and_rendering(
+    kind_template: str, query: str
+) -> None:
+    omitted_model = load_sql_based_model(
+        d.parse(
+            f"""
+            MODEL (
+                name db.table,
+                kind {kind_template.format(extra="")},
+            );
+            {query};
+            """
+        )
+    )
+    explicit_false_model = load_sql_based_model(
+        d.parse(
+            f"""
+            MODEL (
+                name db.table,
+                kind {kind_template.format(extra=", preserve_rows_on_first_insert FALSE")},
+            );
+            {query};
+            """
+        )
+    )
+    enabled_model = load_sql_based_model(
+        d.parse(
+            f"""
+            MODEL (
+                name db.table,
+                kind {kind_template.format(extra=", preserve_rows_on_first_insert TRUE")},
+            );
+            {query};
+            """
+        )
+    )
+
+    assert isinstance(explicit_false_model.kind, (SCDType2ByTimeKind, SCDType2ByColumnKind))
+    assert explicit_false_model.kind.preserve_rows_on_first_insert is False
+    assert SqlModel.parse_raw(explicit_false_model.json()).dict() == explicit_false_model.dict()
+    assert (
+        _model_kind_validator(t.cast(t.Any, None), enabled_model.kind.dict(), None)
+        == enabled_model.kind
+    )
+
+    assert "preserve_rows_on_first_insert" not in omitted_model.kind.to_expression().sql()
+    assert "preserve_rows_on_first_insert" not in explicit_false_model.kind.to_expression().sql()
+    assert "preserve_rows_on_first_insert TRUE" in enabled_model.kind.to_expression().sql()
+
+    assert omitted_model.data_hash == explicit_false_model.data_hash == enabled_model.data_hash
+    assert omitted_model.metadata_hash == explicit_false_model.metadata_hash
+    assert enabled_model.metadata_hash != omitted_model.metadata_hash
 
 
 def test_scd_type_2_by_column_overrides():

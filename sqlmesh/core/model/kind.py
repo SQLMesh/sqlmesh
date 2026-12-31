@@ -746,6 +746,7 @@ class _SCDType2Kind(_Incremental):
     invalidate_hard_deletes: SQLGlotBool = False
     time_data_type: exp.DataType = Field(exp.DataType.build("TIMESTAMP"), validate_default=True)
     batch_size: t.Optional[SQLGlotPositiveInt] = None
+    preserve_rows_on_first_insert: SQLGlotBool = False
 
     forward_only: SQLGlotBool = True
     disable_restatement: SQLGlotBool = True
@@ -793,11 +794,14 @@ class _SCDType2Kind(_Incremental):
 
     @property
     def metadata_hash_values(self) -> t.List[t.Optional[str]]:
-        return [
+        values: t.List[t.Optional[str]] = [
             *super().metadata_hash_values,
             str(self.forward_only),
             str(self.disable_restatement),
         ]
+        if self.preserve_rows_on_first_insert:
+            values.append(str(self.preserve_rows_on_first_insert))
+        return values
 
     def to_expression(
         self, expressions: t.Optional[t.List[exp.Expr]] = None, **kwargs: t.Any
@@ -814,6 +818,11 @@ class _SCDType2Kind(_Incremental):
                         "time_data_type": self.time_data_type,
                         "forward_only": self.forward_only,
                         "disable_restatement": self.disable_restatement,
+                        **(
+                            {"preserve_rows_on_first_insert": self.preserve_rows_on_first_insert}
+                            if self.preserve_rows_on_first_insert
+                            else {}
+                        ),
                     }
                 ),
             ],

@@ -10,7 +10,12 @@ from sqlglot.errors import SchemaError
 from sqlmesh import Context
 from sqlmesh.core.console import NoopConsole, get_console
 from sqlmesh.core.model import TimeColumn, IncrementalByTimeRangeKind
-from sqlmesh.core.model.kind import OnDestructiveChange, OnAdditiveChange, SCDType2ByColumnKind
+from sqlmesh.core.model.kind import (
+    OnDestructiveChange,
+    OnAdditiveChange,
+    SCDType2ByColumnKind,
+    SCDType2ByTimeKind,
+)
 from sqlmesh.core.state_sync.db.snapshot import _snapshot_to_json
 from sqlmesh.core.config.common import VirtualEnvironmentMode
 from sqlmesh.core.model.meta import GrantsTargetLayer
@@ -1114,3 +1119,103 @@ SELECT * FROM source
     assert upstream_ref == (1,)
     result = sushi_context.engine_adapter.fetchone("SELECT * FROM sushi.conditional_ref_model")
     assert result == (1,)
+
+
+@pytest.mark.parametrize("strategy", ["timestamp", "check"])
+def test_snapshot_preserve_rows_on_first_insert_config(strategy: str) -> None:
+    context = DbtContext()
+    context.project_name = "test_project"
+    context.target = DuckDbConfig(name="target", schema="snapshots")
+
+    strategy_kwargs: t.Dict[str, t.Any] = (
+        {"updated_at": "updated_at"} if strategy == "timestamp" else {"check_cols": ["val"]}
+    )
+    expected_kind_cls = SCDType2ByTimeKind if strategy == "timestamp" else SCDType2ByColumnKind
+
+    default_kind = ModelConfig(
+        materialized="snapshot",
+        unique_key=["id"],
+        strategy=strategy,
+        **strategy_kwargs,
+    ).model_kind(context)
+    assert isinstance(default_kind, expected_kind_cls)
+    assert isinstance(default_kind, (SCDType2ByTimeKind, SCDType2ByColumnKind))
+    assert default_kind.preserve_rows_on_first_insert is False
+
+    direct_kind = ModelConfig(
+        materialized="snapshot",
+        unique_key=["id"],
+        strategy=strategy,
+        preserve_rows_on_first_insert=True,
+        **strategy_kwargs,
+    ).model_kind(context)
+    assert isinstance(direct_kind, expected_kind_cls)
+    assert isinstance(direct_kind, (SCDType2ByTimeKind, SCDType2ByColumnKind))
+    assert direct_kind.preserve_rows_on_first_insert is True
+
+    meta_kind = ModelConfig(
+        materialized="snapshot",
+        unique_key=["id"],
+        strategy=strategy,
+        meta={"preserve_rows_on_first_insert": True},
+        **strategy_kwargs,
+    ).model_kind(context)
+    assert isinstance(meta_kind, expected_kind_cls)
+    assert isinstance(meta_kind, (SCDType2ByTimeKind, SCDType2ByColumnKind))
+    assert meta_kind.preserve_rows_on_first_insert is True
+
+
+@pytest.mark.slow
+def test_dbt_snapshot_preserve_rows_on_first_insert_loading(create_empty_project) -> None:
+    project_dir, model_dir = create_empty_project(project_name="local")
+
+    dbt_project_yml = project_dir / "dbt_project.yml"
+    dbt_project_yml.write_text(dbt_project_yml.read_text() + '\nsnapshot-paths: ["snapshots"]\n')
+
+    (model_dir / "src.sql").write_text(
+        "SELECT 1 AS id, 'a' AS val, TIMESTAMP '2024-01-01 00:00:00' AS updated_at"
+    )
+
+    snapshots_dir = project_dir / "snapshots"
+    snapshots_dir.mkdir()
+    (snapshots_dir / "my_snapshots.sql").write_text(
+        """
+{% snapshot ts_preserve_snapshot %}
+{{
+    config(
+        target_schema='snapshots',
+        unique_key='id',
+        strategy='timestamp',
+        updated_at='updated_at',
+        preserve_rows_on_first_insert=true,
+    )
+}}
+select * from {{ ref('src') }}
+{% endsnapshot %}
+
+{% snapshot check_preserve_meta_snapshot %}
+{{
+    config(
+        target_schema='snapshots',
+        unique_key='id',
+        strategy='check',
+        check_cols=['val'],
+        meta={'preserve_rows_on_first_insert': true},
+    )
+}}
+select * from {{ ref('src') }}
+{% endsnapshot %}
+"""
+    )
+
+    context = Context(paths=project_dir)
+
+    ts_model = context.get_model("snapshots.ts_preserve_snapshot")
+    assert ts_model is not None
+    assert isinstance(ts_model.kind, SCDType2ByTimeKind)
+    assert ts_model.kind.preserve_rows_on_first_insert is True
+
+    check_model = context.get_model("snapshots.check_preserve_meta_snapshot")
+    assert check_model is not None
+    assert isinstance(check_model.kind, SCDType2ByColumnKind)
+    assert check_model.kind.preserve_rows_on_first_insert is True

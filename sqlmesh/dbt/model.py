@@ -115,6 +115,7 @@ class ModelConfig(BaseModelConfig):
     updated_at: t.Optional[str] = None
     strategy: t.Optional[str] = None
     invalidate_hard_deletes: bool = False
+    preserve_rows_on_first_insert: t.Optional[bool] = None
     target_schema: t.Optional[str] = None
     check_cols: t.Optional[t.Union[t.List[str], str]] = None
 
@@ -459,6 +460,9 @@ class ModelConfig(BaseModelConfig):
                 ),
                 **incremental_kind_kwargs,
             }
+            preserve_rows_on_first_insert = self._get_field_value("preserve_rows_on_first_insert")
+            if preserve_rows_on_first_insert is not None:
+                shared_kwargs["preserve_rows_on_first_insert"] = preserve_rows_on_first_insert
             if self.snapshot_strategy.is_check:
                 return SCDType2ByColumnKind(
                     columns=self.check_cols, execution_time_as_valid_from=True, **shared_kwargs
