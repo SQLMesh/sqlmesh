@@ -16,6 +16,7 @@ from sqlmesh.core.dialect import (
 )
 import sqlmesh.core.dialect as d
 from sqlmesh.core.model import SqlModel, load_sql_based_model
+from sqlmesh.core.snapshot import Snapshot
 from sqlmesh.core.config.connection import DIALECT_TO_TYPE
 from sqlmesh.core.config.format import FormatConfig
 
@@ -1685,3 +1686,31 @@ def test_make_drop_exp_includes_object_name():
     col = exp.column("mycol")
     sql = make_drop_exp(col, kind="COLUMN").sql()
     assert "mycol" in sql, f"Column name missing in DROP COLUMN: {sql!r}"
+
+
+@pytest.mark.parametrize(
+    "dialect, data_type, expected_type, expected_sql",
+    [
+        ("bigquery", "INT", exp.DataType.Type.BIGINT, "INT64"),
+        ("bigquery", "VARCHAR(50)", exp.DataType.Type.TEXT, "STRING(50)"),
+        ("fabric", "DATETIME2", exp.DataType.Type.DATETIME2, "DATETIME2(6)"),
+        ("clickhouse", "NVARCHAR(50)", exp.DataType.Type.VARCHAR, "String"),
+        ("duckdb", "TIMESTAMP", exp.DataType.Type.TIMESTAMPNTZ, "TIMESTAMP"),
+    ],
+)
+def test_normalize_data_type(
+    make_snapshot, dialect: str, data_type: str, expected_type: exp.DType, expected_sql: str
+):
+    normalized = d.normalize_data_type(data_type, dialect)
+    assert normalized.this == expected_type
+    assert normalized.sql(dialect=dialect) == expected_sql
+
+    # A declared column type must read back from state as the same normalized type.
+    model = SqlModel(
+        name="a",
+        dialect=dialect,
+        query=parse_one("SELECT * FROM src", dialect=dialect),
+        columns={"c": d.parse_one(data_type, dialect=dialect, into=exp.DataType)},
+    )
+    from_state = Snapshot.parse_raw(make_snapshot(model).json()).model
+    assert from_state.columns_to_types_or_raise["c"] == normalized

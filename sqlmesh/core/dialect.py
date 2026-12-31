@@ -10,6 +10,7 @@ from difflib import unified_diff
 from enum import Enum, auto
 from functools import lru_cache
 
+import sqlglot
 from sqlglot import Dialect, Generator, ParseError, Parser, Tokenizer, TokenType, exp
 from sqlglot.dialects.dialect import DialectType
 from sqlglot.dialects import DuckDB, Snowflake, TSQL
@@ -1798,6 +1799,44 @@ def transform_values(
 
     for col_value, col_type in zip(values, columns_to_types.values()):
         yield _transform_value(col_value, col_type)
+
+
+def normalize_data_type(data_type: str, dialect: DialectType) -> exp.DataType:
+    """Normalize a data type from a SQL string by parsing, rendering and re-parsing it.
+
+    This resolves aliases, e.g. BigQuery's INT becomes BIGINT. Each call is one pass, and a few
+    types change again on a second.
+
+    Args:
+        data_type: The data type as SQL, e.g. "DATETIME2(6)".
+        dialect: The dialect to normalize the type in.
+
+    Returns:
+        The normalized data type. Returned as first parsed if no dialect is given, if the type
+        is user-defined or unknown, or if the rendered type fails to parse again.
+
+    Raises:
+        ParseError: If `data_type` can't be parsed and the dialect doesn't support user-defined
+            types. In dialects that do, an unparseable type is returned as a user-defined type.
+        ValueError: If the dialect is unknown, or if the parsed type can't be rendered in it, e.g.
+            FLOAT(MAX) in Spark.
+    """
+    expr = exp.DataType.build(
+        data_type, dialect=dialect, udt=Dialect.get_or_raise(dialect).SUPPORTS_USER_DEFINED_TYPES
+    )
+    if dialect and expr.this not in (exp.DataType.Type.USERDEFINED, exp.DataType.Type.UNKNOWN):
+        sql = expr.sql(dialect=dialect)
+        # sqlglot's parse_one: this module's parse_one goes through the model-definition parser,
+        # which handles Jinja and more than a data type needs.
+        # The broad except keeps callers, such as state deserialization, from failing on a type they
+        # can't re-parse.
+        try:
+            normalized = sqlglot.parse_one(sql, read=dialect, into=exp.DataType)
+            if normalized is not None:
+                expr = normalized
+        except Exception:
+            pass
+    return expr
 
 
 def to_schema(sql_path: str | exp.Table, dialect: DialectType = None) -> exp.Table:

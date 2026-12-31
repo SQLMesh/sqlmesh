@@ -25,8 +25,14 @@ from sqlmesh.core.model import (
     SeedModel,
     SqlModel,
     ModelKindName,
+    load_sql_based_model,
 )
-from sqlmesh.core.model.kind import OnDestructiveChange, OnAdditiveChange, ViewKind
+from sqlmesh.core.model.kind import (
+    OnDestructiveChange,
+    OnAdditiveChange,
+    SCDType2ByColumnKind,
+    ViewKind,
+)
 from sqlmesh.core.model.seed import Seed
 from sqlmesh.core.plan import Plan, PlanBuilder, SnapshotIntervals
 from sqlmesh.core.snapshot import (
@@ -772,6 +778,287 @@ def test_forward_only_model_on_destructive_change_no_column_types(
     with patch.object(logger, "warning") as mock_logger:
         PlanBuilder(context_diff_1).build()
         assert mock_logger.call_count == 0
+
+
+def _make_forward_only_plan_builder(
+    make_snapshot: t.Callable, old_model: SqlModel, new_model: SqlModel, old_from_state: bool
+) -> PlanBuilder:
+    old = make_snapshot(old_model)
+    if old_from_state:
+        # State stores snapshots as JSON, so column types are written out as SQL and normalized
+        # when read back, unlike a freshly loaded model or one from the local snapshot cache.
+        old = Snapshot.parse_raw(old.json())
+    new = make_snapshot(new_model)
+    new.previous_versions = (
+        SnapshotDataVersion(
+            fingerprint=SnapshotFingerprint(data_hash="old_data", metadata_hash="old_metadata"),
+            version="old_version",
+            change_category=SnapshotChangeCategory.FORWARD_ONLY,
+            dev_table_suffix="dev",
+        ),
+    )
+    context_diff = ContextDiff(
+        environment="prod",
+        is_new_environment=False,
+        is_unfinalized_environment=False,
+        normalize_environment_name=True,
+        create_from="prod",
+        create_from_env_exists=True,
+        added=set(),
+        removed_snapshots={},
+        modified_snapshots={new.name: (new, old)},
+        snapshots={new.snapshot_id: new},
+        new_snapshots={new.snapshot_id: new},
+        previous_plan_id=None,
+        previously_promoted_snapshot_ids=set(),
+        previous_finalized_snapshots=None,
+        previous_gateway_managed_virtual_layer=False,
+        gateway_managed_virtual_layer=False,
+        environment_statements=[],
+    )
+    return PlanBuilder(context_diff)
+
+
+def _make_forward_only_model(
+    dialect: str, columns: t.Mapping[str, str], declared: bool = True
+) -> SqlModel:
+    """Loads a forward-only model whose column types are declared or inferred from the query."""
+    kind = (
+        "INCREMENTAL_BY_TIME_RANGE (time_column ds, forward_only true,"
+        " on_destructive_change error, on_additive_change warn)"
+    )
+    if declared:
+        columns_sql = ", ".join(f"{name} {type_}" for name, type_ in columns.items())
+        properties, query = f", columns ({columns_sql})", "SELECT * FROM src"
+    else:
+        casts = ", ".join(f"CAST(NULL AS {type_}) AS {name}" for name, type_ in columns.items())
+        properties, query = "", f"SELECT {casts}"
+    expressions = d.parse(
+        f"MODEL (name a, dialect {dialect}, kind {kind}{properties}); {query}",
+        default_dialect=dialect,
+    )
+    return t.cast(SqlModel, load_sql_based_model(expressions, dialect=dialect))
+
+
+def _make_forward_only_scd2_model(dialect: str, query: str) -> SqlModel:
+    return SqlModel(
+        name="a",
+        dialect=dialect,
+        query=parse_one(query, dialect=dialect),
+        kind=SCDType2ByColumnKind(
+            unique_key=["id"],
+            columns=["name"],
+            dialect=dialect,
+            forward_only=True,
+            on_additive_change=OnAdditiveChange.WARN,
+        ),
+    )
+
+
+def _added_column_sqls(builder: PlanBuilder) -> t.List[str]:
+    with patch.object(builder._console, "log_additive_change") as log_additive_change:
+        builder.build()
+    return [op.expression.sql() for op in log_additive_change.call_args[0][1]]
+
+
+@pytest.mark.parametrize("old_from_state", [True, False], ids=["from_state", "in_memory"])
+@pytest.mark.parametrize("dialect", ["fabric", "duckdb"])
+def test_forward_only_scd2_additive_change_is_not_destructive(
+    make_snapshot, dialect: str, old_from_state: bool
+):
+    old_query = "SELECT CAST(1 AS INT) AS id, CAST('a' AS VARCHAR(50)) AS name"
+    builder = _make_forward_only_plan_builder(
+        make_snapshot,
+        _make_forward_only_scd2_model(dialect, old_query),
+        _make_forward_only_scd2_model(dialect, f"{old_query}, CAST(NULL AS INT) AS flag"),
+        old_from_state,
+    )
+    alter_sqls = _added_column_sqls(builder)
+    assert len(alter_sqls) == 1 and "ADD COLUMN flag" in alter_sqls[0]
+
+
+@pytest.mark.parametrize("old_from_state", [True, False], ids=["from_state", "in_memory"])
+@pytest.mark.parametrize(
+    "dialect, columns",
+    [
+        pytest.param(
+            "bigquery", {"id": "INT", "name": "VARCHAR(50)", "ds": "DATE"}, id="bigquery-aliases"
+        ),
+        # Normalizes to VARCHAR on its first pass and TEXT on its second, so a type read back from
+        # state, which has had one more pass, must still match a freshly loaded one.
+        pytest.param(
+            "clickhouse",
+            {"id": "INT", "name": "NVARCHAR(MAX)", "ds": "DATE"},
+            id="clickhouse-nvarchar",
+        ),
+        pytest.param(
+            "bigquery",
+            {"id": "INT", "s": "STRUCT<`weird field` INT, b VARCHAR(10)>", "ds": "DATE"},
+            id="bigquery-struct",
+        ),
+        pytest.param("postgres", {"mood": "my_enum", "ds": "DATE"}, id="postgres-user_defined"),
+    ],
+)
+def test_forward_only_declared_columns_additive_change_is_not_destructive(
+    make_snapshot, dialect: str, columns: t.Dict[str, str], old_from_state: bool
+):
+    builder = _make_forward_only_plan_builder(
+        make_snapshot,
+        _make_forward_only_model(dialect, columns),
+        _make_forward_only_model(dialect, {**columns, "flag": "INT"}),
+        old_from_state,
+    )
+    alter_sqls = _added_column_sqls(builder)
+    assert len(alter_sqls) == 1 and "ADD COLUMN flag" in alter_sqls[0]
+
+
+@pytest.mark.parametrize("old_from_state", [True, False], ids=["from_state", "in_memory"])
+@pytest.mark.parametrize(
+    "dialect, type_",
+    [
+        pytest.param("bigquery", "STRUCT<A_x INT64>", id="bigquery-struct"),
+        pytest.param("bigquery", "ARRAY<STRUCT<A_x INT64>>", id="bigquery-array_of_struct"),
+        pytest.param("duckdb", 'STRUCT("A_x" INT)', id="duckdb-quoted_struct_field"),
+    ],
+)
+def test_forward_only_inferred_to_declared_column_is_not_destructive(
+    make_snapshot, dialect: str, type_: str, old_from_state: bool
+):
+    # Declaring a column normalizes its struct field names, but the original SQL text it keeps
+    # doesn't change, so the type itself is what has to be compared.
+    columns = {"c": type_, "ds": "DATE"}
+    builder = _make_forward_only_plan_builder(
+        make_snapshot,
+        _make_forward_only_model(dialect, columns, declared=False),
+        _make_forward_only_model(dialect, columns),
+        old_from_state,
+    )
+    with patch.object(builder._console, "log_additive_change") as log_additive_change:
+        builder.build()
+    log_additive_change.assert_not_called()
+
+
+@pytest.mark.parametrize("old_from_state", [True, False], ids=["from_state", "in_memory"])
+def test_forward_only_struct_field_added_is_not_destructive(make_snapshot, old_from_state: bool):
+    builder = _make_forward_only_plan_builder(
+        make_snapshot,
+        _make_forward_only_model("databricks", {"c": "STRUCT<a_x INT>", "ds": "DATE"}),
+        _make_forward_only_model("databricks", {"c": "STRUCT<A_x INT, b_x INT>", "ds": "DATE"}),
+        old_from_state,
+    )
+    alter_sqls = _added_column_sqls(builder)
+    assert len(alter_sqls) == 1 and "ADD COLUMN c.b_x" in alter_sqls[0]
+
+
+def test_forward_only_unparseable_column_type_does_not_fail_plan(make_snapshot):
+    # BigQuery can't parse a user-defined type, so normalizing it fails and its original type is
+    # kept, while the other columns are still normalized: INT and BIGINT are the same in BigQuery.
+    # A BigQuery model can't declare a user-defined type in SQL, so use the Python API.
+    def model(columns: t.Dict[str, exp.DataType]) -> SqlModel:
+        return SqlModel(
+            name="a",
+            dialect="bigquery",
+            query=parse_one("SELECT * FROM src", dialect="bigquery"),
+            columns=columns,
+            kind=IncrementalByTimeRangeKind(
+                time_column="ds",
+                forward_only=True,
+                on_destructive_change=OnDestructiveChange.ERROR,
+                on_additive_change=OnAdditiveChange.WARN,
+            ),
+        )
+
+    columns = {
+        "mood": exp.DataType.build("my_enum", dialect="postgres", udt=True),
+        "ds": exp.DataType.build("DATE"),
+    }
+    builder = _make_forward_only_plan_builder(
+        make_snapshot,
+        model({**columns, "id": exp.DataType.build("INT", dialect="bigquery")}),
+        model(
+            {
+                **columns,
+                "id": exp.DataType.build("BIGINT", dialect="bigquery"),
+                "flag": exp.DataType.build("INT"),
+            }
+        ),
+        old_from_state=False,
+    )
+    alter_sqls = _added_column_sqls(builder)
+    assert len(alter_sqls) == 1 and "ADD COLUMN flag" in alter_sqls[0]
+
+
+@pytest.mark.parametrize("old_from_state", [True, False], ids=["from_state", "in_memory"])
+def test_forward_only_dialect_change_additive_change_is_not_destructive(
+    make_snapshot, old_from_state: bool
+):
+    # When the dialect changes, the types are compared as declared rather than normalized, which
+    # would report T-SQL's DATETIME as changed because Fabric spells it DATETIME2(6).
+    builder = _make_forward_only_plan_builder(
+        make_snapshot,
+        _make_forward_only_model("tsql", {"c": "DATETIME", "ds": "DATE"}),
+        _make_forward_only_model("fabric", {"c": "DATETIME", "ds": "DATE", "flag": "INT"}),
+        old_from_state,
+    )
+    alter_sqls = _added_column_sqls(builder)
+    assert len(alter_sqls) == 1 and "ADD COLUMN flag" in alter_sqls[0]
+
+
+@pytest.mark.parametrize(
+    "old_dialect, old_type, new_dialect, new_type",
+    [
+        pytest.param("fabric", "DATETIME2(6)", "fabric", "DATETIME2(3)", id="fabric-precision"),
+        pytest.param(
+            "bigquery",
+            "STRUCT<a INT, b INT>",
+            "bigquery",
+            "STRUCT<a INT>",
+            id="bigquery-struct_field_dropped",
+        ),
+        # Normalized, TEXT becomes VARCHAR(MAX), which the T-SQL comparison can't handle, so the
+        # original types are compared instead.
+        pytest.param("tsql", "VARCHAR(10)", "tsql", "TEXT", id="tsql-text"),
+        # DuckDB's INT is a 32-bit integer, but BigQuery's INT64 is 64-bit.
+        pytest.param("duckdb", "INT", "bigquery", "INT64", id="duckdb_int-bigquery_int64"),
+    ],
+)
+def test_forward_only_real_change_is_still_destructive(
+    make_snapshot, old_dialect: str, old_type: str, new_dialect: str, new_type: str
+):
+    builder = _make_forward_only_plan_builder(
+        make_snapshot,
+        _make_forward_only_model(old_dialect, {"ds": "DATE", "c": old_type}),
+        _make_forward_only_model(new_dialect, {"ds": "DATE", "c": new_type}),
+        old_from_state=True,
+    )
+    with pytest.raises(PlanError, match="destructive change to a forward-only model"):
+        builder.build()
+
+
+@pytest.mark.parametrize("old_from_state", [True, False], ids=["from_state", "in_memory"])
+@pytest.mark.parametrize(
+    "dialect, old_type, new_type",
+    [
+        pytest.param("postgres", "REAL", "DOUBLE", id="postgres-real_to_double"),
+        pytest.param("tsql", "VARCHAR(10)", "NVARCHAR(10)", id="tsql-varchar_to_nvarchar"),
+        pytest.param("tsql", "VARCHAR(10)", "TEXT", id="tsql-varchar_to_text"),
+        pytest.param("bigquery", "TIMESTAMP", "DATETIME", id="bigquery-timestamp_to_datetime"),
+    ],
+)
+def test_forward_only_real_change_to_inferred_type_is_still_destructive(
+    make_snapshot, dialect: str, old_type: str, new_type: str, old_from_state: bool
+):
+    # Types inferred from the query must be normalized in the model's dialect, or different types
+    # can look the same: Postgres's REAL rendered without a dialect is FLOAT, which Postgres reads
+    # as DOUBLE PRECISION.
+    builder = _make_forward_only_plan_builder(
+        make_snapshot,
+        _make_forward_only_model(dialect, {"ds": "DATE", "c": old_type}, declared=False),
+        _make_forward_only_model(dialect, {"ds": "DATE", "c": new_type}, declared=False),
+        old_from_state,
+    )
+    with pytest.raises(PlanError, match="destructive change to a forward-only model"):
+        builder.build()
 
 
 def test_missing_intervals_lookback(make_snapshot, mocker: MockerFixture):
