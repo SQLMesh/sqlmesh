@@ -1941,12 +1941,21 @@ class GenericContext(BaseContext, t.Generic[C]):
                 # already runs with no caps.
                 default_end = execution_time_ts
                 execution_time_dt = to_datetime(execution_time_ts)
-                # In a development plan, unmodified models share prod's snapshot and physical table,
-                # so their caps stay at the prod frontier. Otherwise the plan would write to prod.
+                # In a development plan, a model whose snapshot shares prod's physical table keeps its
+                # cap at the prod frontier, or the plan would write to prod. A dev-only version (changed
+                # in this plan or an earlier one) has its own table and advances like in prod.
+                prod_versions: t.Dict[str, str] = {}
+                if is_dev:
+                    prod_env = self.state_sync.get_environment(c.PROD)
+                    prod_versions = (
+                        {s.name: s.version for s in prod_env.snapshots} if prod_env else {}
+                    )
+                dev_versions = {s.name: s.version for s in context_diff.snapshots.values()}
                 max_interval_end_per_model = {
                     model_fqn: (
                         interval_end
-                        if is_dev and model_fqn not in modified_model_names
+                        if model_fqn in prod_versions
+                        and prod_versions[model_fqn] == dev_versions.get(model_fqn)
                         else max(interval_end, execution_time_dt)
                     )
                     for model_fqn, interval_end in max_interval_end_per_model.items()

@@ -2315,6 +2315,49 @@ FROM generate_series(@start_ds::DATE, @end_ds::DATE, INTERVAL 1 DAY) AS t(d);
     context.close()
 
 
+def test_dev_plan_execution_time_extends_dev_only_versions(tmp_path: Path):
+    """A model version applied only to dev by an earlier plan has its own physical table, so a later
+    development plan with an explicit `execution_time` still backfills it up to that time.
+    """
+    (tmp_path / "models").mkdir()
+    (tmp_path / "config.yaml").write_text(
+        """
+model_defaults:
+  dialect: duckdb
+  start: '2024-01-01'
+"""
+    )
+    model_sql = """
+MODEL (
+  name m.events,
+  kind INCREMENTAL_BY_TIME_RANGE (time_column ds),
+  start '2024-01-01',
+  cron '@daily'
+);
+SELECT d::DATE AS ds, {x} AS x
+FROM generate_series(@start_ds::DATE, @end_ds::DATE, INTERVAL 1 DAY) AS t(d);
+"""
+    (tmp_path / "models" / "events.sql").write_text(model_sql.format(x=1))
+    context = Context(paths=tmp_path)
+    context.plan("prod", no_prompts=True, auto_apply=True, execution_time="2024-01-04")
+    prod_ends_before = context.state_sync.max_interval_end_per_model("prod")
+
+    (tmp_path / "models" / "events.sql").write_text(model_sql.format(x=2))
+    context.load()
+    context.plan("dev", no_prompts=True, auto_apply=True, execution_time="2024-01-05")
+
+    plan = context.plan_builder("dev", include_unmodified=True, execution_time="2024-01-06").build()
+    assert plan.requires_backfill
+    context.apply(plan)
+    assert context.state_sync.max_interval_end_per_model("prod") == prod_ends_before
+    dev_info = context.state_sync.get_environment("dev").snapshots[0]
+    prod_env = context.state_sync.get_environment("prod")
+    assert prod_env and dev_info.version != prod_env.snapshots[0].version
+    dev_snapshot = context.state_sync.get_snapshots([dev_info.snapshot_id])[dev_info.snapshot_id]
+    assert dev_snapshot.intervals[-1][1] >= to_timestamp("2024-01-06")
+    context.close()
+
+
 def _write_daily_and_weekly_model_project(tmp_path: Path) -> None:
     """Minimal 2-model project used to exercise the interaction between execution_time and
     multiple, differently-cadenced models' recorded prod frontiers. A daily and a weekly model
