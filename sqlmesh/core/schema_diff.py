@@ -454,7 +454,18 @@ class SchemaDiffer(PydanticModel):
             if len(current_params) != len(new_params):
                 return False
 
-            return all(new >= current for current, new in zip(current_params, new_params))
+if not all(new >= current for current, new in zip(current_params, new_params)):
+                return False
+
+            if len(current_params) == 2:
+                # For DECIMAL(precision, scale)-style types, increasing the scale
+                # faster than the precision shrinks the integer digits
+                # (precision - scale), so existing values may no longer fit.
+                current_precision, current_scale = current_params
+                new_precision, new_scale = new_params
+                return (new_precision - new_scale) >= (current_precision - current_scale)
+
+            return True
         return False
 
     def get_type_parameters(self, type: exp.DataType) -> t.List[t.Union[int, float]]:
