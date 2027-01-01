@@ -1941,8 +1941,14 @@ class GenericContext(BaseContext, t.Generic[C]):
                 # already runs with no caps.
                 default_end = execution_time_ts
                 execution_time_dt = to_datetime(execution_time_ts)
+                # In a development plan, unmodified models share prod's snapshot and physical table,
+                # so their caps stay at the prod frontier. Otherwise the plan would write to prod.
                 max_interval_end_per_model = {
-                    model_fqn: max(interval_end, execution_time_dt)
+                    model_fqn: (
+                        interval_end
+                        if is_dev and model_fqn not in modified_model_names
+                        else max(interval_end, execution_time_dt)
+                    )
                     for model_fqn, interval_end in max_interval_end_per_model.items()
                 }
 
