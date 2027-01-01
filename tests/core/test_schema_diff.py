@@ -2420,3 +2420,28 @@ def test_drop_operation_missing_column_error():
         str(error_message.value)
         == "Cannot drop column 'missing_column' from table 'test_table' - column not found. This may indicate a mismatch between the expected and actual table schemas."
     )
+
+
+def test_decimal_scale_increase_must_preserve_integer_digits():
+    differ = SchemaDiffer()
+
+    # DECIMAL(10, 2) holds 8 integer digits; DECIMAL(10, 5) and DECIMAL(12, 5)
+    # hold fewer, so these are not safe precision increases and must DROP/ADD.
+    for new_type in ("DECIMAL(10, 5)", "DECIMAL(12, 5)"):
+        operations = differ.compare_columns(
+            exp.to_table("apply_to_table"),
+            {"amount": exp.DataType.build("DECIMAL(10, 2)")},
+            {"amount": exp.DataType.build(new_type)},
+        )
+        assert [type(op) for op in operations] == [
+            TableAlterDropColumnOperation,
+            TableAlterAddColumnOperation,
+        ]
+
+    # DECIMAL(13, 5) preserves the 8 integer digits, so it can ALTER in place.
+    operations = differ.compare_columns(
+        exp.to_table("apply_to_table"),
+        {"amount": exp.DataType.build("DECIMAL(10, 2)")},
+        {"amount": exp.DataType.build("DECIMAL(13, 5)")},
+    )
+    assert [type(op) for op in operations] == [TableAlterChangeColumnTypeOperation]
