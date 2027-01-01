@@ -573,6 +573,40 @@ def test_catalog_scoped_transaction_discards_connection_after_failed_rollback(
     connection_factory.assert_called_with(target_catalog=previous_catalog)
 
 
+@pytest.mark.parametrize("selected_catalog", [None, "other_catalog"])
+def test_transaction_without_catalog_preserves_warehouse_after_failed_rollback(
+    mocker: MockerFixture, selected_catalog: t.Optional[str]
+):
+    first_connection = mocker.Mock()
+    second_connection = mocker.Mock()
+    connections = iter([first_connection, second_connection])
+    connection_factory = mocker.Mock(side_effect=lambda target_catalog: next(connections))
+    adapter = FabricEngineAdapter(connection_factory, default_catalog="default_catalog")
+    adapter.set_current_catalog(selected_catalog)
+    first_cursor = first_connection.cursor.return_value
+    del first_cursor.commit
+    del first_cursor.rollback
+    first_connection.rollback.side_effect = RuntimeError("rollback failed")
+
+    with pytest.raises(RuntimeError, match="abort transaction") as exc_info:
+        with adapter.transaction():
+            adapter.execute("INSERT INTO db.tbl VALUES (1)")
+            raise RuntimeError("abort transaction")
+
+    assert str(exc_info.value.__cause__) == "rollback failed"
+    first_cursor.execute.assert_called_once_with("INSERT INTO db.tbl VALUES (1)")
+    first_connection.rollback.assert_called_once_with()
+    first_connection.commit.assert_not_called()
+    first_connection.close.assert_called_once_with()
+    assert adapter._target_catalog == selected_catalog
+    assert adapter._connected_catalog is None
+    assert adapter._connection_pool.get() is second_connection
+    assert connection_factory.call_args_list == [
+        mocker.call(target_catalog=selected_catalog),
+        mocker.call(target_catalog=selected_catalog),
+    ]
+
+
 def test_catalog_scoped_transaction_leaves_outer_connection_open_on_nested_error(
     make_mocked_engine_adapter: t.Callable,
 ):
