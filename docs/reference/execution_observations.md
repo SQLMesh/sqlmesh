@@ -43,10 +43,17 @@ context = Context(paths=["examples/sushi"])
 
 A `Context` uses the `Console` that was current when the context was created.
 Unless an explicit `observer_scope()` is active, SQLMesh resolves
-`get_execution_observer()` once for each outer plan evaluation or scheduler run.
+`get_execution_observer()` once at each of these outer boundaries:
+
+- A plan evaluation.
+- Each attempt of `Context.run` (`sqlmesh run`).
+- A `Scheduler` run that no plan or run contains, once it starts executing
+  intervals. Earlier state reads are not observed, and a run with nothing due
+  never resolves it.
+- `Context.audit` (`sqlmesh audit`).
+
 Nested calls reuse that observer. If the getter raises an ordinary `Exception`,
-SQLMesh disables observation for that plan evaluation or scheduler run and
-continues native work.
+SQLMesh disables observation inside that boundary and continues native work.
 
 ## Observer scopes
 
@@ -105,15 +112,34 @@ observed operation and can be absent when work exits early or fails.
 
 | Kind | Action | Native facts |
 | --- | --- | --- |
+| `plan` | `evaluate` | `plan`; `previous_environment` once read, `None` for a new environment |
+| `run` | `execute` | `environment`, `native_run_id`; `completion_status` at finish if the attempt returns one |
 | `stage` | Plan-stage class name | `native_plan_id` |
-| `model` | `evaluate`, `audit_only` | `snapshot`, `interval`, `batch_index`, `execution_time`, `audit_only` |
-| `physical` | `create`, `materialize`, `schema_migration` | `snapshot`; `target` when known; `creating` for materialization; `existed` for schema migration when known |
+| `schedule` | `execute` | `environment_naming_info`, `audit_only`, `is_restatement`, `execution_time`; `errors`, `skipped_intervals` once the DAG returns |
+| `schedule` | `batch` | `merged_intervals` (what is due); `batched_intervals` (what will run) at finish |
+| `signal` | `check` | `snapshot`, `signal_name`, `signal_idx`, `check_intervals`; `ready_intervals` at finish if the check returns |
+| `model` | `evaluate`, `audit_only` | `snapshot`, `interval`, `batch_index`, `execution_time`, `audit_only`; `last_altered_ts` once the interval is recorded |
+| `snapshot` | `evaluate` | `snapshot` |
+| `physical` | `create`, `materialize`, `schema_migration` | `snapshot`; `target` when known; `creating` for materialization; `existed` for schema migration when known; `query` for materialization, described below |
 | `virtual` | `promote`, `demote` | `snapshot`; `target` when known; `source_table` for promotion when known |
-| `audit` | `audit` | `audit_name`; `audit_result` at finish if produced |
+| `audit` | `audit` | `audit_name`, `snapshot`, `definition_index`, `start`, `end`; `blocking` and `query` once known; `audit_result` at finish if produced |
 | `query` | `execute` | `engine` dialect string |
 
-[`Snapshot`](../concepts/architecture/snapshots.md) and `AuditResult` values are
-borrowed native objects. Consumers must
+`native_run_id` is the run ID that SQLMesh puts in its SQL correlation comments.
+`is_restatement` is true for the backfill of a plan that restates models, and is
+the value that signals receive. It stays false for auto restatements and for
+restatements passed directly to `Scheduler.run`.
+`check_intervals` and `ready_intervals` are merged ranges. The signal function
+receives individual intervals, so one range can cover several of them.
+`last_altered_ts` is the value that SQLMesh records with the interval. It is
+absent for `audit_only` and when evaluation or a blocking audit fails.
+`definition_index` is the zero-based position of the audit on the snapshot, which
+tells apart repeated uses of one audit. `start` and `end` are the values passed to
+the audit call and can be `None`. A skipped audit has no `blocking` or `query`.
+
+[`Snapshot`](../concepts/architecture/snapshots.md), `AuditResult`, plan,
+environment, interval, error, and SQL expression values are borrowed native
+objects. Consumers must
 treat these objects and other nested values as read-only and must not retain them
 beyond the matching `finish` callback. The mapping's read-only wrapper does not
 freeze nested objects. Facts are not a JSON event schema. SQLMesh does not
@@ -144,10 +170,59 @@ query hook. BigQuery session queries, BigQuery dataframe loads, and ClickHouse
 dataframe inserts may not produce query observations. These hooks do not provide
 a complete warehouse activity history or guarantee transaction success.
 
+State database reads and writes made inside a plan or run also produce `query`
+events when they go through an engine adapter.
+
 SQL logging retains its existing behavior, including VALUES redaction for
-non-query expressions. The callback receives no SQL text, adapter objects, or
-warehouse query IDs. The `start` callback runs before SQL logging. Consumers can
-use that ordering to associate existing log entries with the invocation.
+non-query expressions. The facts of `query` events contain no SQL text, adapter
+objects, or warehouse query IDs. The `error` argument is the original exception,
+and some drivers include the failed statement and its literal values in the
+message, so treat errors as potentially sensitive before logging or storing them.
+The `start` callback runs before SQL logging. Consumers can use that ordering to
+associate existing log entries with the invocation.
+
+### Plans, runs, and errors
+
+A plan evaluation reports `plan/evaluate`, which contains building the plan
+stages and every `stage` event. `Context.run` reports one `run/execute` for each
+attempt. SQLMesh checks for changes to the target environment before each
+scheduled node. When a check finds one, that attempt finishes with
+`CircuitBreakerError` and any next attempt is a new event with the same
+`native_run_id`. A run with nothing due has no `schedule` events.
+
+The `error` argument of a `finish` callback is the exception that left the
+observed work. Failed models do not raise out of the scheduler, so a run with
+failed models finishes with `error=None` and a failure `completion_status`,
+unless later work such as an `after_all` statement raises. The `errors` and
+`skipped_intervals` facts of `schedule/execute` report them in both cases.
+
+The usual nesting, outermost first, is:
+
+- `plan/evaluate` or `run/execute`
+- `stage`, for a plan
+- `schedule/execute`, which contains `schedule/batch` (and its `signal/check`
+  events) followed by the `model` events
+- `snapshot/evaluate` and `audit`, inside `model/evaluate`
+- `physical/materialize`, inside `snapshot/evaluate`
+
+`snapshot/evaluate` covers only the evaluation. It excludes audits, WAP
+publication, and recording the interval, so it can succeed while its
+`model/evaluate` fails.
+
+### SQL expressions
+
+The facts of `query` events contain no SQL text. `materialize` and `audit` events
+carry the model's or audit's SQL expression as a SQLGlot object. It can contain
+literal values, so consumers decide whether to store it.
+
+The `materialize` `query` is the SQL expression that SQLMesh hands to the
+materialization strategy, not the final statement that the engine receives. The
+strategy can skip the write, for example for a view that already exists, so its
+presence does not prove that it ran. If a Python model yields several
+expressions, only the first one handed to the strategy is reported. It is absent
+for DataFrames and seeds. SQLMesh can adjust identifier quoting on the expression
+in place, so copy or render what you need inside the callback. The audit `query`
+is the rendered audit query without the surrounding `COUNT(*)`.
 
 ## Worker context
 

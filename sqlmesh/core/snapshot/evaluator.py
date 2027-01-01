@@ -153,6 +153,7 @@ class SnapshotEvaluator:
         self.selected_gateway = selected_gateway
         self.ddl_concurrent_tasks = ddl_concurrent_tasks
 
+    @observe_snapshot("snapshot", "evaluate")
     def evaluate(
         self,
         snapshot: Snapshot,
@@ -640,7 +641,7 @@ class SnapshotEvaluator:
                 # when run on only a subset of data, so we switch all audits to non blocking and the user can decide if they still want to proceed
                 force_non_blocking = True
 
-        for audit, audit_args in audits_with_args:
+        for definition_index, (audit, audit_args) in enumerate(audits_with_args):
             if force_non_blocking:
                 # remove any blocking indicator on the model itself
                 audit_args.pop("blocking", None)
@@ -650,7 +651,15 @@ class SnapshotEvaluator:
             # Observe before calling _audit: query exceptions need a terminal
             # event even when no AuditResult exists. Preserve completed audits
             # before later aggregate handling or WAP publication can fail.
-            with action("audit", "audit", audit_name=audit.name) as observation:
+            with action(
+                "audit",
+                "audit",
+                audit_name=audit.name,
+                snapshot=snapshot,
+                definition_index=definition_index,
+                start=start,
+                end=end,
+            ) as observation:
                 audit_result = self._audit(
                     audit=audit,
                     audit_args=audit_args,
@@ -666,7 +675,23 @@ class SnapshotEvaluator:
                     observation["audit_result"] = audit_result
             results.append(audit_result)
 
-        if wap_id is not None:
+        if wap_id is not None and any(result.blocking and result.count for result in results):
+            logger.info(
+                "Discarding evaluation results for snapshot %s, WAP ID '%s' because a blocking audit failed",
+                snapshot.snapshot_id,
+                wap_id,
+            )
+            try:
+                self.wap_discard_snapshot(snapshot, wap_id, deployability_index)
+            except Exception:
+                # Don't let a cleanup failure mask the blocking audit failure the scheduler raises next.
+                logger.warning(
+                    "Failed to discard WAP ID '%s' for snapshot %s",
+                    wap_id,
+                    snapshot.snapshot_id,
+                    exc_info=True,
+                )
+        elif wap_id is not None:
             logger.info(
                 "Publishing evaluation results for snapshot %s, WAP ID '%s'",
                 snapshot.snapshot_id,
@@ -981,6 +1006,17 @@ class SnapshotEvaluator:
         adapter = self.get_adapter(snapshot.model_gateway)
         adapter.wap_publish(table_name, wap_id)
 
+    def wap_discard_snapshot(
+        self,
+        snapshot: Snapshot,
+        wap_id: str,
+        deployability_index: t.Optional[DeployabilityIndex],
+    ) -> None:
+        deployability_index = deployability_index or DeployabilityIndex.all_deployable()
+        table_name = snapshot.table_name(is_deployable=deployability_index.is_deployable(snapshot))
+        adapter = self.get_adapter(snapshot.model_gateway)
+        adapter.wap_discard(table_name, wap_id)
+
     def _render_and_insert_snapshot(
         self,
         start: TimeLike,
@@ -1037,6 +1073,8 @@ class SnapshotEvaluator:
                     time_like_to_str(end),
                     target_table_name,
                 )
+                if isinstance(query_or_df, exp.Expr):
+                    update_execution(query=query_or_df)
                 evaluation_strategy.insert(
                     table_name=target_table_name,
                     query_or_df=query_or_df,
@@ -1440,6 +1478,7 @@ class SnapshotEvaluator:
         # Model's "blocking" argument takes precedence over the audit's default setting
         blocking = audit_args.pop("blocking", None)
         blocking = blocking == exp.true() if blocking else audit.blocking
+        update_execution(blocking=blocking)
 
         adapter = self.get_adapter(snapshot.model_gateway)
 
@@ -1461,6 +1500,7 @@ class SnapshotEvaluator:
             query = audit.render_audit_query(**kwargs)
         else:
             raise SQLMeshError("Expected model or standalone audit. {snapshot}: {audit}")
+        update_execution(query=query)
 
         count, *_ = adapter.fetchone(
             select("COUNT(*)").from_(query.subquery("audit")),

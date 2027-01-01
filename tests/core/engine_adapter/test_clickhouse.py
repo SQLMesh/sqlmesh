@@ -4,7 +4,7 @@ from sqlmesh.core.model.definition import load_sql_based_model
 from sqlmesh.core.model.kind import ModelKindName
 from sqlmesh.core.engine_adapter.shared import EngineRunMode, DataObject
 from tests.core.engine_adapter import to_sql_calls
-from sqlmesh.core.dialect import parse
+from sqlmesh.core.dialect import make_drop_exp, parse
 from sqlglot import exp, parse_one
 import typing as t
 from datetime import datetime
@@ -753,6 +753,7 @@ WITH "source" AS (
 ), "joined" AS (
   SELECT
     "source"."_exists" AS "_exists",
+    "latest"."_exists" AS "t__exists",
     "latest"."id" AS "t_id",
     "latest"."name" AS "t_name",
     "latest"."price" AS "t_price",
@@ -774,6 +775,7 @@ WITH "source" AS (
   UNION ALL
   SELECT
     "source"."_exists" AS "_exists",
+    "latest"."_exists" AS "t__exists",
     "latest"."id" AS "t_id",
     "latest"."name" AS "t_name",
     "latest"."price" AS "t_price",
@@ -796,10 +798,26 @@ WITH "source" AS (
     "latest"."_exists" IS NULL
 ), "updated_rows" AS (
   SELECT
-    COALESCE("joined"."t_id", "joined"."id") AS "id",
-    COALESCE("joined"."t_name", "joined"."name") AS "name",
-    COALESCE("joined"."t_price", "joined"."price") AS "price",
-    COALESCE("joined"."t_test_UPDATED_at", "joined"."test_UPDATED_at") AS "test_UPDATED_at",
+    CASE
+      WHEN NOT "joined"."t__exists" IS NULL
+      THEN "joined"."t_id"
+      ELSE "joined"."id"
+    END AS "id",
+    CASE
+      WHEN NOT "joined"."t__exists" IS NULL
+      THEN "joined"."t_name"
+      ELSE "joined"."name"
+    END AS "name",
+    CASE
+      WHEN NOT "joined"."t__exists" IS NULL
+      THEN "joined"."t_price"
+      ELSE "joined"."price"
+    END AS "price",
+    CASE
+      WHEN NOT "joined"."t__exists" IS NULL
+      THEN "joined"."t_test_UPDATED_at"
+      ELSE "joined"."test_UPDATED_at"
+    END AS "test_UPDATED_at",
     CASE
       WHEN "t_test_valid_from" IS NULL AND NOT "latest_deleted"."_exists" IS NULL
       THEN CASE
@@ -953,6 +971,7 @@ WITH "source" AS (
 ), "joined" AS (
   SELECT
     "source"."_exists" AS "_exists",
+    "latest"."_exists" AS "t__exists",
     "latest"."id" AS "t_id",
     "latest"."name" AS "t_name",
     "latest"."price" AS "t_price",
@@ -967,6 +986,7 @@ WITH "source" AS (
   UNION ALL
   SELECT
     "source"."_exists" AS "_exists",
+    "latest"."_exists" AS "t__exists",
     "latest"."id" AS "t_id",
     "latest"."name" AS "t_name",
     "latest"."price" AS "t_price",
@@ -982,9 +1002,21 @@ WITH "source" AS (
     "latest"."_exists" IS NULL
 ), "updated_rows" AS (
   SELECT
-    COALESCE("joined"."t_id", "joined"."id") AS "id",
-    COALESCE("joined"."t_name", "joined"."name") AS "name",
-    COALESCE("joined"."t_price", "joined"."price") AS "price",
+    CASE
+      WHEN NOT "joined"."t__exists" IS NULL
+      THEN "joined"."t_id"
+      ELSE "joined"."id"
+    END AS "id",
+    CASE
+      WHEN NOT "joined"."t__exists" IS NULL
+      THEN "joined"."t_name"
+      ELSE "joined"."name"
+    END AS "name",
+    CASE
+      WHEN NOT "joined"."t__exists" IS NULL
+      THEN "joined"."t_price"
+      ELSE "joined"."price"
+    END AS "price",
     COALESCE("t_test_VALID_from", CAST('2020-01-01 00:00:00' AS Nullable(DateTime64(6)))) AS "test_VALID_from",
     CASE
       WHEN "joined"."_exists" IS NULL
@@ -1666,7 +1698,7 @@ def test_virtual_catalog_stripped_in_alter_table(make_mocked_engine_adapter: t.C
     alter_expr = exp.Alter(
         this=exp.to_table("__ch_gw__.mydb.my_table"),
         kind="TABLE",
-        actions=[exp.Drop(this=exp.to_column("col_a"), kind="COLUMN")],
+        actions=[make_drop_exp(exp.to_column("col_a"), kind="COLUMN")],
     )
     adapter.alter_table([alter_expr])
 

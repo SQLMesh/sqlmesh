@@ -18,6 +18,8 @@ pip install "sqlmesh[redshift]"
 | `database`              | The name of the database instance to connect to                                                             | string |    N     |
 | `host`                  | The hostname of the Amazon Redshift cluster                                                                 | string |    N     |
 | `port`                  | The port number of the Amazon Redshift cluster                                                              |  int   |    N     |
+| `source_address`        | The source IP address that initiates the connection to the Amazon Redshift cluster                          | string |    N     |
+| `unix_sock`             | The path to a Unix socket file to connect through instead of a TCP host and port                            | string |    N     |
 | `ssl`                   | Is SSL enabled. SSL must be enabled when authenticating using IAM (Default: `True`)                         |  bool  |    N     |
 | `sslmode`               | The security of the connection to the Amazon Redshift cluster. `verify-ca` and `verify-full` are supported. | string |    N     |
 | `timeout`               | The number of seconds before the connection to the server will timeout.                                     |  int   |    N     |

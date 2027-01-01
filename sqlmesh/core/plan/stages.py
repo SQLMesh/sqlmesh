@@ -3,6 +3,7 @@ import typing as t
 from dataclasses import dataclass
 from sqlmesh.core import constants as c
 from sqlmesh.core.environment import EnvironmentStatements, EnvironmentNamingInfo, Environment
+from sqlmesh.core.execution_observation import update_execution
 from sqlmesh.core.plan.common import should_force_rebuild
 from sqlmesh.core.plan.definition import EvaluatablePlan
 from sqlmesh.core.state_sync import StateReader
@@ -92,9 +93,13 @@ class AuditOnlyRunStage:
 
     Args:
         snapshots: Snapshots to run audits for.
+        all_snapshots: All snapshots in the plan by name.
+        deployability_index: Deployability index for this stage.
     """
 
     snapshots: t.List[Snapshot]
+    all_snapshots: t.Dict[str, Snapshot]
+    deployability_index: DeployabilityIndex
 
 
 @dataclass
@@ -256,6 +261,7 @@ class PlanStagesBuilder:
             s.snapshot_id for s in snapshots.values() if plan.is_selected_for_backfill(s.name)
         }
         existing_environment = self.state_reader.get_environment(plan.environment.name)
+        update_execution(previous_environment=existing_environment)
 
         self._adjust_intervals(snapshots_by_name, plan, existing_environment)
 
@@ -344,9 +350,15 @@ class PlanStagesBuilder:
                 )
             )
 
-        audit_only_snapshots = self._get_audit_only_snapshots(new_snapshots)
+        audit_only_snapshots = self._get_audit_only_snapshots(new_snapshots, deployability_index)
         if audit_only_snapshots:
-            stages.append(AuditOnlyRunStage(snapshots=list(audit_only_snapshots.values())))
+            stages.append(
+                AuditOnlyRunStage(
+                    snapshots=list(audit_only_snapshots.values()),
+                    all_snapshots=snapshots_by_name,
+                    deployability_index=deployability_index,
+                )
+            )
 
         if missing_intervals_before_promote:
             stages.append(
@@ -604,7 +616,9 @@ class PlanStagesBuilder:
         )
 
     def _get_audit_only_snapshots(
-        self, new_snapshots: t.Dict[SnapshotId, Snapshot]
+        self,
+        new_snapshots: t.Dict[SnapshotId, Snapshot],
+        deployability_index: DeployabilityIndex,
     ) -> t.Dict[SnapshotId, Snapshot]:
         metadata_snapshots = []
         for snapshot in new_snapshots.values():
@@ -613,6 +627,10 @@ class PlanStagesBuilder:
                 or not snapshot.is_model
                 or not snapshot.evaluatable
                 or not snapshot.previous_version
+                or (
+                    not deployability_index.is_representative(snapshot)
+                    and not snapshot.dev_intervals
+                )
             ):
                 continue
 

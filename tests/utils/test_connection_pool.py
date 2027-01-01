@@ -348,3 +348,27 @@ def test_connection_pool_failed_commit_or_rollback_ends_transaction(
 
     # a later transaction must start with a BEGIN, not be taken for part of the failed one
     assert not pool.is_transaction_active
+
+
+@pytest.mark.parametrize(
+    "pool_class",
+    [SingletonConnectionPool, ThreadLocalConnectionPool, ThreadLocalSharedConnectionPool],
+)
+def test_connection_pool_failed_cursor_init_not_cached(mocker: MockerFixture, pool_class):
+    cursor_1 = mocker.Mock()
+    cursor_2 = mocker.Mock()
+    connection_mock = mocker.Mock()
+    connection_mock.cursor.side_effect = [cursor_1, cursor_2]
+    cursor_init = mocker.Mock(side_effect=[RuntimeError("init failed"), None])
+
+    pool = pool_class(mocker.Mock(return_value=connection_mock), cursor_init=cursor_init)
+
+    with pytest.raises(RuntimeError, match="init failed"):
+        pool.get_cursor()
+    cursor_1.close.assert_called_once()
+
+    assert pool.get_cursor() is cursor_2
+    assert pool.get_cursor() is cursor_2
+    assert connection_mock.cursor.call_count == 2
+    assert cursor_init.call_count == 2
+    assert cursor_2.close.call_count == 0

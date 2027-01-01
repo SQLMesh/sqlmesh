@@ -12,6 +12,7 @@ from pydantic import Field
 from sqlglot import exp
 from sqlglot.helper import seq_get
 from sqlglot.optimizer.qualify_columns import quote_identifiers
+from sqlglot.optimizer.scope import find_all_in_scope
 from sqlglot.optimizer.simplify import gen
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.schema import MappingSchema, nested_set
@@ -24,6 +25,7 @@ from sqlmesh.core.node import IntervalUnit
 from sqlmesh.core.macros import MacroRegistry, macro
 from sqlmesh.core.model.common import (
     ParsableSql,
+    gen_for_jinja_extraction,
     make_python_env,
     parse_dependencies,
     parse_strings_with_macro_refs,
@@ -835,7 +837,10 @@ class _Model(ModelMeta, frozen=True):
             # Transpile the time column format into the generic dialect
             formatted_time = format_time(
                 self.time_column.format,
-                d.Dialect.get_or_raise(self.dialect).TIME_MAPPING,
+                {
+                    token: value.removesuffix("strict")
+                    for token, value in d.Dialect.get_or_raise(self.dialect).TIME_MAPPING.items()
+                },
             )
             assert formatted_time is not None
             self.time_column.format = formatted_time
@@ -2583,6 +2588,12 @@ def _create_model(
     use_original_sql: bool = False,
     **kwargs: t.Any,
 ) -> Model:
+    """Creates a model of the given class, applying the project's model defaults.
+
+    Defaults that don't apply to the model class are dropped. External models, for example, don't
+    inherit the default gateway or the default pre-statements, post-statements and on-virtual-update
+    statements.
+    """
     validate_extra_and_required_fields(
         klass,
         {"name", *kwargs} - {"grain", "table_properties"},
@@ -2614,6 +2625,10 @@ def _create_model(
         # external_models.yaml, so it must remain explicit rather than inheriting the
         # gateway used to execute managed models in the project.
         defaults.pop("gateway", None)
+        # External models are symbolic, so their statements are never executed. They are also
+        # built without the project's macros, so default statements could not be rendered.
+        for statement_field in ("pre_statements", "post_statements", "on_virtual_update"):
+            defaults.pop(statement_field, None)
     if not issubclass(klass, SqlModel):
         defaults.pop("optimize_query", None)
 
@@ -2660,7 +2675,7 @@ def _create_model(
         statements.append(kwargs["kind"].merge_filter)
 
     jinja_macro_references, referenced_variables = extract_macro_references_and_variables(
-        *(gen(e if isinstance(e, exp.Expr) else e[0]) for e in statements)
+        *(gen_for_jinja_extraction(e if isinstance(e, exp.Expr) else e[0]) for e in statements)
     )
 
     if jinja_macros:
@@ -2897,8 +2912,10 @@ def _list_of_calls_to_exp(value: t.List[t.Tuple[str, t.Dict[str, t.Any]]]) -> ex
 
 def _has_ordinal_references(query: exp.Query) -> bool:
     order = query.args.get("order")
+    # ORDER BY ALL sorts by every projection from left to right, so it depends on positions too.
     if order and any(
-        isinstance(ob.this, exp.Literal) and ob.this.is_number for ob in order.expressions
+        (isinstance(ob.this, exp.Literal) and ob.this.is_number) or ob.this == exp.var("ALL")
+        for ob in order.expressions
     ):
         return True
     group = query.args.get("group")
@@ -2947,13 +2964,33 @@ def _added_projection_preserves_cardinality(projection: exp.Expr) -> bool:
     )
 
 
+def _has_aggregate(projections: t.List[exp.Expr]) -> bool:
+    """Return whether any projection aggregates the rows of its own SELECT.
+
+    Aggregates in nested subqueries and those used as window functions don't change how many rows
+    the SELECT returns.
+    """
+    for projection in projections:
+        for aggregate in find_all_in_scope(projection, exp.AggFunc):
+            node: exp.Expr = aggregate
+            while isinstance(
+                node.parent, (exp.Filter, exp.IgnoreNulls, exp.RespectNulls, exp.WithinGroup)
+            ):
+                node = node.parent
+            if not (isinstance(node.parent, exp.Window) and node.arg_key == "this"):
+                return True
+
+    return False
+
+
 def _projections_only_safely_added(previous_query: exp.Select, this_query: exp.Select) -> bool:
     """Return whether a SELECT's projections differ only through safe additions.
 
     Every previous projection must occur unchanged and in the same order in the current list.
-    Unmatched current projections are additions, subject to the UDTF cardinality check. Additions
-    before an existing projection are unsafe when the query uses ordinal GROUP BY or ORDER BY
-    references because they can change which output those ordinals address.
+    Unmatched current projections are additions, subject to the UDTF cardinality check. The first
+    aggregate in a query without GROUP BY is unsafe because it collapses the result to one row.
+    Additions before an existing projection are unsafe when the query uses ordinal GROUP BY or
+    ORDER BY references because they can change which output those ordinals address.
     """
     previous_projections = previous_query.expressions
     this_projections = this_query.expressions
@@ -2983,6 +3020,13 @@ def _projections_only_safely_added(previous_query: exp.Select, this_query: exp.S
     for index in range(this_index, len(this_projections)):
         if not _added_projection_preserves_cardinality(this_projections[index]):
             return False
+
+    if (
+        not this_query.args.get("group")
+        and _has_aggregate(this_projections)
+        and not _has_aggregate(previous_projections)
+    ):
+        return False
 
     # Be conservative about every addition placed before an existing projection when ordinals are
     # present. Determining whether a particular ordinal was shifted would couple this comparison

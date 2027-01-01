@@ -12,6 +12,7 @@ from sqlmesh.core.execution_observation import (
     action,
     console_observer_scope,
     execution_context_factory,
+    update_execution,
 )
 from sqlmesh.core.environment import EnvironmentNamingInfo, execute_environment_statements
 from sqlmesh.core.macros import RuntimeStage
@@ -256,9 +257,11 @@ class Scheduler:
             **kwargs,
         )
 
+        last_altered_ts = now_timestamp()
         self.state_sync.add_interval(
-            snapshot, start, end, is_dev=not is_deployable, last_altered_ts=now_timestamp()
+            snapshot, start, end, is_dev=not is_deployable, last_altered_ts=last_altered_ts
         )
+        update_execution(last_altered_ts=last_altered_ts)
         return audit_results
 
     def run(
@@ -314,6 +317,10 @@ class Scheduler:
         # by _run_or_audit as "missing intervals" to reuse the rest of it's logic
         remove_intervals = {}
         for snapshot in self.snapshots.values():
+            if not snapshot.evaluatable or (
+                selected_snapshots is not None and snapshot.name not in selected_snapshots
+            ):
+                continue
             removal_intervals = snapshot.get_removal_interval(
                 start, end, execution_time, is_preview=True
             )
@@ -459,9 +466,18 @@ class Scheduler:
         Returns:
             A tuple of errors and skipped intervals.
         """
-        with console_observer_scope(self.console):
-            execution_time = execution_time or now_timestamp()
-
+        execution_time = execution_time or now_timestamp()
+        with (
+            console_observer_scope(self.console),
+            action(
+                "schedule",
+                "execute",
+                environment_naming_info=environment_naming_info,
+                audit_only=audit_only,
+                is_restatement=is_restatement,
+                execution_time=execution_time,
+            ),
+        ):
             selected_snapshots = [self.snapshots[sid] for sid in (selected_snapshot_ids or set())]
             if not selected_snapshots:
                 selected_snapshots = list(merged_intervals)
@@ -474,13 +490,15 @@ class Scheduler:
             selected_snapshot_ids_set = {s.snapshot_id for s in selected_snapshots}
             snapshot_dag = full_dag.subdag(*selected_snapshot_ids_set)
 
-            batched_intervals = self.batch_intervals(
-                merged_intervals,
-                deployability_index,
-                environment_naming_info,
-                dag=snapshot_dag,
-                is_restatement=is_restatement,
-            )
+            with action("schedule", "batch", merged_intervals=merged_intervals):
+                batched_intervals = self.batch_intervals(
+                    merged_intervals,
+                    deployability_index,
+                    environment_naming_info,
+                    dag=snapshot_dag,
+                    is_restatement=is_restatement,
+                )
+                update_execution(batched_intervals=batched_intervals)
             self.console.start_evaluation_progress(
                 batched_intervals,
                 environment_naming_info,
@@ -505,19 +523,22 @@ class Scheduler:
                     selected_models=selected_models,
                 )
 
-            # We only need to create physical tables if the snapshot is not representative or if it
-            # needs backfill
-            snapshots_to_create_candidates = [
-                s
-                for s in selected_snapshots
-                if not deployability_index.is_representative(s) or s in batched_intervals
-            ]
-            snapshots_to_create = {
-                s.snapshot_id
-                for s in self.snapshot_evaluator.get_snapshots_to_create(
-                    snapshots_to_create_candidates, deployability_index
-                )
-            }
+            if audit_only:
+                snapshots_to_create: t.Set[SnapshotId] = set()
+            else:
+                # We only need to create physical tables if the snapshot is not representative or if it
+                # needs backfill
+                snapshots_to_create_candidates = [
+                    s
+                    for s in selected_snapshots
+                    if not deployability_index.is_representative(s) or s in batched_intervals
+                ]
+                snapshots_to_create = {
+                    s.snapshot_id
+                    for s in self.snapshot_evaluator.get_snapshots_to_create(
+                        snapshots_to_create_candidates, deployability_index
+                    )
+                }
 
             dag = self._dag(
                 batched_intervals,
@@ -549,7 +570,11 @@ class Scheduler:
                 snapshot = self.snapshots_by_name[node.snapshot_name]
 
                 if isinstance(node, EvaluateNode):
-                    self.console.start_snapshot_evaluation_progress(snapshot)
+                    self.console.start_snapshot_evaluation_progress(snapshot, audit_only=audit_only)
+                    if not audit_only:
+                        self.console.start_snapshot_evaluation_batch(
+                            snapshot, node.interval, node.batch_index
+                        )
                     execution_start_ts = now_timestamp()
                     evaluation_duration_ms: t.Optional[int] = None
                     start, end = node.interval
@@ -560,11 +585,19 @@ class Scheduler:
                         assert deployability_index  # mypy
 
                         if audit_only:
+                            audit_snapshots = {
+                                snapshot.name: snapshot,
+                                **{
+                                    self.snapshots[p_id].name: self.snapshots[p_id]
+                                    for p_id in snapshot.parents
+                                    if p_id in self.snapshots
+                                },
+                            }
                             audit_results = self._audit_snapshot(
                                 snapshot=snapshot,
                                 environment_naming_info=environment_naming_info,
                                 deployability_index=deployability_index,
-                                snapshots=self.snapshots_by_name,
+                                snapshots=audit_snapshots,
                                 start=start,
                                 end=end,
                                 execution_time=execution_time,
@@ -609,6 +642,7 @@ class Scheduler:
                             evaluation_duration_ms,
                             num_audits - num_audits_failed,
                             num_audits_failed,
+                            audit_only=audit_only,
                             execution_stats=execution_stats,
                             auto_restatement_triggers=auto_restatement_triggers.get(
                                 snapshot.snapshot_id
@@ -632,6 +666,7 @@ class Scheduler:
                         raise_on_error=False,
                         context_factory=execution_context_factory(),
                     )
+                    update_execution(errors=errors, skipped_intervals=skipped_intervals)
                     self.console.stop_evaluation_progress(success=not errors)
 
                     skipped_snapshots = {
@@ -859,8 +894,9 @@ class Scheduler:
         execution_time = execution_time or now_timestamp()
 
         self.state_sync.refresh_snapshot_intervals(self.snapshots.values())
-        for s_id, interval in (remove_intervals or {}).items():
-            self.snapshots[s_id].remove_interval(interval)
+        if not audit_only:
+            for s_id, interval in (remove_intervals or {}).items():
+                self.snapshots[s_id].remove_interval(interval)
 
         all_auto_restatement_triggers: t.Dict[SnapshotId, t.List[SnapshotId]] = {}
         if auto_restatement_enabled:
@@ -1013,32 +1049,42 @@ class Scheduler:
             # Capture intervals before signal check for display
             intervals_to_check = merge_intervals(intervals)
 
-            signal_start_ts = time.perf_counter()
+            with action(
+                "signal",
+                "check",
+                snapshot=snapshot,
+                signal_name=signal_name,
+                signal_idx=signal_idx,
+                check_intervals=intervals_to_check,
+            ):
+                signal_start_ts = time.perf_counter()
 
-            try:
-                intervals = check_ready_intervals(
-                    signals.prepared_python_env[signal_name],
-                    intervals,
-                    context,
-                    python_env=signals.python_env,
-                    dialect=snapshot.model.dialect,
-                    path=snapshot.model._path,
-                    snapshot=snapshot,
-                    kwargs=kwargs,
-                )
-            except SQLMeshError as e:
-                raise SignalEvalError(
-                    f"{e} '{signal_name}' for '{snapshot.model.name}' at {snapshot.model._path}"
-                )
+                try:
+                    intervals = check_ready_intervals(
+                        signals.prepared_python_env[signal_name],
+                        intervals,
+                        context,
+                        python_env=signals.python_env,
+                        dialect=snapshot.model.dialect,
+                        path=snapshot.model._path,
+                        snapshot=snapshot,
+                        kwargs=kwargs,
+                    )
+                except SQLMeshError as e:
+                    raise SignalEvalError(
+                        f"{e} '{signal_name}' for '{snapshot.model.name}' at {snapshot.model._path}"
+                    )
 
-            duration = time.perf_counter() - signal_start_ts
+                duration = time.perf_counter() - signal_start_ts
+                ready_intervals = merge_intervals(intervals)
+                update_execution(ready_intervals=ready_intervals)
 
             self.console.update_signal_progress(
                 snapshot=snapshot,
                 signal_name=signal_name,
                 signal_idx=signal_idx,
                 total_signals=len(signals.signals_to_kwargs),
-                ready_intervals=merge_intervals(intervals),
+                ready_intervals=ready_intervals,
                 check_intervals=intervals_to_check,
                 duration=duration,
             )
