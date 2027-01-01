@@ -333,12 +333,25 @@ class ModelTest(unittest.TestCase):
                 return tuple((k, _to_hashable(v)) for k, v in x.items())
             return str(x) if isinstance(x, DATETIME_TYPES) or not isinstance(x, t.Hashable) else x
 
+        def _to_sortable(x: t.Any) -> t.Any:
+            # Nested nulls can't be compared to other values, so they're explicitly sorted last
+            return tuple((v is None, _to_sortable(v)) for v in x) if isinstance(x, tuple) else x
+
         actual = actual.apply(lambda col: col.map(_to_hashable))
         expected = expected.apply(lambda col: col.map(_to_hashable))
 
         if sort:
-            actual = actual.sort_values(by=actual.columns.to_list()).reset_index(drop=True)
-            expected = expected.sort_values(by=expected.columns.to_list()).reset_index(drop=True)
+            if set(actual.columns) == set(expected.columns):
+                # The sort keys must be in the same order, otherwise the rows may be sorted differently
+                expected = expected[actual.columns]
+
+            def _sort(df: pd.DataFrame) -> pd.DataFrame:
+                return df.sort_values(
+                    by=df.columns.to_list(), key=lambda col: col.map(_to_sortable)
+                ).reset_index(drop=True)
+
+            actual = _sort(actual)
+            expected = _sort(expected)
 
         try:
             pd.testing.assert_frame_equal(
@@ -742,7 +755,6 @@ class SqlModelTest(ModelTest):
 
                 cte_query = ctes[cte_name].this
 
-                sort = cte_query.args.get("order") is None
                 partial = values.get("partial")
 
                 cte_query = exp.select(*_projection_identifiers(cte_query)).from_(cte_name)
@@ -757,7 +769,9 @@ class SqlModelTest(ModelTest):
                 actual = self._execute(sql)
                 expected = self._create_df(values, columns=cte_query.named_selects, partial=partial)
 
-                self.assert_equal(expected, actual, sort=sort, partial=partial)
+                # The CTE is selected from without an ORDER BY, so even if it has one itself, the order
+                # of the returned rows is not guaranteed
+                self.assert_equal(expected, actual, sort=True, partial=partial)
 
     def runTest(self) -> None:
         with self._concurrent_render_context():

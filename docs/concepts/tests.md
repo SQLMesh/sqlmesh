@@ -112,6 +112,8 @@ test_example_full_model:
         num_orders: 2
 ```
 
+The rows of a CTE can be listed in any order, even if the CTE has an `ORDER BY` clause, because SQL doesn't guarantee that selecting from it preserves that order. The rows of the model's query must be listed in the order they're returned if the query has an `ORDER BY` clause.
+
 ## Supported data formats
 
 SQLMesh currently supports the following ways to define input and output data in unit tests:

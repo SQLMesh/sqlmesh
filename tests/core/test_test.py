@@ -3636,6 +3636,127 @@ test_default_vars:
     _check_successful_or_raise(test_default_vars.run())
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_ordered_cte_row_order(sushi_context: Context, wrapped: bool) -> None:
+    wrapper_cte = ", wrapper AS (SELECT id, value FROM source)" if wrapped else ""
+    final_cte = "wrapper" if wrapped else "source"
+    model = sushi_context.upsert_model(
+        _create_model(
+            f"""
+            WITH source AS (
+              SELECT id, value FROM raw ORDER BY id
+            ){wrapper_cte}
+            SELECT id, value FROM {final_cte} ORDER BY id
+            """,
+            default_catalog="memory",
+        )
+    )
+
+    def _run_test(cte_rows: str, query_rows: str) -> t.Optional[TestResult]:
+        return _create_test(
+            body=load_yaml(
+                f"""
+test_foo:
+  model: sushi.foo
+  inputs:
+    raw:
+      - {{id: 2, value: b}}
+      - {{id: 3, value: c}}
+      - {{id: 1, value: a}}
+  outputs:
+    ctes:
+      source: [{cte_rows}]
+    query: [{query_rows}]
+                """
+            ),
+            test_name="test_foo",
+            model=model,
+            context=sushi_context,
+        ).run()
+
+    sorted_rows = "{id: 1, value: a}, {id: 2, value: b}, {id: 3, value: c}"
+    unsorted_rows = "{id: 3, value: c}, {id: 1, value: a}, {id: 2, value: b}"
+
+    # Selecting from a CTE doesn't preserve its ORDER BY, so its rows can be listed in any order
+    _check_successful_or_raise(_run_test(cte_rows=sorted_rows, query_rows=sorted_rows))
+    _check_successful_or_raise(_run_test(cte_rows=unsorted_rows, query_rows=sorted_rows))
+
+    # Different CTE rows should still fail
+    result = _run_test(
+        cte_rows="{id: 3, value: c}, {id: 1, value: a}, {id: 2, value: x}", query_rows=sorted_rows
+    )
+    assert result and not result.wasSuccessful()
+    _check_successful_or_raise(result, expected_msg="Data mismatch")
+
+    # The ORDER BY of the model's query should still be respected
+    result = _run_test(cte_rows=sorted_rows, query_rows=unsorted_rows)
+    assert result and not result.wasSuccessful()
+    _check_successful_or_raise(result, expected_msg="Data mismatch")
+
+
+@pytest.mark.parametrize("order_by", ["", "ORDER BY id"])
+def test_cte_row_order_different_column_order(sushi_context: Context, order_by: str) -> None:
+    values = "SELECT * FROM (VALUES (1, 'b'), (2, 'a')) AS t(id, value)"
+
+    # Sorting by (id, value) and (value, id) results in a different row order
+    _check_successful_or_raise(
+        _create_test(
+            body=load_yaml(
+                f"""
+test_foo:
+  model: sushi.foo
+  outputs:
+    ctes:
+      source:
+        query: SELECT value, id FROM ({values}) {order_by}
+                """
+            ),
+            test_name="test_foo",
+            model=sushi_context.upsert_model(
+                _create_model(
+                    f"WITH source AS (SELECT id, value FROM ({values}) {order_by}) SELECT id FROM source",
+                    default_catalog="memory",
+                )
+            ),
+            context=sushi_context,
+        ).run()
+    )
+
+
+@pytest.mark.parametrize("order_by", ["", "ORDER BY id"])
+def test_cte_row_order_nested_nulls(sushi_context: Context, order_by: str) -> None:
+    _check_successful_or_raise(
+        _create_test(
+            body=load_yaml(
+                """
+test_foo:
+  model: sushi.foo
+  outputs:
+    ctes:
+      source:
+        rows:
+          - value: {x: null}
+          - value: {x: 1}
+                """
+            ),
+            test_name="test_foo",
+            model=sushi_context.upsert_model(
+                _create_model(
+                    f"""
+                    WITH source AS (
+                      SELECT value FROM (VALUES (1, {{'x': NULL}}), (2, {{'x': 1}})) AS t(id, value) {order_by}
+                    )
+                    SELECT value FROM source
+                    """,
+                    dialect="duckdb",
+                    default_catalog="memory",
+                )
+            ),
+            context=sushi_context,
+        ).run()
+    )
+
+
 def test_python_model_sorting(tmp_path: Path) -> None:
     py_model = tmp_path / "models" / "test_sort_model.py"
     py_model.parent.mkdir(parents=True, exist_ok=True)
