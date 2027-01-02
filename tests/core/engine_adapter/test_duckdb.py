@@ -271,6 +271,45 @@ def test_scd_type_2_null_valid_from(adapter: EngineAdapter, by_time: bool):
         )
 
 
+@pytest.mark.parametrize("by_partition", [True, False])
+def test_replace_by_composite_key_with_nulls(adapter: EngineAdapter, by_partition: bool):
+    columns_to_types = {
+        "k1": exp.DataType.build("INT"),
+        "k2": exp.DataType.build("TEXT"),
+        "value": exp.DataType.build("TEXT"),
+    }
+    adapter.create_table("target", columns_to_types)
+    adapter.insert_append(
+        "target",
+        adapter._values_to_sql(
+            [(1, None, "keep"), (None, "x", "old")],
+            target_columns_to_types=columns_to_types,
+            batch_start=0,
+            batch_end=2,
+        ),
+        target_columns_to_types=columns_to_types,
+    )
+    # (NULL, '1') is a different key from (1, NULL) and must not replace it
+    source = adapter._values_to_sql(
+        [(None, "1", "new"), (None, "x", "updated")],
+        target_columns_to_types=columns_to_types,
+        batch_start=0,
+        batch_end=2,
+    )
+    key: t.List[exp.Expr] = [exp.column("k1"), exp.column("k2")]
+    if by_partition:
+        adapter.insert_overwrite_by_partition(
+            "target", source, partitioned_by=key, target_columns_to_types=columns_to_types
+        )
+    else:
+        adapter.merge("target", source, target_columns_to_types=columns_to_types, unique_key=key)
+    assert adapter.fetchall("SELECT k1, k2, value FROM target ORDER BY ALL") == [
+        (1, None, "keep"),
+        (None, "1", "new"),
+        (None, "x", "updated"),
+    ]
+
+
 def test_replace_query_pandas(adapter: EngineAdapter, duck_conn):
     df = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
     adapter.replace_query(

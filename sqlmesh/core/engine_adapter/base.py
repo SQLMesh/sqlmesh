@@ -3051,8 +3051,22 @@ class EngineAdapter:
             target_columns_to_types = self.columns(target_table)
 
         temp_table = self._get_temp_table(target_table)
+        # CONCAT_WS skips NULLs, so each part gets a NULL marker. Otherwise keys like
+        # (1, NULL) and (NULL, 1) both become '1' and one replaces the other.
         key_exp = (
-            exp.func("CONCAT_WS", "'__SQLMESH_DELIM__'", *key, dialect=self.dialect)
+            exp.func(
+                "CONCAT_WS",
+                "'__SQLMESH_DELIM__'",
+                *(
+                    exp.func(
+                        "COALESCE",
+                        exp.cast(part, exp.DataType.build("TEXT")),
+                        exp.Literal.string("__SQLMESH_NULL__"),
+                    )
+                    for part in key
+                ),
+                dialect=self.dialect,
+            )
             if len(key) > 1
             else key[0]
         )

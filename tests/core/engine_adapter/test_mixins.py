@@ -62,7 +62,7 @@ def test_logical_merge(make_mocked_engine_adapter: t.Callable, mocker: MockerFix
                 '''CREATE TABLE "temporary" AS SELECT CAST("id" AS INT) AS "id", CAST("ts" AS TIMESTAMP) AS "ts", CAST("val" AS INT) AS "val" FROM (SELECT "id", "ts", "val" FROM "source") AS "_subquery"'''
             ),
             call(
-                """DELETE FROM "target" WHERE CONCAT_WS('__SQLMESH_DELIM__', "id", "ts") IN (SELECT CONCAT_WS('__SQLMESH_DELIM__', "id", "ts") FROM "temporary")"""
+                """DELETE FROM "target" WHERE CONCAT_WS('__SQLMESH_DELIM__', COALESCE(CAST("id" AS TEXT), '__SQLMESH_NULL__'), COALESCE(CAST("ts" AS TEXT), '__SQLMESH_NULL__')) IN (SELECT CONCAT_WS('__SQLMESH_DELIM__', COALESCE(CAST("id" AS TEXT), '__SQLMESH_NULL__'), COALESCE(CAST("ts" AS TEXT), '__SQLMESH_NULL__')) FROM "temporary")"""
             ),
             call(
                 'INSERT INTO "target" ("id", "ts", "val") SELECT DISTINCT ON ("id", "ts") "id", "ts", "val" FROM "temporary"'

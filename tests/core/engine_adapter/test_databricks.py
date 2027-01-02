@@ -472,7 +472,7 @@ def test_insert_overwrite_by_partition_query(
     sql_calls = to_sql_calls(adapter)
     assert sql_calls == [
         "CREATE TABLE `test_schema`.`temp_test_table_abcdefgh` AS SELECT CAST(`a` AS INT) AS `a`, CAST(`ds` AS TIMESTAMP) AS `ds`, CAST(`b` AS BOOLEAN) AS `b` FROM (SELECT `a`, `ds`, `b` FROM `tbl`) AS `_subquery`",
-        "INSERT INTO `test_schema`.`test_table` REPLACE WHERE CONCAT_WS('__SQLMESH_DELIM__', DATE_TRUNC('MONTH', `ds`), `b`) IN (SELECT DISTINCT CONCAT_WS('__SQLMESH_DELIM__', DATE_TRUNC('MONTH', `ds`), `b`) FROM `test_schema`.`temp_test_table_abcdefgh`) SELECT `a`, `ds`, `b` FROM `test_schema`.`temp_test_table_abcdefgh`",
+        "INSERT INTO `test_schema`.`test_table` REPLACE WHERE CONCAT_WS('__SQLMESH_DELIM__', COALESCE(CAST(DATE_TRUNC('MONTH', `ds`) AS STRING), '__SQLMESH_NULL__'), COALESCE(CAST(`b` AS STRING), '__SQLMESH_NULL__')) IN (SELECT DISTINCT CONCAT_WS('__SQLMESH_DELIM__', COALESCE(CAST(DATE_TRUNC('MONTH', `ds`) AS STRING), '__SQLMESH_NULL__'), COALESCE(CAST(`b` AS STRING), '__SQLMESH_NULL__')) FROM `test_schema`.`temp_test_table_abcdefgh`) SELECT `a`, `ds`, `b` FROM `test_schema`.`temp_test_table_abcdefgh`",
         "DROP TABLE IF EXISTS `test_schema`.`temp_test_table_abcdefgh`",
     ]
 
