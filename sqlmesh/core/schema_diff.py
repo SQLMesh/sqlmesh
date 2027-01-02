@@ -454,7 +454,7 @@ class SchemaDiffer(PydanticModel):
             if len(current_params) != len(new_params):
                 return False
 
-if not all(new >= current for current, new in zip(current_params, new_params)):
+            if not all(new >= current for current, new in zip(current_params, new_params)):
                 return False
 
             if len(current_params) == 2:
