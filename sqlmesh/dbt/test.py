@@ -125,8 +125,8 @@ class TestConfig(GeneralConfig):
         # For versioned models, refs include version (e.g., "model_name_v1") but model_name may not
         self_refs = {self.model_name}
         for ref in self.dependencies.refs:
-            # versioned models end in _vX
-            if ref.startswith(f"{self.model_name}_v"):
+            # versioned models end in _vX, where X is a number
+            if re.fullmatch(rf"{re.escape(self.model_name)}_v\d+", ref):
                 self_refs.add(ref)
 
         other_refs = {ref for ref in self.dependencies.refs if ref not in self_refs}

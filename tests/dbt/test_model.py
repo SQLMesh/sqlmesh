@@ -74,6 +74,24 @@ def test_test_config_is_standalone_behavior() -> None:
     )
     assert other_only_test.is_standalone is True
 
+    # Test with a reference to a version of its own model (should not be standalone)
+    versioned_ref_test = TestConfig(
+        name="versioned_ref_test",
+        sql="SELECT * FROM {{ ref('my_model', v=2) }}",
+        model_name="my_model",
+        dependencies=Dependencies(refs={"my_model_v2"}),
+    )
+    assert versioned_ref_test.is_standalone is False
+
+    # Test with a reference to another model whose name starts with "my_model_v" (should be standalone)
+    similar_name_test = TestConfig(
+        name="similar_name_test",
+        sql="SELECT * FROM {{ ref('my_model_vip') }}",
+        model_name="my_model",
+        dependencies=Dependencies(refs={"my_model", "my_model_vip"}),
+    )
+    assert similar_name_test.is_standalone is True
+
 
 def test_test_to_sqlmesh_creates_correct_audit_type(
     dbt_dummy_postgres_config: PostgresConfig,
