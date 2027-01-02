@@ -37,8 +37,9 @@ def column_types_to_sqlmesh(
     col_types_to_sqlmesh: t.Dict[str, exp.DataType] = {}
     for name, column in columns.items():
         if column.enabled and column.data_type:
+            quoted_name = exp.to_identifier(name, quoted=True).sql(dialect=dialect)
             column_def = parse_one(
-                f"{name} {column.data_type}", into=exp.ColumnDef, dialect=dialect or ""
+                f"{quoted_name} {column.data_type}", into=exp.ColumnDef, dialect=dialect or ""
             )
             if column_def.args.get("constraints"):
                 logger.warning(
