@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import typing as t
 
+from sqlglot.dialects.dialect import Dialect
 from sqlglot.expressions import Star, to_identifier
 from sqlglot.helper import subclasses
 
@@ -69,7 +70,12 @@ class NoSelectStar(Rule):
         star = model.query.expressions[0]
         if any(star.args.values()):
             return None
-        new_text = ", ".join(to_identifier(name).sql(dialect=model.dialect) for name in columns)
+        dialect = Dialect.get_or_raise(model.dialect)
+        # identify=False only quotes the names that need it
+        new_text = ", ".join(
+            dialect.quote_identifier(to_identifier(name), identify=False).sql(dialect=dialect)
+            for name in columns
+        )
         return [
             Fix(
                 title="Replace SELECT * with explicit column list",

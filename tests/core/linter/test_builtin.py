@@ -239,20 +239,22 @@ def test_no_missing_unit_tests(tmp_path, copy_to_temp_path):
 
 
 @pytest.mark.parametrize(
-    "projection, expected",
+    "dialect, column, projection, expected",
     [
-        ("*", 'SELECT a, "my col" FROM db.parent'),
+        ("duckdb", "my col", "*", 'SELECT a, "my col" FROM db.parent'),
+        ("duckdb", "order", "*", 'SELECT a, "order" FROM db.parent'),
+        ("postgres", "myCol", "*", 'SELECT a, "myCol" FROM db.parent'),
         # Replacing only the star would leave "a, ... EXCLUDE (a)" behind, which is invalid
-        ("* EXCLUDE (a)", None),
-        ("* REPLACE (a + 1 AS a)", None),
+        ("duckdb", "my col", "* EXCLUDE (a)", None),
+        ("duckdb", "my col", "* REPLACE (a + 1 AS a)", None),
     ],
 )
-def test_no_select_star_fix_is_valid_sql(tmp_path, projection, expected) -> None:
+def test_no_select_star_fix_is_valid_sql(tmp_path, dialect, column, projection, expected) -> None:
     models = tmp_path / "models"
     models.mkdir()
     (models / "parent.sql").write_text(
-        """MODEL (name db.parent, kind FULL);
-SELECT 1 AS a, 2 AS "my col"
+        f"""MODEL (name db.parent, kind FULL);
+SELECT 1 AS a, 2 AS "{column}"
 """
     )
     child = models / "child.sql"
@@ -261,7 +263,7 @@ SELECT {projection} FROM db.parent
 """)
 
     context = Context(
-        paths=[tmp_path], config=Config(model_defaults=ModelDefaultsConfig(dialect="duckdb"))
+        paths=[tmp_path], config=Config(model_defaults=ModelDefaultsConfig(dialect=dialect))
     )
     violation = NoSelectStar(context).check_model(context.get_model("db.child"))
     assert violation
