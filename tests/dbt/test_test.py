@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import pytest
+from jinja2 import Environment
 
 from sqlmesh.dbt.test import TestConfig
 
@@ -12,6 +13,17 @@ def test_multiline_test_kwarg() -> None:
         test_kwargs={"test_field": "foo\nbar\n"},
     )
     assert test._kwargs() == 'test_field="foo\nbar"'
+
+
+@pytest.mark.parametrize("value", [r"\bfoo\b", r"(a)\1", r"\\d+", "ends with \\", r"say \"hi\""])
+def test_backslashes_in_test_kwarg(value: str) -> None:
+    test = TestConfig(
+        name="test",
+        sql="{{ test(**_dbt_generic_test_kwargs) }}",
+        test_kwargs={"regex": value},
+    )
+    template = Environment().from_string(f"{{{{ test({test._kwargs()}) }}}}")
+    assert template.render(test=lambda regex: regex) == value
 
 
 @pytest.mark.xdist_group("dbt_manifest")

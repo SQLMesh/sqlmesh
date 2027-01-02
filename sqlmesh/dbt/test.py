@@ -262,4 +262,4 @@ def _remove_jinja_braces(jinja_str: str) -> str:
 
 
 def escape_quotes(v: str) -> str:
-    return v.replace('"', '\\"')
+    return v.replace("\\", "\\\\").replace('"', '\\"')
