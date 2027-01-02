@@ -3713,7 +3713,7 @@ def test_insert_overwrite_by_partition_query(
     )
 
     expected_delete_stmt = (
-        'DELETE FROM "test_schema"."test_table" WHERE CONCAT_WS(\'__SQLMESH_DELIM__\', DATETIME_TRUNC("ds", MONTH), "b") IN (SELECT DISTINCT CONCAT_WS(\'__SQLMESH_DELIM__\', DATETIME_TRUNC("ds", MONTH), "b") FROM "test_schema"."__temp_test_table_abcdefgh")'
+        'DELETE FROM "test_schema"."test_table" WHERE CONCAT_WS(\'__SQLMESH_DELIM__\', COALESCE(CAST(DATETIME_TRUNC("ds", MONTH) AS TEXT), \'__SQLMESH_NULL__\'), COALESCE(CAST("b" AS TEXT), \'__SQLMESH_NULL__\')) IN (SELECT DISTINCT CONCAT_WS(\'__SQLMESH_DELIM__\', COALESCE(CAST(DATETIME_TRUNC("ds", MONTH) AS TEXT), \'__SQLMESH_NULL__\'), COALESCE(CAST("b" AS TEXT), \'__SQLMESH_NULL__\')) FROM "test_schema"."__temp_test_table_abcdefgh")'
         if len(partitioned_by) > 1
         else 'DELETE FROM "test_schema"."test_table" WHERE "b" IN (SELECT DISTINCT "b" FROM "test_schema"."__temp_test_table_abcdefgh")'
     )

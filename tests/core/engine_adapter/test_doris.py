@@ -233,7 +233,7 @@ def test_replace_by_key_uses_concat_ws_subquery(
     adapter.cursor.execute.assert_has_calls(
         [
             call(
-                "DELETE FROM `db`.`target` WHERE CONCAT_WS('__SQLMESH_DELIM__', `id`, `ts`) IN (SELECT CONCAT_WS('__SQLMESH_DELIM__', `id`, `ts`) FROM `db`.`temp_tbl`)"
+                "DELETE FROM `db`.`target` WHERE CONCAT_WS('__SQLMESH_DELIM__', COALESCE(CAST(`id` AS STRING), '__SQLMESH_NULL__'), COALESCE(CAST(`ts` AS STRING), '__SQLMESH_NULL__')) IN (SELECT CONCAT_WS('__SQLMESH_DELIM__', COALESCE(CAST(`id` AS STRING), '__SQLMESH_NULL__'), COALESCE(CAST(`ts` AS STRING), '__SQLMESH_NULL__')) FROM `db`.`temp_tbl`)"
             )
         ]
     )
