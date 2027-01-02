@@ -31,4 +31,7 @@ def pandas_to_agate(df: pd.DataFrame) -> agate.Table:
     Converts a Pandas DataFrame to an Agate Table
     """
 
+    # dbt returns SQL NULLs as None, while Pandas can represent them as NaN or NaT
+    df = df.astype(object).where(df.notna(), None)
+
     return table_from_data_flat(df.to_dict(orient="records"), df.columns.tolist())
