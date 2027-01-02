@@ -378,19 +378,20 @@ class ManifestHelper:
             ):
                 continue
 
-            macro_references = _macro_references(self._manifest, node)
-            all_tests = (
-                self._tests_by_owner[node.name]
-                + self._tests_by_owner[f"{node.package_name}.{node.name}"]
-            )
-            # Only include non-standalone tests (tests that don't reference other models)
-            tests = [test for test in all_tests if not test.is_standalone]
-            node_config = _node_base_config(node)
-
             node_name = node.name
             node_version = getattr(node, "version", None)
             if node_version:
                 node_name = f"{node_name}_v{node_version}"
+
+            macro_references = _macro_references(self._manifest, node)
+            # Tests of versioned models are owned by a specific version (e.g., "model_name_v1")
+            all_tests = (
+                self._tests_by_owner[node_name]
+                + self._tests_by_owner[f"{node.package_name}.{node_name}"]
+            )
+            # Only include non-standalone tests (tests that don't reference other models)
+            tests = [test for test in all_tests if not test.is_standalone]
+            node_config = _node_base_config(node)
 
             if node.resource_type in {"model", "snapshot"}:
                 sql = node.raw_code if DBT_VERSION >= (1, 3, 0) else node.raw_sql  # type: ignore

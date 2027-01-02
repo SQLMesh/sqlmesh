@@ -3,6 +3,8 @@ from pathlib import Path
 import pytest
 
 from sqlmesh.dbt.test import TestConfig
+from sqlmesh.dbt.util import DBT_VERSION
+from sqlmesh.utils.errors import PlanError
 
 
 def test_multiline_test_kwarg() -> None:
@@ -140,3 +142,47 @@ def test_tests_get_unique_names(tmp_path: Path, create_empty_project) -> None:
         "local.source_custom_notnull_name_raw_my_source_id",
         "local.source_not_null_raw_my_source_id",
     ]
+
+
+@pytest.mark.xdist_group("dbt_manifest")
+@pytest.mark.skipif(DBT_VERSION < (1, 5, 0), reason="Model versions were added in dbt 1.5")
+def test_tests_of_versioned_models_are_run(tmp_path: Path, create_empty_project) -> None:
+    from sqlmesh.utils.yaml import YAML
+    from sqlmesh.core.context import Context
+
+    yaml = YAML()
+    project_dir, model_dir = create_empty_project(project_name="local")
+
+    columns = [{"name": "id", "tests": ["not_null"]}]
+    schema_yaml = {
+        "version": 2,
+        "models": [
+            {"name": "my_model", "columns": columns},
+            {"name": "versioned_model", "columns": columns, "versions": [{"v": 1}, {"v": 2}]},
+        ],
+    }
+    with open(model_dir / "schema.yml", "w", encoding="utf-8") as f:
+        yaml.dump(schema_yaml, f)
+
+    (model_dir / "my_model.sql").write_text("SELECT 1 AS id", encoding="utf-8")
+    (model_dir / "versioned_model_v1.sql").write_text("SELECT 1 AS id", encoding="utf-8")
+    (model_dir / "versioned_model_v2.sql").write_text("SELECT NULL::INT AS id", encoding="utf-8")
+
+    context = Context(paths=project_dir)
+
+    models = {model.view_name: model for model in context.models.values()}
+    assert {name: [audit for audit, _ in model.audits] for name, model in models.items()} == {
+        "my_model": ["local.not_null_my_model_id"],
+        "versioned_model_v1": ["local.not_null_versioned_model_v1_id"],
+        "versioned_model_v2": ["local.not_null_versioned_model_v2_id"],
+    }
+
+    # A model's own tests must not turn it into a self-referencing model
+    assert not any(model.depends_on_self for model in models.values())
+
+    # Each version is checked by its own tests only
+    context.plan(
+        auto_apply=True, no_prompts=True, select_models=["*my_model", "*versioned_model_v1"]
+    )
+    with pytest.raises(PlanError):
+        context.plan(auto_apply=True, no_prompts=True)

@@ -260,8 +260,9 @@ class BaseModelConfig(GeneralConfig):
         dependencies = Dependencies()
         for test in self.tests:
             dependencies = dependencies.union(test.dependencies)
-        if self.name in dependencies.refs:
-            dependencies.refs.remove(self.name)
+        # The model's own tests must not make it depend on itself. Tests of a versioned model
+        # reference it by version (e.g., "model_name_v1")
+        dependencies.refs.discard(f"{self.name}_v{self.version}" if self.version else self.name)
         dependencies.macros = []
         return dependencies
 
